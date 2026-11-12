@@ -309,6 +309,8 @@ void AOResources::DestroyShaders()
 	next_sampling_program = 1;
 	blur_x_shader.Destroy();
 	blur_y_shader.Destroy();
+	dual_down_shader.Destroy();
+	dual_up_shader.Destroy();
 	temporal_shader.Destroy();
 	if (noise_texture)
 	{
@@ -331,6 +333,9 @@ void AOResources::DestroyFramebuffers()
 	ao_depth_framebuffer.Destroy();
 	ao_framebuffer.Destroy();
 	ao_blur_framebuffer.Destroy();
+	ao_dual_down[0].Destroy();
+	ao_dual_down[1].Destroy();
+	ao_dual_up.Destroy();
 	ao_history_framebuffers[0].Destroy();
 	ao_history_framebuffers[1].Destroy();
 	ao_history_index = 0;
@@ -341,6 +346,67 @@ void AOResources::Destroy()
 {
 	DestroyFramebuffers();
 	DestroyShaders();
+}
+
+// Experimental replacement for the 13+13-tap separable bilateral blur: a dual
+// (Kawase-style) down/up filter. Depth awareness is kept by weighting every tap
+// against a reference depth: the reduced block's own depth going down, and the
+// finer level's depth going up (a joint-bilateral upsample). x=AO, y=depth/far.
+static const char* aoDualDownFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // finer level, bilinear
+uniform vec2 offset;        // one finer-level texel
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv).xy;
+    float total_ao = c.x * 4.0, total_w = 4.0;
+    const vec2 corners[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 s = texture(heh, outuv + corners[i] * offset).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+static const char* aoDualUpFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // coarser level, bilinear
+uniform sampler2D guide;    // this level before blurring, nearest: x=AO, y=depth
+uniform vec2 offset;        // half a coarser-level texel
+uniform float sharpness;
+void main()
+{
+    vec2 g = texture(guide, outuv).xy;
+    // The guide's own estimate keeps a small share, and guarantees a result
+    // where every coarse neighbour lies across a depth edge.
+    float total_ao = g.x, total_w = 1.0;
+    const vec3 taps[8] = vec3[8](vec3(-2,0,1), vec3(-1,1,2), vec3(0,2,1), vec3(1,1,2),
+        vec3(2,0,1), vec3(1,-1,2), vec3(0,-2,1), vec3(-1,-1,2));
+    for (int i = 0; i < 8; ++i)
+    {
+        vec2 s = texture(heh, outuv + taps[i].xy * offset).xy;
+        float dz = (g.y - s.y) * sharpness;
+        float w = taps[i].z * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, g.y, 0.0, 1.0);
+}
+)GLSL";
+static int AODualBlurLevels()
+{
+	static const int levels = [] {
+		const int argument = FindArg((char*)"-scene-ao-dual-blur");
+		if (!argument) return 0;
+		const char* value = GetArg(argument + 1);
+		return value && value[0] == '2' && !value[1] ? 2 : 1;
+	}();
+	return levels;
 }
 
 AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_state& pref_state)
@@ -571,7 +637,61 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 	int blur_radius = ClampInt((int)pref_state.ao_blur_radius, 0, 20);
 	ColorFramebuffer* blurred = &ao_framebuffer;
 
-	if (blur_radius > 0)
+	const int dual_levels = AODualBlurLevels();
+	if (blur_radius > 0 && dual_levels > 0)
+	{
+		float sharpness = farz / (radius * 4.0f);
+		if (sharpness < 180.0f) sharpness = 180.0f;
+		if (sharpness > 1400.0f) sharpness = 1400.0f;
+		if (!dual_down_shader.Handle())
+		{
+			extern const char* blitVertexSrc;
+			dual_down_shader.AttachSource(blitVertexSrc, aoDualDownFragmentSrc);
+			dual_down_shader.Use();
+			glUniform1i(dual_down_shader.FindUniform("heh"), 0);
+			dual_up_shader.AttachSource(blitVertexSrc, aoDualUpFragmentSrc);
+			dual_up_shader.Use();
+			glUniform1i(dual_up_shader.FindUniform("heh"), 0);
+			glUniform1i(dual_up_shader.FindUniform("guide"), 1);
+		}
+		int widths[3] = { ao_width, (ao_width + 1) / 2, (ao_width + 3) / 4 };
+		int heights[3] = { ao_height, (ao_height + 1) / 2, (ao_height + 3) / 4 };
+		ColorFramebuffer* levels[3] = { &ao_framebuffer, &ao_dual_down[0], &ao_dual_down[1] };
+		{
+			PERF_MARKER_SCOPE("AO.DualDown");
+			dual_down_shader.Use();
+			glUniform1f(dual_down_shader.FindUniform("sharpness"), sharpness);
+			for (int level = 1; level <= dual_levels; ++level)
+			{
+				levels[level]->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
+				glUniform2f(dual_down_shader.FindUniform("offset"), 1.0f / (float)widths[level - 1], 1.0f / (float)heights[level - 1]);
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(levels[level - 1]->ColorTextureForRead(), 0, GL_LINEAR);
+				AODrawFullscreen(levels[level]->Handle(), widths[level], heights[level]);
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_X);
+		}
+		{
+			PERF_MARKER_SCOPE("AO.DualUp");
+			dual_up_shader.Use();
+			glUniform1f(dual_up_shader.FindUniform("sharpness"), sharpness);
+			ColorFramebuffer* coarse = levels[dual_levels];
+			for (int level = dual_levels - 1; level >= 0; --level)
+			{
+				ColorFramebuffer* target = level == 0 ? &ao_blur_framebuffer : &ao_dual_up;
+				if (level != 0) target->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
+				glUniform2f(dual_up_shader.FindUniform("offset"), 0.5f / (float)widths[level + 1], 0.5f / (float)heights[level + 1]);
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(coarse->ColorTextureForRead(), 0, GL_LINEAR);
+				GL_BindFramebufferTexture(levels[level]->ColorTextureForRead(), 1, GL_NEAREST);
+				AODrawFullscreen(target->Handle(), widths[level], heights[level]);
+				coarse = target;
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+		}
+		blurred = &ao_blur_framebuffer;
+	}
+	else if (blur_radius > 0)
 	{
 		//AO shader outputs depth as P.z / farz, so .y lives in [0, 1].
 		//The blur weight = exp2(-r^2/(2*sigma^2) - (sharpness * dz)^2).
