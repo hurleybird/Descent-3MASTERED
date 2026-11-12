@@ -979,10 +979,13 @@ void buildViewPasses(const Presentation& frame,const ViewVisibility& view,ViewPr
     if (index) passes.push_back({ViewPassKind::Background,0,index});
     const auto opaque = index;
     while (index < view.surfaces.size() && !view.surfaces[index].late) ++index;
-    if (products.occlusion) {
+    if (products.surface_prepass && !products.opaque_scene)
+        throw std::invalid_argument("A surface prepass requires an opaque scene product");
+    const bool prepass = products.occlusion || products.surface_prepass;
+    if (prepass) {
         if (index > opaque) passes.push_back({ViewPassKind::DepthSurface,opaque,index});
         passes.push_back({ViewPassKind::ExportOpaqueScene,index,index});
-        passes.push_back({ViewPassKind::EvaluateWorldOcclusion,index,index});
+        if (products.occlusion) passes.push_back({ViewPassKind::EvaluateWorldOcclusion,index,index});
     }
     const auto append_material_pass = [&](ViewPassKind kind,uint32_t begin,uint32_t end) {
         // Keep established depth/compositing order and grouping. A mixed pass
@@ -1001,7 +1004,7 @@ void buildViewPasses(const Presentation& frame,const ViewVisibility& view,ViewPr
         depth_required = depth_required || (view.soft_particles && visibleSurfaceBinding(frame,view.surfaces[i]).soft_depth_range > 0);
     const auto snapshot_pass = passes.size();
     if (depth_required) passes.push_back({ViewPassKind::SnapshotOpaqueDepth,index,index});
-    if (products.opaque_scene && !products.occlusion) passes.push_back({ViewPassKind::ExportOpaqueScene,index,index});
+    if (products.opaque_scene && !prepass) passes.push_back({ViewPassKind::ExportOpaqueScene,index,index});
     bool late_depth_changed = false;
     const auto soft_volume = [&](uint32_t i) {
         const auto& item = view.surfaces[i];
