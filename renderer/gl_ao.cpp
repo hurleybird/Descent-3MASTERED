@@ -510,6 +510,20 @@ static bool AOHexBlurPlain()
 	return plain;
 }
 
+// Uniform locations for the experimental blur programs, resolved once per
+// program rather than by name every frame (a synchronous driver query).
+static GLint AOCachedUniform(ShaderProgram& program, const char* name)
+{
+	struct Entry { GLuint handle; const char* name; GLint location; };
+	static Entry entries[32];
+	static int count = 0;
+	const GLuint handle = program.Handle();
+	for (int i = 0; i < count; ++i)
+		if (entries[i].handle == handle && entries[i].name == name) return entries[i].location;
+	const GLint location = program.FindUniform(name);
+	if (count < 32) entries[count++] = { handle, name, location };
+	return location;
+}
 static int AODualBlurLevels()
 {
 	static const int levels = [] {
@@ -751,6 +765,8 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 
 	const int dual_levels = AODualBlurLevels();
 	const int hex_reference = AOHexBlurReference();
+	ColorFramebuffer* hex_folded_reference = nullptr;
+	float hex_folded_offset[2] = {}, hex_folded_sharpness = 0.0f;
 	if (blur_radius > 0 && hex_reference > 0)
 	{
 		float sharpness = farz / (radius * 4.0f);
@@ -762,14 +778,14 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			extern const char* blitVertexSrc;
 			hex_shader.AttachSource(blitVertexSrc, aoHexFragmentSrc);
 			hex_shader.Use();
-			glUniform1i(hex_shader.FindUniform("heh"), 0);
+			glUniform1i(AOCachedUniform(hex_shader, "heh"), 0);
 			star5_shader.AttachSource(blitVertexSrc, aoStar5FragmentSrc);
 			star5_shader.Use();
-			glUniform1i(star5_shader.FindUniform("heh"), 0);
+			glUniform1i(AOCachedUniform(star5_shader, "heh"), 0);
 			hex_up_shader.AttachSource(blitVertexSrc, aoHexUpFragmentSrc);
 			hex_up_shader.Use();
-			glUniform1i(hex_up_shader.FindUniform("heh"), 0);
-			glUniform1i(hex_up_shader.FindUniform("guide"), 1);
+			glUniform1i(AOCachedUniform(hex_up_shader, "heh"), 0);
+			glUniform1i(AOCachedUniform(hex_up_shader, "guide"), 1);
 		}
 		// The reference height describes the visible screen; overscan keeps
 		// the same texel density.
@@ -786,8 +802,8 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		{
 			PERF_MARKER_SCOPE("AO.HexReference");
 			hex_shader.Use();
-			glUniform1f(hex_shader.FindUniform("sharpness"), sharpness);
-			const GLint dist = hex_shader.FindUniform("dist");
+			glUniform1f(AOCachedUniform(hex_shader, "sharpness"), sharpness);
+			const GLint dist = AOCachedUniform(hex_shader, "dist");
 			// Resample, then two blur passes: sample distances in reference texels.
 			const float distances[3] = { 0.5f, 1.5f, 2.5f };
 			ColorFramebuffer* source = &ao_framebuffer;
@@ -797,8 +813,8 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 				if (pass == 0 && AOHexBlurStarResample())
 				{
 					star5_shader.Use();
-					glUniform1f(star5_shader.FindUniform("sharpness"), sharpness);
-					glUniform2f(star5_shader.FindUniform("dist"), texel_x * distances[0], texel_y * distances[0]);
+					glUniform1f(AOCachedUniform(star5_shader, "sharpness"), sharpness);
+					glUniform2f(AOCachedUniform(star5_shader, "dist"), texel_x * distances[0], texel_y * distances[0]);
 				}
 				else
 				{
@@ -811,17 +827,33 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 				source = target;
 			}
 			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_X);
+			// The temporal pass reads the blurred estimate once per pixel anyway.
+			// When it runs it can reconstruct from the reference image itself,
+			// saving a full-resolution write and re-read (-scene-ao-hex-fold).
+			static const bool fold_requested = FindArg((char*)"-scene-ao-hex-fold") != 0;
+			const float fold_blend = ClampFloat(pref_state.ao_temporal_blend, 0.0f, 0.995f);
+			hex_folded_reference = fold_requested && temporal_shader.Handle() != 0 &&
+				(fold_blend > 0.0f || pref_state.ao_temporal_debug_preview) ? source : nullptr;
+			hex_folded_offset[0] = 0.5f * texel_x; hex_folded_offset[1] = 0.5f * texel_y;
+			hex_folded_sharpness = sharpness;
+			if (hex_folded_reference)
+			{
+				GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+			}
+			else
+			{
 			PERF_MARKER_SCOPE("AO.HexUp");
 			hex_up_shader.Use();
-			glUniform1f(hex_up_shader.FindUniform("sharpness"), sharpness);
-			glUniform2f(hex_up_shader.FindUniform("offset"), 0.5f * texel_x, 0.5f * texel_y);
+			glUniform1f(AOCachedUniform(hex_up_shader, "sharpness"), sharpness);
+			glUniform2f(AOCachedUniform(hex_up_shader, "offset"), 0.5f * texel_x, 0.5f * texel_y);
 			rend_ClearBoundTextures();
 			GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
 			GL_BindFramebufferTexture(ao_framebuffer.ColorTextureForRead(), 1, GL_NEAREST);
 			AODrawFullscreen(ao_blur_framebuffer.Handle(), ao_width, ao_height);
 			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+			}
 		}
-		blurred = &ao_blur_framebuffer;
+		blurred = hex_folded_reference ? &ao_framebuffer : &ao_blur_framebuffer;
 	}
 	else if (blur_radius > 0 && dual_levels > 0)
 	{
@@ -833,11 +865,11 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			extern const char* blitVertexSrc;
 			dual_down_shader.AttachSource(blitVertexSrc, aoDualDownFragmentSrc);
 			dual_down_shader.Use();
-			glUniform1i(dual_down_shader.FindUniform("heh"), 0);
+			glUniform1i(AOCachedUniform(dual_down_shader, "heh"), 0);
 			dual_up_shader.AttachSource(blitVertexSrc, aoDualUpFragmentSrc);
 			dual_up_shader.Use();
-			glUniform1i(dual_up_shader.FindUniform("heh"), 0);
-			glUniform1i(dual_up_shader.FindUniform("guide"), 1);
+			glUniform1i(AOCachedUniform(dual_up_shader, "heh"), 0);
+			glUniform1i(AOCachedUniform(dual_up_shader, "guide"), 1);
 		}
 		int widths[3] = { ao_width, (ao_width + 1) / 2, (ao_width + 3) / 4 };
 		int heights[3] = { ao_height, (ao_height + 1) / 2, (ao_height + 3) / 4 };
@@ -845,11 +877,11 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		{
 			PERF_MARKER_SCOPE("AO.DualDown");
 			dual_down_shader.Use();
-			glUniform1f(dual_down_shader.FindUniform("sharpness"), sharpness);
+			glUniform1f(AOCachedUniform(dual_down_shader, "sharpness"), sharpness);
 			for (int level = 1; level <= dual_levels; ++level)
 			{
 				levels[level]->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
-				glUniform2f(dual_down_shader.FindUniform("offset"), 1.0f / (float)widths[level - 1], 1.0f / (float)heights[level - 1]);
+				glUniform2f(AOCachedUniform(dual_down_shader, "offset"), 1.0f / (float)widths[level - 1], 1.0f / (float)heights[level - 1]);
 				rend_ClearBoundTextures();
 				GL_BindFramebufferTexture(levels[level - 1]->ColorTextureForRead(), 0, GL_LINEAR);
 				AODrawFullscreen(levels[level]->Handle(), widths[level], heights[level]);
@@ -859,13 +891,13 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		{
 			PERF_MARKER_SCOPE("AO.DualUp");
 			dual_up_shader.Use();
-			glUniform1f(dual_up_shader.FindUniform("sharpness"), sharpness);
+			glUniform1f(AOCachedUniform(dual_up_shader, "sharpness"), sharpness);
 			ColorFramebuffer* coarse = levels[dual_levels];
 			for (int level = dual_levels - 1; level >= 0; --level)
 			{
 				ColorFramebuffer* target = level == 0 ? &ao_blur_framebuffer : &ao_dual_up;
 				if (level != 0) target->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
-				glUniform2f(dual_up_shader.FindUniform("offset"), 0.5f / (float)widths[level + 1], 0.5f / (float)heights[level + 1]);
+				glUniform2f(AOCachedUniform(dual_up_shader, "offset"), 0.5f / (float)widths[level + 1], 0.5f / (float)heights[level + 1]);
 				rend_ClearBoundTextures();
 				GL_BindFramebufferTexture(coarse->ColorTextureForRead(), 0, GL_LINEAR);
 				GL_BindFramebufferTexture(levels[level]->ColorTextureForRead(), 1, GL_NEAREST);
@@ -992,7 +1024,20 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		}
 
 		rend_ClearBoundTextures();
+		if (hex_folded_reference || temporal_upsample_set)
+		{
+			glUniform1i(AOCachedUniform(temporal_shader, "upsample_current"), hex_folded_reference ? 1 : 0);
+			temporal_upsample_set = hex_folded_reference != nullptr;
+			if (hex_folded_reference)
+			{
+				glUniform1i(AOCachedUniform(temporal_shader, "reference_ao"), 5);
+				glUniform2f(AOCachedUniform(temporal_shader, "reference_offset"), hex_folded_offset[0], hex_folded_offset[1]);
+				glUniform1f(AOCachedUniform(temporal_shader, "upsample_sharpness"), hex_folded_sharpness);
+			}
+		}
 		GL_BindFramebufferTexture(apply_source->ColorTextureForRead(), 0, GL_NEAREST);
+		if (hex_folded_reference)
+			GL_BindFramebufferTexture(hex_folded_reference->ColorTextureForRead(), 5, GL_LINEAR);
 		GL_BindFramebufferTexture(history_source->ColorTextureForRead(), 1, GL_LINEAR);
 		if (use_dynamic_velocity)
 		{
