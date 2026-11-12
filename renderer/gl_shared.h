@@ -420,6 +420,9 @@ struct AOResources
 	ColorFramebuffer ao_dual_up;
 	ShaderProgram dual_down_shader;
 	ShaderProgram dual_up_shader;
+	//Experimental reference-resolution hexagonal blur (-scene-ao-hex-blur).
+	ShaderProgram hex_shader;
+	ShaderProgram hex_up_shader;
 	//Ping-pong history for temporal AO (RGBA16F: x=AO, y=depth, z=history weight).
 	ColorFramebuffer ao_history_framebuffers[2];
 	int ao_history_index = 0;

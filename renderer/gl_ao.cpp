@@ -311,6 +311,8 @@ void AOResources::DestroyShaders()
 	blur_y_shader.Destroy();
 	dual_down_shader.Destroy();
 	dual_up_shader.Destroy();
+	hex_shader.Destroy();
+	hex_up_shader.Destroy();
 	temporal_shader.Destroy();
 	if (noise_texture)
 	{
@@ -398,6 +400,75 @@ void main()
     result = vec4(total_ao / total_w, g.y, 0.0, 1.0);
 }
 )GLSL";
+// Experimental reference-resolution blur, after the Flexible Blur asset: resample
+// to a fixed reference height with a 7-tap hexagonal kernel (centre 0.28, six
+// bilinear taps 0.12 at half a destination texel), then two more hexagonal
+// passes at that resolution with growing sample distance. Cost is independent
+// of display resolution apart from the final upsample. Each tap is weighted
+// against the centre depth; sharpness 0 gives the plain kernel.
+static const char* aoHexFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // bilinear: x=AO, y=depth/far
+uniform vec2 dist;          // (destination texel * distance * 0.57735, destination texel * distance)
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv).xy;
+    float total_ao = 0.28 * c.x, total_w = 0.28;
+    const vec2 taps[6] = vec2[6](vec2(2,0), vec2(-2,0), vec2(1,1), vec2(1,-1), vec2(-1,1), vec2(-1,-1));
+    for (int i = 0; i < 6; ++i)
+    {
+        vec2 s = texture(heh, outuv + taps[i] * dist).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = 0.12 * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+static const char* aoHexUpFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // reference-resolution result, bilinear
+uniform sampler2D guide;    // full-resolution estimate, nearest: x=AO, y=depth/far
+uniform vec2 offset;        // half a reference texel
+uniform float sharpness;
+void main()
+{
+    vec2 g = texture(guide, outuv).xy;
+    // A token share of the unfiltered estimate only decides pixels whose every
+    // coarse neighbour lies across a depth edge.
+    float total_ao = g.x * 0.02, total_w = 0.02;
+    const vec3 taps[5] = vec3[5](vec3(0,0,2), vec3(-1,-1,1), vec3(1,-1,1), vec3(-1,1,1), vec3(1,1,1));
+    for (int i = 0; i < 5; ++i)
+    {
+        vec2 s = texture(heh, outuv + taps[i].xy * offset).xy;
+        float dz = (g.y - s.y) * sharpness;
+        float w = taps[i].z * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, g.y, 0.0, 1.0);
+}
+)GLSL";
+// 0 = off; otherwise the reference height (540 unless a number follows the flag).
+static int AOHexBlurReference()
+{
+	static const int reference = [] {
+		const int argument = FindArg((char*)"-scene-ao-hex-blur");
+		if (!argument) return 0;
+		const char* value = GetArg(argument + 1);
+		const int parsed = value ? atoi(value) : 0;
+		return parsed >= 90 ? parsed : 540;
+	}();
+	return reference;
+}
+static bool AOHexBlurPlain()
+{
+	static const bool plain = FindArg((char*)"-scene-ao-hex-blur-plain") != 0;
+	return plain;
+}
+
 static int AODualBlurLevels()
 {
 	static const int levels = [] {
@@ -638,7 +709,67 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 	ColorFramebuffer* blurred = &ao_framebuffer;
 
 	const int dual_levels = AODualBlurLevels();
-	if (blur_radius > 0 && dual_levels > 0)
+	const int hex_reference = AOHexBlurReference();
+	if (blur_radius > 0 && hex_reference > 0)
+	{
+		float sharpness = farz / (radius * 4.0f);
+		if (sharpness < 180.0f) sharpness = 180.0f;
+		if (sharpness > 1400.0f) sharpness = 1400.0f;
+		if (AOHexBlurPlain()) sharpness = 0.0f;
+		if (!hex_shader.Handle())
+		{
+			extern const char* blitVertexSrc;
+			hex_shader.AttachSource(blitVertexSrc, aoHexFragmentSrc);
+			hex_shader.Use();
+			glUniform1i(hex_shader.FindUniform("heh"), 0);
+			hex_up_shader.AttachSource(blitVertexSrc, aoHexUpFragmentSrc);
+			hex_up_shader.Use();
+			glUniform1i(hex_up_shader.FindUniform("heh"), 0);
+			glUniform1i(hex_up_shader.FindUniform("guide"), 1);
+		}
+		// The reference height describes the visible screen; overscan keeps
+		// the same texel density.
+		const int visible = inputs.viewport.height > 0 ? inputs.viewport.height / ao_scale : ao_height;
+		int reference_height = (int)(((int64_t)hex_reference * ao_height + visible / 2) / (visible > 0 ? visible : 1));
+		if (reference_height > ao_height) reference_height = ao_height;
+		if (reference_height < 1) reference_height = 1;
+		int reference_width = (int)(((int64_t)ao_width * reference_height + ao_height / 2) / ao_height);
+		if (reference_width < 1) reference_width = 1;
+		ColorFramebuffer* reference[2] = { &ao_dual_down[0], &ao_dual_down[1] };
+		reference[0]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
+		reference[1]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
+		const float texel_x = 1.0f / (float)reference_width, texel_y = 1.0f / (float)reference_height;
+		{
+			PERF_MARKER_SCOPE("AO.HexReference");
+			hex_shader.Use();
+			glUniform1f(hex_shader.FindUniform("sharpness"), sharpness);
+			const GLint dist = hex_shader.FindUniform("dist");
+			// Resample, then two blur passes: sample distances in reference texels.
+			const float distances[3] = { 0.5f, 1.5f, 2.5f };
+			ColorFramebuffer* source = &ao_framebuffer;
+			for (int pass = 0; pass < 3; ++pass)
+			{
+				ColorFramebuffer* target = reference[pass & 1];
+				glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
+				AODrawFullscreen(target->Handle(), reference_width, reference_height);
+				source = target;
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_X);
+			PERF_MARKER_SCOPE("AO.HexUp");
+			hex_up_shader.Use();
+			glUniform1f(hex_up_shader.FindUniform("sharpness"), sharpness);
+			glUniform2f(hex_up_shader.FindUniform("offset"), 0.5f * texel_x, 0.5f * texel_y);
+			rend_ClearBoundTextures();
+			GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
+			GL_BindFramebufferTexture(ao_framebuffer.ColorTextureForRead(), 1, GL_NEAREST);
+			AODrawFullscreen(ao_blur_framebuffer.Handle(), ao_width, ao_height);
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+		}
+		blurred = &ao_blur_framebuffer;
+	}
+	else if (blur_radius > 0 && dual_levels > 0)
 	{
 		float sharpness = farz / (radius * 4.0f);
 		if (sharpness < 180.0f) sharpness = 180.0f;
