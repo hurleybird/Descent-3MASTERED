@@ -359,16 +359,17 @@ static const char* aoDualDownFragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
 uniform sampler2D heh;      // finer level, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
 uniform vec2 offset;        // one finer-level texel
 uniform float sharpness;
 void main()
 {
-    vec2 c = texture(heh, outuv).xy;
+    vec2 c = texture(heh, outuv + shift).xy;
     float total_ao = c.x * 4.0, total_w = 4.0;
     const vec2 corners[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
     for (int i = 0; i < 4; ++i)
     {
-        vec2 s = texture(heh, outuv + corners[i] * offset).xy;
+        vec2 s = texture(heh, outuv + shift + corners[i] * offset).xy;
         float dz = (c.y - s.y) * sharpness;
         float w = exp2(-dz * dz);
         total_ao += s.x * w; total_w += w;
@@ -380,6 +381,7 @@ static const char* aoDualUpFragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
 uniform sampler2D heh;      // coarser level, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
 uniform sampler2D guide;    // this level before blurring, nearest: x=AO, y=depth
 uniform vec2 offset;        // half a coarser-level texel
 uniform float sharpness;
@@ -393,7 +395,7 @@ void main()
         vec3(2,0,1), vec3(1,-1,2), vec3(0,-2,1), vec3(-1,-1,2));
     for (int i = 0; i < 8; ++i)
     {
-        vec2 s = texture(heh, outuv + taps[i].xy * offset).xy;
+        vec2 s = texture(heh, outuv + shift + taps[i].xy * offset).xy;
         float dz = (g.y - s.y) * sharpness;
         float w = taps[i].z * exp2(-dz * dz);
         total_ao += s.x * w; total_w += w;
@@ -411,16 +413,17 @@ static const char* aoHexFragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
 uniform sampler2D heh;      // bilinear: x=AO, y=depth/far
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
 uniform vec2 dist;          // (destination texel * distance * 0.57735, destination texel * distance)
 uniform float sharpness;
 void main()
 {
-    vec2 c = texture(heh, outuv).xy;
+    vec2 c = texture(heh, outuv + shift).xy;
     float total_ao = 0.28 * c.x, total_w = 0.28;
     const vec2 taps[6] = vec2[6](vec2(2,0), vec2(-2,0), vec2(1,1), vec2(1,-1), vec2(-1,1), vec2(-1,-1));
     for (int i = 0; i < 6; ++i)
     {
-        vec2 s = texture(heh, outuv + taps[i] * dist).xy;
+        vec2 s = texture(heh, outuv + shift + taps[i] * dist).xy;
         float dz = (c.y - s.y) * sharpness;
         float w = 0.12 * exp2(-dz * dz);
         total_ao += s.x * w; total_w += w;
@@ -434,16 +437,17 @@ static const char* aoStar5FragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
 uniform sampler2D heh;
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
 uniform vec2 dist;          // destination texel * distance
 uniform float sharpness;
 void main()
 {
-    vec2 c = texture(heh, outuv).xy;
+    vec2 c = texture(heh, outuv + shift).xy;
     float total_ao = 0.5 * c.x, total_w = 0.5;
     const vec2 taps[4] = vec2[4](vec2(1,1), vec2(-1,1), vec2(1,-1), vec2(-1,-1));
     for (int i = 0; i < 4; ++i)
     {
-        vec2 s = texture(heh, outuv + taps[i] * dist).xy;
+        vec2 s = texture(heh, outuv + shift + taps[i] * dist).xy;
         float dz = (c.y - s.y) * sharpness;
         float w = 0.125 * exp2(-dz * dz);
         total_ao += s.x * w; total_w += w;
@@ -460,6 +464,7 @@ static const char* aoHexUpFragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
 uniform sampler2D heh;      // reference-resolution result, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
 uniform sampler2D guide;    // full-resolution estimate, nearest: x=AO, y=depth/far
 uniform vec2 offset;        // half a reference texel
 uniform float sharpness;
@@ -472,7 +477,7 @@ void main()
     const vec3 taps[5] = vec3[5](vec3(0,0,2), vec3(-1,-1,1), vec3(1,-1,1), vec3(-1,1,1), vec3(1,1,1));
     for (int i = 0; i < 5; ++i)
     {
-        vec2 s = texture(heh, outuv + taps[i].xy * offset).xy;
+        vec2 s = texture(heh, outuv + shift + taps[i].xy * offset).xy;
         float dz = (g.y - s.y) * sharpness;
         float w = taps[i].z * exp2(-dz * dz);
         total_ao += s.x * w; total_w += w;
@@ -524,6 +529,29 @@ static GLint AOCachedUniform(ShaderProgram& program, const char* name)
 	if (count < 32) entries[count++] = { handle, name, location };
 	return location;
 }
+// Capture-only temporal test: slide the reduced sampling grid by a different
+// sub-texel offset every frame (a 16-entry Halton sequence within +-0.5 coarse
+// texels) and undo it on reconstruction. With a static camera the ideal output
+// is constant, so any variation this adds is exactly the grid-phase shimmer a
+// moving camera would cause, measurable without motion compensation.
+static bool AOGridPhaseProbeActive()
+{
+	static const bool requested = FindArg((char*)"-scene-ao-grid-phase-probe") != 0;
+	return requested && AutomatedCaptureFrameIndex() >= 0;
+}
+static void AOGridPhaseProbe(float phase[2])
+{
+	phase[0] = phase[1] = 0.0f;
+	if (!AOGridPhaseProbeActive()) return;
+	const auto halton = [](unsigned index, unsigned base) {
+		float result = 0.0f, fraction = 1.0f;
+		while (index) { fraction /= (float)base; result += fraction * (float)(index % base); index /= base; }
+		return result;
+	};
+	const unsigned index = (unsigned)AutomatedCaptureFrameIndex() % 16u + 1u;
+	phase[0] = halton(index, 2) - 0.5f; phase[1] = halton(index, 3) - 0.5f;
+}
+
 static int AODualBlurLevels()
 {
 	static const int levels = [] {
@@ -799,6 +827,8 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		reference[0]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
 		reference[1]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
 		const float texel_x = 1.0f / (float)reference_width, texel_y = 1.0f / (float)reference_height;
+		float phase[2]; AOGridPhaseProbe(phase);
+		const float phase_x = phase[0] * texel_x, phase_y = phase[1] * texel_y;
 		{
 			PERF_MARKER_SCOPE("AO.HexReference");
 			hex_shader.Use();
@@ -813,12 +843,14 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 				if (pass == 0 && AOHexBlurStarResample())
 				{
 					star5_shader.Use();
+					glUniform2f(AOCachedUniform(star5_shader, "shift"), phase_x, phase_y);
 					glUniform1f(AOCachedUniform(star5_shader, "sharpness"), sharpness);
 					glUniform2f(AOCachedUniform(star5_shader, "dist"), texel_x * distances[0], texel_y * distances[0]);
 				}
 				else
 				{
 					hex_shader.Use();
+					glUniform2f(AOCachedUniform(hex_shader, "shift"), pass == 0 ? phase_x : 0.0f, pass == 0 ? phase_y : 0.0f);
 					glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
 				}
 				rend_ClearBoundTextures();
@@ -832,7 +864,7 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			// saving a full-resolution write and re-read (-scene-ao-hex-fold).
 			static const bool fold_requested = FindArg((char*)"-scene-ao-hex-fold") != 0;
 			const float fold_blend = ClampFloat(pref_state.ao_temporal_blend, 0.0f, 0.995f);
-			hex_folded_reference = fold_requested && temporal_shader.Handle() != 0 &&
+			hex_folded_reference = fold_requested && !AOGridPhaseProbeActive() && temporal_shader.Handle() != 0 &&
 				(fold_blend > 0.0f || pref_state.ao_temporal_debug_preview) ? source : nullptr;
 			hex_folded_offset[0] = 0.5f * texel_x; hex_folded_offset[1] = 0.5f * texel_y;
 			hex_folded_sharpness = sharpness;
@@ -846,6 +878,7 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			hex_up_shader.Use();
 			glUniform1f(AOCachedUniform(hex_up_shader, "sharpness"), sharpness);
 			glUniform2f(AOCachedUniform(hex_up_shader, "offset"), 0.5f * texel_x, 0.5f * texel_y);
+			glUniform2f(AOCachedUniform(hex_up_shader, "shift"), -phase_x, -phase_y);
 			rend_ClearBoundTextures();
 			GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
 			GL_BindFramebufferTexture(ao_framebuffer.ColorTextureForRead(), 1, GL_NEAREST);
@@ -874,6 +907,8 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		int widths[3] = { ao_width, (ao_width + 1) / 2, (ao_width + 3) / 4 };
 		int heights[3] = { ao_height, (ao_height + 1) / 2, (ao_height + 3) / 4 };
 		ColorFramebuffer* levels[3] = { &ao_framebuffer, &ao_dual_down[0], &ao_dual_down[1] };
+		float dual_phase[2]; AOGridPhaseProbe(dual_phase);
+		const float dual_phase_x = dual_phase[0] / (float)widths[1], dual_phase_y = dual_phase[1] / (float)heights[1];
 		{
 			PERF_MARKER_SCOPE("AO.DualDown");
 			dual_down_shader.Use();
@@ -882,6 +917,7 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			{
 				levels[level]->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
 				glUniform2f(AOCachedUniform(dual_down_shader, "offset"), 1.0f / (float)widths[level - 1], 1.0f / (float)heights[level - 1]);
+				glUniform2f(AOCachedUniform(dual_down_shader, "shift"), level == 1 ? dual_phase_x : 0.0f, level == 1 ? dual_phase_y : 0.0f);
 				rend_ClearBoundTextures();
 				GL_BindFramebufferTexture(levels[level - 1]->ColorTextureForRead(), 0, GL_LINEAR);
 				AODrawFullscreen(levels[level]->Handle(), widths[level], heights[level]);
@@ -898,6 +934,7 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 				ColorFramebuffer* target = level == 0 ? &ao_blur_framebuffer : &ao_dual_up;
 				if (level != 0) target->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
 				glUniform2f(AOCachedUniform(dual_up_shader, "offset"), 0.5f / (float)widths[level + 1], 0.5f / (float)heights[level + 1]);
+				glUniform2f(AOCachedUniform(dual_up_shader, "shift"), level == 0 ? -dual_phase_x : 0.0f, level == 0 ? -dual_phase_y : 0.0f);
 				rend_ClearBoundTextures();
 				GL_BindFramebufferTexture(coarse->ColorTextureForRead(), 0, GL_LINEAR);
 				GL_BindFramebufferTexture(levels[level]->ColorTextureForRead(), 1, GL_NEAREST);

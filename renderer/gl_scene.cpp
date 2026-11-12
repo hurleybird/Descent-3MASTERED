@@ -2469,6 +2469,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         auto ao_preferences = OpenGL_preferred_state;
         if (AutomatedCaptureFrameIndex() >= 0 && FindArg("-scene-ao-debug-probe"))
             ao_preferences.ao_debug_preview = true;
+        // Temporal-noise fixture: expose what the spatial filter alone leaves.
+        if (AutomatedCaptureFrameIndex() >= 0) if (const int probe = FindArg("-scene-ao-temporal-blend-probe"))
+            if (const char* value = GetArg(probe+1)) ao_preferences.ao_temporal_blend = float(atof(value));
         const auto estimate = ao.Evaluate(inputs,ao_preferences);
         if (!estimate.ao_texture) Error("Scheduled occlusion estimate is missing");
         BindSceneTables();

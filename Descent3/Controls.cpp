@@ -394,11 +394,11 @@ void ReadPlayerControls(game_controls *controls)
 			controls->vertical_thrust = LIMIT_VERT;
 		}
 		else if (AutomatedCaptureForcesForwardInput())
-			controls->forward_thrust = LIMIT_FORWARD;
+			controls->forward_thrust = LIMIT_FORWARD * AutomatedCaptureInputScale();
 		if (AutomatedCaptureForcesUpInput())
-			controls->vertical_thrust = LIMIT_VERT;
+			controls->vertical_thrust = LIMIT_VERT * AutomatedCaptureInputScale();
 		if (AutomatedCaptureForcesHeadingInput())
-			controls->heading_thrust = LIMIT_HEADING;
+			controls->heading_thrust = LIMIT_HEADING * AutomatedCaptureInputScale();
 		const bool capture_primary_down =
 			AutomatedCaptureForcesPrimaryFireInput();
 		if (capture_primary_down)
