@@ -312,6 +312,7 @@ void AOResources::DestroyShaders()
 	dual_down_shader.Destroy();
 	dual_up_shader.Destroy();
 	hex_shader.Destroy();
+	star5_shader.Destroy();
 	hex_up_shader.Destroy();
 	temporal_shader.Destroy();
 	if (noise_texture)
@@ -427,6 +428,34 @@ void main()
     result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
 }
 )GLSL";
+// Optional cheaper resample (-scene-ao-hex-down5): the asset's 5-tap star,
+// centre 0.5 and four diagonal bilinear taps 0.125, same depth weighting.
+static const char* aoStar5FragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;
+uniform vec2 dist;          // destination texel * distance
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv).xy;
+    float total_ao = 0.5 * c.x, total_w = 0.5;
+    const vec2 taps[4] = vec2[4](vec2(1,1), vec2(-1,1), vec2(1,-1), vec2(-1,-1));
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 s = texture(heh, outuv + taps[i] * dist).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = 0.125 * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+static bool AOHexBlurStarResample()
+{
+	static const bool star = FindArg((char*)"-scene-ao-hex-down5") != 0;
+	return star;
+}
 static const char* aoHexUpFragmentSrc = R"GLSL(#version 450 core
 in vec2 outuv;
 out vec4 result;
@@ -734,6 +763,9 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			hex_shader.AttachSource(blitVertexSrc, aoHexFragmentSrc);
 			hex_shader.Use();
 			glUniform1i(hex_shader.FindUniform("heh"), 0);
+			star5_shader.AttachSource(blitVertexSrc, aoStar5FragmentSrc);
+			star5_shader.Use();
+			glUniform1i(star5_shader.FindUniform("heh"), 0);
 			hex_up_shader.AttachSource(blitVertexSrc, aoHexUpFragmentSrc);
 			hex_up_shader.Use();
 			glUniform1i(hex_up_shader.FindUniform("heh"), 0);
@@ -762,7 +794,17 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			for (int pass = 0; pass < 1 + AOHexBlurExtraPasses(); ++pass)
 			{
 				ColorFramebuffer* target = reference[pass & 1];
-				glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
+				if (pass == 0 && AOHexBlurStarResample())
+				{
+					star5_shader.Use();
+					glUniform1f(star5_shader.FindUniform("sharpness"), sharpness);
+					glUniform2f(star5_shader.FindUniform("dist"), texel_x * distances[0], texel_y * distances[0]);
+				}
+				else
+				{
+					hex_shader.Use();
+					glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
+				}
 				rend_ClearBoundTextures();
 				GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
 				AODrawFullscreen(target->Handle(), reference_width, reference_height);
