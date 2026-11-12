@@ -2,8 +2,9 @@
 
     py renderer-ao-temporal-analyze.py <output-root> [report-dir]
 
-Frames are the AO-only debug view (grey = AO, HUD/cockpit keep their colour).
-All numbers are in 8-bit display levels on AO-only pixels.
+Frames are the AO-only debug view (grey = AO, HUD keeps its colour). Analysis
+is limited to the world area above the cockpit, minus coloured HUD pixels.
+All numbers are in 8-bit display levels on those pixels.
 
 Fixed-camera cases (static, phase):
     per-pixel temporal standard deviation and peak-to-peak range over the run.
@@ -50,6 +51,12 @@ def load(root, tag):
         m[1:, :] &= mask[:-1, :]; m[:-1, :] &= mask[1:, :]
         m[:, 1:] &= mask[:, :-1]; m[:, :-1] &= mask[:, 1:]
         mask = m
+    # The cockpit is grey too, and its displays animate. Keep to the world area
+    # above it and inside the HUD margins; colour alone cannot tell them apart.
+    height, width = mask.shape
+    region = np.zeros_like(mask)
+    region[int(height * 0.10):int(height * 0.52), int(width * 0.12):int(width * 0.88)] = True
+    mask &= region
     return stack, mask
 
 

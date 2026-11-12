@@ -25,7 +25,9 @@
 set -u
 RUNTIME=${1:?runtime dir}; OUT=${2:?output root}
 SAVE=${3:-saveg003}; W=${4:-3840}; H=${5:-2160}
-FIRST=100; LAST=131
+# Well after load: AO history is not established for the first couple of
+# hundred frames of these saves, which would swamp every case with noise.
+FIRST=400; LAST=431
 SEEDS=C:/tmp/D3RendererVerification/seeds
 win() { cygpath -w "$1"; }
 cp "$SEEDS/savegame/$SAVE" "$SEEDS/savegame/$SAVE.cnt" "$RUNTIME/savegame/"
@@ -49,7 +51,7 @@ for method in sep dual hex; do
         T=""; [ $temporal = t0 ] && T="-scene-ao-temporal-blend-probe 0"
         run "$method-static-$temporal" $M $T
         [ $method != sep ] && run "$method-phase-$temporal" $M $T -scene-ao-grid-phase-probe
-        run "$method-slow-$temporal" $M $T -capture-heading -capture-heading-from 40 -capture-input-scale 0.0025
-        run "$method-medium-$temporal" $M $T -capture-heading -capture-heading-from 40 -capture-input-scale 0.02
+        run "$method-slow-$temporal" $M $T -capture-heading -capture-heading-from 340 -capture-input-scale 0.0025
+        run "$method-medium-$temporal" $M $T -capture-heading -capture-heading-from 340 -capture-input-scale 0.02
     done
 done
