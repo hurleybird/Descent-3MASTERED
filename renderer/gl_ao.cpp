@@ -463,6 +463,18 @@ static int AOHexBlurReference()
 	}();
 	return reference;
 }
+// Additional hexagonal passes after the resample: 0, 1 (1.5 texels) or 2 (1.5, 2.5).
+static int AOHexBlurExtraPasses()
+{
+	static const int passes = [] {
+		const int argument = FindArg((char*)"-scene-ao-hex-passes");
+		const char* value = argument ? GetArg(argument + 1) : nullptr;
+		if (!value) return 2;
+		const int parsed = atoi(value);
+		return parsed < 0 ? 0 : parsed > 2 ? 2 : parsed;
+	}();
+	return passes;
+}
 static bool AOHexBlurPlain()
 {
 	static const bool plain = FindArg((char*)"-scene-ao-hex-blur-plain") != 0;
@@ -747,7 +759,7 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 			// Resample, then two blur passes: sample distances in reference texels.
 			const float distances[3] = { 0.5f, 1.5f, 2.5f };
 			ColorFramebuffer* source = &ao_framebuffer;
-			for (int pass = 0; pass < 3; ++pass)
+			for (int pass = 0; pass < 1 + AOHexBlurExtraPasses(); ++pass)
 			{
 				ColorFramebuffer* target = reference[pass & 1];
 				glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
