@@ -15,6 +15,8 @@ SET (RENDERER_SOURCES
 		renderer/SceneTerrain.cpp
 		renderer/SceneFog.cpp
 		renderer/gl_scene.cpp
+		renderer/RenderThread.cpp
+		renderer/RenderThread.h
 		renderer/HardwareInternal.h
 		renderer/RendererConfig.h
 		renderer/globalvars.cpp

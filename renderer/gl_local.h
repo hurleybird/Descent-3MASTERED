@@ -861,6 +861,7 @@ public:
 	// Clears the texture cache
 	void ResetCache() override;
 	void RetireScene() override;
+	void ThreadMakeCurrent(bool current) override;
 
 	//DRAWING
 
