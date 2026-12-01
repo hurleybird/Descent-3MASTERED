@@ -457,6 +457,10 @@ uniform samplerBuffer scene_fog_nodes;
 uniform sampler3D scene_fog_field;
 uniform vec4 fragment_mapping; // raster pixel -> owning scene pixel (scale, offset)
 uniform float fog_field_range;
+uniform vec2 fog_ray_density;
+#if SCENE_FOG_MODE == 3
+uniform sampler2DArray fog_intervals;
+#endif
 #if SCENE_DISPLAY_FOG
 uniform usampler2D display_fog;
 uniform int display_fog_active;
@@ -521,6 +525,19 @@ vec3 scenePixelLighting(vec3 world) {
 #endif
     return sceneDynamicLighting(world,primitive_influences);
 }
+#if SCENE_FOG_MODE == 3
+// One header encodes up to two occupied forward-depth intervals, possibly
+// from different volumes. A negative exit selects the second density; a
+// negative first entry marks a column owned by the depth-curve repair.
+float intervalDepth(vec4 record,float z) {
+    vec2 path=max(min(vec2(z),abs(record.yw))-record.xz,vec2(0));
+    return dot(path,mix(vec2(fog_ray_density.x),vec2(fog_ray_density.y),lessThan(record.yw,vec2(0))));
+}
+float repairedColumn(ivec2 p,int slice,float t) {
+    vec4 q=texelFetch(scene_fog_field,ivec3(p,slice+1),0);
+    return mix(q.y,q.x,t)+q.z*min(t*(1.-q.w),(1.-t)*q.w);
+}
+#endif
 vec3 applySceneFog(vec3 radiance,out float transmission) {
     transmission = 1.0;
     // No medium can contribute: preserve transmission without constructing
@@ -562,6 +579,39 @@ vec3 applySceneFog(vec3 radiance,out float transmission) {
     float optical_depth = 0.0;
     vec3 weighted_color = vec3(0);
     bool refine_fog = true;
+#if SCENE_FOG_MODE == 3
+    {
+        float z=max(0.0,dot(delta,camera_forward));
+        vec2 uv=vec2(dot(delta,camera_right),dot(delta,camera_up))/max(z,1.e-6)*projection.xy+projection.zw;
+        ivec2 dims=textureSize(scene_fog_field,0).xy;
+        vec2 location=(uv*.5+.5)*vec2(dims)-.5, f=fract(location);
+        ivec2 p=ivec2(floor(location));
+        ivec2 a=clamp(p,ivec2(0),dims-1),b=clamp(p+1,ivec2(0),dims-1);
+        vec4 r0=texelFetch(fog_intervals,ivec3(a,0),0),r1=texelFetch(fog_intervals,ivec3(b.x,a.y,0),0);
+        vec4 r2=texelFetch(fog_intervals,ivec3(a.x,b.y,0),0),r3=texelFetch(fog_intervals,ivec3(b,0),0);
+        vec4 d=vec4(intervalDepth(r0,z),intervalDepth(r1,z),intervalDepth(r2,z),intervalDepth(r3,z));
+        bvec4 spill=lessThan(vec4(r0.x,r1.x,r2.x,r3.x),vec4(0));
+        if(any(spill)) {
+            float i=min(SCENE_CURVE_SLICES-1.,floor(sqrt(clamp(z/fog_field_range,0.,1.))*SCENE_CURVE_SLICES));
+            float stepz=fog_field_range/(SCENE_CURVE_SLICES*SCENE_CURVE_SLICES);
+            float t=clamp((z-i*i*stepz)/((2.*i+1.)*stepz),0.,1.);
+            if(spill.x) d.x=repairedColumn(a,int(i),t);
+            if(spill.y) d.y=repairedColumn(ivec2(b.x,a.y),int(i),t);
+            if(spill.z) d.z=repairedColumn(ivec2(a.x,b.y),int(i),t);
+            if(spill.w) d.w=repairedColumn(b,int(i),t);
+        }
+        float sum=mix(mix(d.x,d.y,f.x),mix(d.z,d.w,f.x),f.y);
+        float lo=min(1.,min(min(d.x,d.y),min(d.z,d.w))),hi=min(1.,max(max(d.x,d.y),max(d.z,d.w)));
+        // Eligible colors have components in [0,1], so optical depth is
+        // the strongest channel in the original RGBA contrast test.
+        refine_fog=hi-lo>max(1./255.,hi*.25);
+        if(!refine_fog && fog_exterior==0) {
+            float amount=clamp(sum,0.,1.); transmission=1.-amount;
+            return mix(radiance,multiply_material!=0 ? vec3(1) : fog_additive!=0 ? vec3(0) : fog_field_color.rgb,amount);
+        }
+        optical_depth=sum; weighted_color=fog_field_color.rgb*sum;
+    }
+#endif
 #if SCENE_FOG_MODE == 2
     {
         float z = max(0.0,dot(delta,camera_forward));
@@ -846,7 +896,8 @@ void main() {
 // double-precision CPU boundary integrator. Never part of a timing capture.
 static void AuditSceneFogField(const d3scene::View& view,const d3scene::Camera& camera,
     const std::vector<d3scene::FogVolume>& volumes,const std::vector<uint32_t>& candidates,
-    int width,int height,float range,bool scalar_field,const d3scene::Vec3& color) {
+    int width,int height,float range,bool scalar_field,const d3scene::Vec3& color,
+    const float* intervals=nullptr) {
     const int slices=FogDepthSlices(scalar_field);
     std::vector<float> texels(size_t(width)*height*(slices+1)*4);
     glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
@@ -874,11 +925,22 @@ static void AuditSceneFogField(const d3scene::View& view,const d3scene::Camera& 
             c.forward.y+c.right.y*rx+c.up.y*ry,c.forward.z+c.right.z*rx+c.up.z*ry};
         const float ray_length = std::sqrt(ray.x*ray.x+ray.y*ray.y+ray.z*ray.z);
         const float forward = ray.x*c.forward.x+ray.y*c.forward.y+ray.z*c.forward.z;
+        const float* spans=intervals ? intervals+(size_t(y)*width+x)*4 : nullptr;
+        const bool analytic=spans && spans[0]>=0.f;
+        const auto interval_depth=[&](float z) {
+            float amount=0.f;
+            for(int k : {0,2}) {
+                const float end=spans[k+1];
+                const auto v=end<0 ? candidates.back() : candidates.front();
+                amount+=(std::max)(0.f,(std::min)(z,std::abs(end))-spans[k])/volumes[v].depth;
+            }
+            return amount;
+        };
         if (scalar_field) for (int j=1;j<=slices;++j) {
             const float* r=texels.data()+((size_t(j)*height+y)*width+x)*4;
             // Check real between-knot values, including the stored turning
             // point, against sorted double-precision ray crossings on the CPU.
-            for (float t : {.37f,r[3]}) {
+            for (float t : {.37f,analytic ? .73f : r[3]}) {
                 if (!(t>0 && t<1)) continue;
                 const float z=range*((j-1)*(j-1)+t*(2*j-1))/(slices*slices);
                 const d3scene::Vec3 endpoint{c.position.x+ray.x*z/forward,c.position.y+ray.y*z/forward,c.position.z+ray.z*z/forward};
@@ -889,15 +951,16 @@ static void AuditSceneFogField(const d3scene::View& view,const d3scene::Camera& 
                     const d3scene::Vec3 direction{ray.x/ray_length,ray.y/ray_length,ray.z/ray_length};
                     expected+=d3scene::fogOccupiedRayLength(v,c.position,direction,z*ray_length/forward,winding[i],start)*forward/(ray_length*v.depth);
                 }
-                const float actual=r[1]+(r[0]-r[1])*t+r[2]*std::min(t*(1-r[3]),(1-t)*r[3]);
+                const float actual=analytic ? interval_depth(z) :
+                    r[1]+(r[0]-r[1])*t+r[2]*std::min(t*(1-r[3]),(1-t)*r[3]);
                 if (!std::isfinite(actual)) Error("Non-finite interior fog value");
                 if(std::abs(expected-actual)>interior_error) {
                     interior_error=std::abs(expected-actual);
                     worst_column_x=x;worst_column_y=y;worst_cell=j;worst_t=t;
                     worst_interior_expected=expected;worst_interior_actual=actual;
-                    std::copy_n(r,4,worst_record);
+                    std::copy_n(analytic ? spans : r,4,worst_record);
                 }
-                ++interior_samples; if(r[2]!=0) ++curved_samples;
+                ++interior_samples; if(!analytic && r[2]!=0) ++curved_samples;
             }
         }
         for (int probe : {0,1,4,12,24,40,55,64}) {
@@ -918,7 +981,8 @@ static void AuditSceneFogField(const d3scene::View& view,const d3scene::Camera& 
             }
             const size_t offset = ((size_t(slice)*height+y)*width+x)*4;
             for (int channel = 0; channel < 4; ++channel) {
-                const float actual = scalar_field ? texels[offset]*tint[channel] : texels[offset+channel];
+                const float actual = analytic ? interval_depth(z)*tint[channel] :
+                    scalar_field ? texels[offset]*tint[channel] : texels[offset+channel];
                 if (!std::isfinite(actual)) Error("Non-finite fog field texel");
                 const double error = std::abs(actual-expected[channel]);
                 maximum_union_error = (std::max)(maximum_union_error,std::abs(actual-occupied_expected[channel]));
@@ -1003,6 +1067,8 @@ void GL4Renderer::DestroySceneResources() {
     scene_fog_nodes_texture = 0;
     if (scene_fog_field_texture) glDeleteTextures(1,&scene_fog_field_texture);
     scene_fog_field_texture = 0;
+    if(scene_fog_intervals) glDeleteTextures(1,&scene_fog_intervals);
+    scene_fog_intervals=0; scene_interval_width=scene_interval_height=0;
     if(display_fog_image) glDeleteTextures(1,&display_fog_image);
     display_fog_image=0; display_fog_width=display_fog_height=0;
     scene_fog_field_width = scene_fog_field_height = 0;
@@ -1804,7 +1870,7 @@ void GL4Renderer::EnsureSceneLifetime(const d3scene::Presentation& presentation)
     }
 }
 GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass,bool shadows) {
-    const size_t index = (uniform_lights ? 12 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 24 : 0)+(shadows ? 48 : 0);
+    const size_t index = (uniform_lights ? 16 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 32 : 0)+(shadows ? 64 : 0);
     const bool cached=DisplayFogRequested() && fog_mode==2 && !unlit_pass && !layer_interface;
     auto& program = scene_programs[index];
     if (program.shader.Handle()) return program;
@@ -1878,6 +1944,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.specular_texture = scene_shader.FindUniform("specular_texture");
     scene_uniforms.scene_fog = scene_shader.FindUniform("scene_fog");
     scene_uniforms.fog_field_range = scene_shader.FindUniform("fog_field_range");
+    scene_uniforms.fog_ray_density = scene_shader.FindUniform("fog_ray_density");
     scene_uniforms.display_fog_active = scene_shader.FindUniform("display_fog_active");
     scene_uniforms.display_fog_mapping = scene_shader.FindUniform("display_fog_mapping");
     scene_uniforms.fog_field_color = scene_shader.FindUniform("fog_field_color");
@@ -1919,15 +1986,16 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     glUniform1i(scene_uniforms.scene_fog,6);
     glUniform1i(scene_shader.FindUniform("scene_fog_field"),12);
     glUniform1i(scene_shader.FindUniform("display_fog"),14);
+    glUniform1i(scene_shader.FindUniform("fog_intervals"),14);
     glUniform1i(scene_shader.FindUniform("scene_fog_nodes"),13);
     glUniform1i(scene_uniforms.scene_occlusion,11);
     glUniform1i(scene_uniforms.opaque_depth,7);
     return program;
 }
 
-GL4Renderer::FogFieldProgram& GL4Renderer::FogProgram(bool scalar_field,bool half_field,int event_mode) {
+GL4Renderer::FogFieldProgram& GL4Renderer::FogProgram(bool scalar_field,bool half_field,FogKernel kernel) {
     const size_t format=(scalar_field ? 2 : 0)+(half_field ? 1 : 0);
-    auto& target = scene_fog_field_programs[format+4*event_mode];
+    auto& target = scene_fog_field_programs[format+4*size_t(kernel)];
     auto& scene_fog_field_shader = target.shader;
     if (scene_fog_field_shader.Handle()) return target;
     PERF_MARKER_SCOPE("Scene.FirstUse.FogProgram");
@@ -1939,9 +2007,10 @@ GL4Renderer::FogFieldProgram& GL4Renderer::FogProgram(bool scalar_field,bool hal
     source += FogFieldDefinitions();
     source += SceneFogIntersectionShader;
     source += "\n#define SCENE_FOG_SLICES "+std::to_string(FogDepthSlices(scalar_field))+"\n";
-    if (event_mode == 1) source += "\n#define SCENE_FOG_COMPACT 1\n#define SCENE_FOG_EVENT_CAPACITY "+
+    if (kernel==FogKernel::CompactBins) source += "\n#define SCENE_FOG_COMPACT 1\n#define SCENE_FOG_EVENT_CAPACITY "+
         std::to_string(FindArg("-scene-fog-compact-single-probe") ? 1 : 8)+"\n";
-    if (event_mode == 2) source += "\n#define SCENE_FOG_OVERFLOW_REPAIR 1\n";
+    if (kernel==FogKernel::Repair) source += "\n#define SCENE_FOG_OVERFLOW_REPAIR 1\n";
+    if (kernel==FogKernel::Intervals) source += "\n#define SCENE_FOG_INTERVALS 1\n";
     source += "\n#define SCENE_FOG_LANES "+std::to_string(SceneFogFieldColumns*field_rows)+"\n";
     source += "\n#define SCENE_FOG_GROUP_X "+std::to_string(SceneFogFieldColumns)+"\n";
     source += "\n#define SCENE_FOG_GROUP_Y "+std::to_string(field_rows)+"\n";
@@ -2059,6 +2128,7 @@ void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
     if (has_fog) {
         const bool field = SceneFogFieldEnabled(d3scene::Camera{});
         prepare(field ? 2 : 1);
+        if(field && !DisplayFogRequested()) prepare(3);
         if (field) {
             // Single-color fog in half storage is the usual field. The view
             // still chooses the precision it actually needs; never downshift
@@ -2168,7 +2238,14 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     check_scene_error("frame upload");
     const bool field_fog = scene_view_fog.count && SceneFogFieldEnabled(visibility.camera);
     const bool inline_lights = SceneInlineLightsEnabled();
-    const size_t fog_mode = scene_view_fog.count == 0 ? 0 : (field_fog ? 2 : 1);
+    const auto& fog_volumes = d3scene::fogVolumes(presentation.data());
+    d3scene::Vec3 field_color{};
+    const bool scalar_field=field_fog && !FindArg("-scene-fog-vector-field") &&
+        d3scene::fogFieldCommonColor(fog_volumes,scene_view_fog_volumes,field_color);
+    const bool ray_field=scalar_field && d3scene::fogIntervalLayoutEligible(scene_view_fog.count,field_color) &&
+        !DisplayFogRequested() && !FindArg("-scene-fog-depth-field") &&
+        !(AutomatedCaptureFrameIndex()>=0 && (FindArg("-scene-fog-full-bins-reference") || FindArg("-scene-fog-compact-single-probe")));
+    const size_t fog_mode = scene_view_fog.count == 0 ? 0 : (ray_field ? 3 : field_fog ? 2 : 1);
     const bool uniform_lights = presentation.data().lights.size() <= SceneUniformLightCapacity &&
         !(AutomatedCaptureFrameIndex() >= 0 && (FindArg("-scene-texture-lights-reference") ||
             (FindArg("-scene-light-storage-switch-probe") && (AutomatedCaptureFrameIndex()/10)%2 != 0)));
@@ -2305,7 +2382,6 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         if (diffuse_program.uniforms.volume_edge_only >= 0) glUniform1i(diffuse_program.uniforms.volume_edge_only,0);
         scene_shader.Use();
     }
-    const auto& fog_volumes = d3scene::fogVolumes(presentation.data());
     const auto fog_id = presentation.data().fog ? presentation.data().fog->id() : d3scene::AssetId{};
     // Boundary records belong to the immutable fog asset, not the last view.
     // Clear UI and auxiliary publications must not replace the world's data.
@@ -2422,8 +2498,6 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     // Experimental view-owned optical field. Resolution is deliberately
     // independent of SSAA/MSAA; all surface depths sample the same integral.
     float field_range = 0;
-    d3scene::Vec3 field_color{};
-    bool scalar_field = false;
     bool display_ready=false;
     GLuint display_oracle=0;
     GLint saved_oracle_slot=0,saved_oracle_buffer=0;
@@ -2460,8 +2534,6 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         field_range = 1;
         // A shared color factors out of the optical integral: store the shape
         // of the scalar depth curve instead of separate color components.
-        scalar_field = !FindArg("-scene-fog-vector-field") &&
-            d3scene::fogFieldCommonColor(fog_volumes,scene_view_fog_volumes,field_color);
         double density_bound = 0;
         for (auto index : scene_view_fog_volumes) {
             const auto& volume = fog_volumes[index];
@@ -2481,9 +2553,10 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
             d3scene::fogFieldFitsHalf(storage_bound,scene_view_fog_volumes.size());
         const int slices=FogDepthSlices(scalar_field);
         const GLenum field_format = half_field ? GL_RGBA16F : GL_RGBA32F;
-        const bool compact_events = !(AutomatedCaptureFrameIndex() >= 0 && FindArg("-scene-fog-full-bins-reference"));
-        auto& program = FogProgram(scalar_field,half_field,compact_events ? 1 : 0);
-        auto& repair_program = compact_events ? FogProgram(scalar_field,half_field,2) : program;
+        const bool compact_events = !ray_field && !(AutomatedCaptureFrameIndex() >= 0 && FindArg("-scene-fog-full-bins-reference"));
+        const auto kernel=ray_field ? FogKernel::Intervals : compact_events ? FogKernel::CompactBins : FogKernel::FullBins;
+        auto& program = FogProgram(scalar_field,half_field,kernel);
+        auto& repair_program = (ray_field || compact_events) ? FogProgram(scalar_field,half_field,FogKernel::Repair) : program;
         auto& scene_fog_field_shader = program.shader;
         auto& scene_fog_field_range = program.range;
         const int field_rows = SceneFogGroupRows();
@@ -2514,7 +2587,21 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         scene_fog_field_shader.Use();
         glUniform1f(scene_fog_field_range,field_range);
         glUniform1i(program.overflow_offset,int(scene_fog_tile_words));
-        glBindImageTexture(0,scene_fog_field_texture,0,GL_TRUE,0,GL_READ_WRITE,field_format);
+        if(ray_field) {
+            // A one-layer array keeps this binding independent of the 2D
+            // compositor scratch on the same unit. The projection and
+            // interval samplers never coexist in a linked program.
+            glActiveTexture(GL_TEXTURE14);
+            if(!scene_fog_intervals) glGenTextures(1,&scene_fog_intervals);
+            glBindTexture(GL_TEXTURE_2D_ARRAY,scene_fog_intervals);
+            if(width!=scene_interval_width || height!=scene_interval_height) {
+                glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA32F,width,height,1,0,GL_RGBA,GL_FLOAT,nullptr);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                scene_interval_width=width; scene_interval_height=height;
+            }
+            glBindImageTexture(0,scene_fog_intervals,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA32F);
+        } else glBindImageTexture(0,scene_fog_field_texture,0,GL_TRUE,0,GL_READ_WRITE,field_format);
         if (AutomatedCapturePending()) {
             glGenQueries(3,field_queries);
             glQueryCounter(field_queries[0],GL_TIMESTAMP);
@@ -2525,7 +2612,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glGetIntegeri_v(GL_SHADER_STORAGE_BUFFER_BINDING,0,&previous_tile_binding);
         glGetIntegerv(GL_SHADER_STORAGE_BUFFER_BINDING,&previous_storage_binding);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,scene_fog_tile_buffer);
-        const size_t tile_bytes=(size_t(scene_fog_tile_words)+(compact_events ? size_t(width)*height : 0))*sizeof(uint32_t);
+        const size_t tile_bytes=(size_t(scene_fog_tile_words)+(compact_events || ray_field ? size_t(width)*height : 0))*sizeof(uint32_t);
         if (!scene_fog_tile_capacity || tile_bytes>scene_fog_tile_capacity) {
             scene_fog_tile_capacity=(std::max)(size_t(4096),(tile_bytes+4095)&~size_t(4095));
             glBufferData(GL_SHADER_STORAGE_BUFFER,scene_fog_tile_capacity,nullptr,GL_STREAM_DRAW);
@@ -2539,8 +2626,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         scene_fog_field_shader.Use();
         if (field_queries[0]) glQueryCounter(field_queries[1],GL_TIMESTAMP);
         glDispatchCompute((width+SceneFogFieldColumns-1)/SceneFogFieldColumns,(height+field_rows-1)/field_rows,1);
-        if (compact_events) {
+        if (compact_events || ray_field) {
             glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+            if(ray_field) glBindImageTexture(0,scene_fog_field_texture,0,GL_TRUE,0,GL_READ_WRITE,field_format);
             repair_program.shader.Use();
             glUniform1f(repair_program.range,field_range);
             glUniform1i(repair_program.overflow_offset,int(scene_fog_tile_words));
@@ -2559,12 +2647,30 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glBindBuffer(GL_SHADER_STORAGE_BUFFER,GLuint(previous_storage_binding));
         glBindImageTexture(0,0,0,GL_FALSE,0,GL_WRITE_ONLY,GL_RGBA32F);
         glActiveTexture(GL_TEXTURE12); glBindTexture(GL_TEXTURE_3D,scene_fog_field_texture);
-        if (AutomatedCapturePending() && FindArg("-scene-fog-field-audit"))
+        if(ray_field && AutomatedCapturePending() && FindArg("-scene-fog-field-audit")) {
+            glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+            std::vector<float> records(size_t(width)*height*4);
+            glActiveTexture(GL_TEXTURE14);
+            glGetTexImage(GL_TEXTURE_2D_ARRAY,0,GL_RGBA,GL_FLOAT,records.data());
+            glActiveTexture(GL_TEXTURE12);
+            unsigned invalid=0,two=0;
+            for(size_t n=0;n<size_t(width)*height*4;n+=4) {
+                invalid+=records[n]<0; two+=records[n+3]!=0;
+            }
+            AutomatedCaptureLog("fog ray columns invalid=%u two=%u total=%d",invalid,two,width*height);
+            AuditSceneFogField(view,visibility.camera,fog_volumes,scene_view_fog_volumes,width,height,field_range,true,field_color,records.data());
+        }
+        if (!ray_field && AutomatedCapturePending() && FindArg("-scene-fog-field-audit"))
             AuditSceneFogField(view,visibility.camera,fog_volumes,scene_view_fog_volumes,width,height,field_range,scalar_field,field_color);
         if (AutomatedCapturePending()) AutomatedCaptureLog("scene fog field %dx%dx%d range=%.6g storage=%d channels=%d bound=%.9g",
             width,height,slices,field_range,half_field ? 16 : 32,4,storage_bound);
     }
     scene_shader.Use();
+    const auto set_ray_density=[&](GLint location) {
+        if(ray_field) glUniform2f(location,1.f/fog_volumes[scene_view_fog_volumes.front()].depth,
+            1.f/fog_volumes[scene_view_fog_volumes.back()].depth);
+    };
+    set_ray_density(scene_uniforms.fog_ray_density);
     glUniform1f(scene_uniforms.fog_field_range,field_range);
     glUniform4f(scene_uniforms.fog_field_color,field_color.x,field_color.y,field_color.z,scalar_field ? 1.f : 0.f);
     glUniform1i(scene_uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
@@ -2572,6 +2678,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         specialize_diffuse && !primary_diffuse ? &diffuse_program : nullptr}) {
         if (!program) continue;
         program->shader.Use();
+        set_ray_density(program->uniforms.fog_ray_density);
         glUniform1f(program->uniforms.fog_field_range,field_range);
         glUniform4f(program->uniforms.fog_field_color,field_color.x,field_color.y,field_color.z,scalar_field ? 1.f : 0.f);
         glUniform1i(program->uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);

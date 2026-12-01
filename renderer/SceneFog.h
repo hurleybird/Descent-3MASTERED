@@ -18,6 +18,9 @@ FogIntegrationMode chooseFogIntegration(FogIntegrationMode request,bool field_su
 bool fogFieldFitsHalf(double optical_bound,size_t volume_count);
 // Exact common-color factorization; densities may differ. False leaves color zero.
 bool fogFieldCommonColor(const std::vector<FogVolume>&,const std::vector<uint32_t>& candidates,Vec3& color);
+// The interval record tags two density sources, and measures spatial
+// contrast in opacity. Call only after proving a common color per view.
+bool fogIntervalLayoutEligible(size_t candidate_count,Vec3 common_color);
 // Room-owned media use the same conservative portal admission as geometry.
 // Missing/unowned room metadata stays admitted; visible faces are not required.
 bool fogMayReachView(const FogVolume&,const Presentation&,const PortalVisibility&);

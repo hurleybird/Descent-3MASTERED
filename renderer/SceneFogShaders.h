@@ -82,9 +82,13 @@ void main() {
 // once per ray, analytically integrated per cell, then accumulated in depth.
 static const char* SceneFogFieldComputeShader = R"GLSL(
 layout(local_size_x=SCENE_FOG_GROUP_X,local_size_y=SCENE_FOG_GROUP_Y) in;
+#if SCENE_FOG_INTERVALS
+layout(rgba32f,binding=0) writeonly uniform image2D fog_intervals;
+#else
 layout(SCENE_FOG_FIELD_FORMAT,binding=0) coherent uniform image3D fog_field_output;
+#endif
 uniform float fog_field_range;
-#if SCENE_FOG_COMPACT
+#if SCENE_FOG_COMPACT || SCENE_FOG_INTERVALS
 layout(std430,binding=0) buffer FogTiles {uint fog_tiles[];};
 #else
 layout(std430,binding=0) readonly buffer FogTiles {uint fog_tiles[];};
@@ -159,7 +163,11 @@ void crossingEvent(float z,float sign,float start) {
 #endif
 }
 void main() {
+#if SCENE_FOG_INTERVALS
+    ivec3 size=ivec3(imageSize(fog_intervals),1);
+#else
     ivec3 size = imageSize(fog_field_output);
+#endif
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pixel,size.xy))) return;
 #if SCENE_FOG_COMPACT || SCENE_FOG_OVERFLOW_REPAIR
@@ -181,6 +189,11 @@ void main() {
     vec3 inverse_direction = 1.0/vec3(parallel.x ? 1.0 : direction.x,
         parallel.y ? 1.0 : direction.y,parallel.z ? 1.0 : direction.z);
     float start = 0.0;
+#if SCENE_FOG_INTERVALS
+    vec4 spans=vec4(0);
+    int span_count=0;
+    bool valid=true;
+#endif
     float origin_side = dot(vec4(eye,1),fog_path_plane);
     if (origin_side < 0.0) {
         float advance = dot(direction,fog_path_plane.xyz);
@@ -195,6 +208,14 @@ void main() {
         if (!fogBounds(low.xyz,high.xyz,inverse_direction,parallel,length)) continue;
         // Each invocation owns an entire output column. Commit the preceding
         // volume before reading its prefix sums back for the next contribution.
+#if SCENE_FOG_INTERVALS
+        // Track enters and leaves separately: tile bit order is not ray
+        // order. A ray starting inside has an entry at the eye.
+        int inside=texelFetch(scene_influences,entry+3).r;
+        vec2 enters=vec2(0),leaves=vec2(0);
+        int ne=inside==1 ? 1 : 0,nl=0;
+        valid=valid && (inside==0 || inside==1);
+#else
         if (!first_volume) memoryBarrierImage();
         vec4 density=vec4(appearance.rgb,1.0)/appearance.w;
 #if SCENE_FOG_COMPACT
@@ -206,6 +227,7 @@ void main() {
             event_shape[i*SCENE_FOG_LANES+lane]=vec2(0);
 #endif
         }
+#endif
 #endif
         int field_base=view_nodes*4-SCENE_FOG_HEADER_WORDS;
         int first=field_base+texelFetch(scene_influences,field_base).r;
@@ -228,10 +250,39 @@ void main() {
                     fieldEdge(texelFetch(scene_fog_nodes,record+2),ndc,flags,1) &&
                     fieldEdge(texelFetch(scene_fog_nodes,record+3),ndc,flags,2)) {
                     float sign=dot(inward.xyz,direction)>0.0 ? 1.0 : -1.0;
+#if SCENE_FOG_INTERVALS
+                    float t=crossing*forward_scale;
+                    if(sign>0.0) { if(ne<2) enters[ne]=t; ++ne; }
+                    else { if(nl<2) leaves[nl]=t; ++nl; }
+#else
                     crossingEvent(crossing*forward_scale,sign,start*forward_scale);
+#endif
                 }
             }
         }
+#if SCENE_FOG_INTERVALS
+        // Sorted events must alternate. More crossings, inconsistent
+        // windings, or overlapping sheets use the original depth curve;
+        // the second dispatch repairs the entire column before shading.
+        if(ne==nl+1 && nl<2) { leaves[nl]=fog_field_range; ++nl; }
+        if(ne>2 || ne!=nl) {valid=false; continue;}
+        if(ne==2) {
+            enters=vec2(min(enters.x,enters.y),max(enters.x,enters.y));
+            leaves=vec2(min(leaves.x,leaves.y),max(leaves.x,leaves.y));
+            if(leaves.x>enters.y) valid=false;
+        }
+        for(int j=0;j<ne;++j) {
+            if(leaves[j]<enters[j]) valid=false;
+            float a=max(start*forward_scale,enters[j]),b=leaves[j];
+            if(a<b) {
+                vec2 segment=vec2(a,candidate==0 ? b : -b);
+                if(span_count==0) spans.xy=segment;
+                else if(span_count==1) spans.zw=segment;
+                else valid=false;
+                ++span_count;
+            }
+        }
+#else
         float winding=float(texelFetch(scene_influences,entry+3).r);
 #if SCENE_FOG_COMPACT
         if (event_overflow) { fog_tiles[overflow_address]=1u; return; }
@@ -317,8 +368,14 @@ void main() {
             winding+=slope;
         }
         first_volume=false;
+#endif
     }
+#if SCENE_FOG_INTERVALS
+    imageStore(fog_intervals,pixel,valid ? spans : vec4(-1,0,0,0));
+    fog_tiles[fog_overflow_offset+pixel.y*size.x+pixel.x]=valid ? 0u : 1u;
+#else
     if (first_volume) for (int slice=0;slice<size.z;++slice)
         imageStore(fog_field_output,ivec3(pixel,slice),vec4(0));
+#endif
 }
 )GLSL";

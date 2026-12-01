@@ -169,6 +169,7 @@ class GL4Renderer : public IRenderer
 		GLint specular_texture = -1;
 		GLint scene_fog = -1;
 		GLint fog_field_range = -1;
+		GLint fog_ray_density = -1;
 		GLint display_fog_active = -1;
 		GLint display_fog_mapping = -1;
 		GLint fog_field_color = -1;
@@ -194,7 +195,7 @@ class GL4Renderer : public IRenderer
 	void DestroyScenePrograms();
 	// Light storage x fog mode x layer interface x lighting contract. Level
 	// loading prepares common combinations; the rest link on first use.
-	std::array<SceneProgram,96> scene_programs;
+	std::array<SceneProgram,128> scene_programs;
 	ShaderProgram shadow_writer;
 	GLint shadow_model_uniform=-1,shadow_face_uniform=-1,shadow_lamp_uniform=-1;
 	GLuint shadow_cube = 0, shadow_fbo = 0, shadow_depth = 0;
@@ -246,14 +247,17 @@ class GL4Renderer : public IRenderer
 	SceneFogGpu scene_empty_fog;
 	GLuint scene_fog_nodes_texture = 0; // float view of the shared per-view influence stream
 	struct FogFieldProgram { ShaderProgram shader; GLint range = -1, overflow_offset = -1; };
-	FogFieldProgram& FogProgram(bool scalar_field,bool half_field,int event_mode);
+	enum class FogKernel { FullBins, CompactBins, Repair, Intervals };
+	FogFieldProgram& FogProgram(bool scalar_field,bool half_field,FogKernel kernel);
 	void PrepareFogTileProgram();
 	void PrepareFogExecution();
 	void BuildDisplayFog(GLuint depth_texture,const d3scene::Rect&,float near_z,float field_range,bool diagnostic);
 	void RenderViewImage(const d3scene::PreparedViewImage&,GLint color_format);
 	int prepared_fog_samples = -1;
-	std::array<FogFieldProgram,12> scene_fog_field_programs;
+	std::array<FogFieldProgram,16> scene_fog_field_programs;
 	GLuint scene_fog_field_texture = 0;
+	GLuint scene_fog_intervals = 0;
+	int scene_interval_width = 0, scene_interval_height = 0;
 	GLuint display_fog_image = 0;
 	int display_fog_width = 0, display_fog_height = 0;
 	ShaderProgram display_fog_program;

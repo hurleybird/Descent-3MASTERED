@@ -57,6 +57,9 @@ FogIntegrationMode chooseFogIntegration(FogIntegrationMode request,bool field_su
     if (request == FogIntegrationMode::Field) throw std::invalid_argument("Requested fog field requires compute support");
     return FogIntegrationMode::Exact;
 }
+bool fogIntervalLayoutEligible(size_t count,Vec3 c) {
+    return count>0 && count<=2 && c.x>=0 && c.x<=1 && c.y>=0 && c.y<=1 && c.z>=0 && c.z<=1;
+}
 bool fogFieldCommonColor(const std::vector<FogVolume>& volumes,const std::vector<uint32_t>& candidates,Vec3& color) {
     color = {};
     if (candidates.empty()) return false;

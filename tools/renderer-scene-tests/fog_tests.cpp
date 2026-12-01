@@ -160,6 +160,11 @@ int runFogTests() {
         volumes[2].color = {.25f,.5f,.5f};
         Vec3 color{1,1,1};
         check(!fogFieldCommonColor(volumes,{},color) && color.x == 0,"Empty field has a common color");
+        check(fogIntervalLayoutEligible(1,{0,1,.5f}) && fogIntervalLayoutEligible(2,{1,1,1}),
+            "One or two normalized fog media should support tagged intervals");
+        check(!fogIntervalLayoutEligible(0,{}) && !fogIntervalLayoutEligible(3,{}) &&
+            !fogIntervalLayoutEligible(1,{1.01f,0,1}) && !fogIntervalLayoutEligible(2,{0,-.1f,1}),
+            "Unsupported density count or color escaped the full fog field");
         check(fogFieldCommonColor(volumes,{0,1},color) && color.x == .25f && color.z == .75f,
             "Density differences prevent exact color factorization");
         check(!fogFieldCommonColor(volumes,{0,2},color) && color.z == 0,"Mixed colors collapsed into scalar field");
