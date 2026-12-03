@@ -51,11 +51,23 @@ d3scene::VolumeGrid extractVolume(const room& source) {
     return grid;
 }
 
+GameRoomShading RoomShading = nullptr;
+const std::vector<d3scene::Vec3>& shadingNormals(const room& source) {
+    static const std::vector<d3scene::Vec3> none;
+    return RoomShading ? RoomShading(int(&source-Rooms)) : none;
+}
+
 // Compare only after a producer invalidation (or in the explicit audit). Normal
 // frames do not rediscover immutable level geometry by walking every corner.
 bool matches(const d3scene::MeshGeometry& geometry, const room& source) {
     if (geometry.vertices.size() != static_cast<size_t>(source.num_verts) ||
         geometry.polygons.size() != static_cast<size_t>(source.num_faces)) return false;
+    // A neighbouring room's change turns the corners this one shares with it.
+    const auto& shading = shadingNormals(source);
+    if (geometry.shading_normals.size() != shading.size()) return false;
+    for (size_t i = 0; i < shading.size(); ++i)
+        if (geometry.shading_normals[i].x != shading[i].x || geometry.shading_normals[i].y != shading[i].y ||
+            geometry.shading_normals[i].z != shading[i].z) return false;
     for (int i = 0; i < source.num_verts; ++i)
         if (!same(geometry.vertices[i], source.verts[i])) return false;
     for (int i = 0; i < source.num_faces; ++i) {
@@ -90,6 +102,7 @@ d3scene::MeshGeometry extractGeometry(const room& source) {
         }
         geometry.polygons.push_back(std::move(polygon));
     }
+    geometry.shading_normals = shadingNormals(source);
     return geometry;
 }
 }
@@ -106,6 +119,7 @@ void InvalidateGameSceneAppearance() {
     if (++AppearanceEpoch == 0) throw std::overflow_error("Room appearance epoch exhausted");
 }
 uint64_t GameSceneGeometryRevision() { return GeometryEpoch; }
+void SetGameRoomShading(GameRoomShading source) { RoomShading = source; }
 uint64_t GameSceneAppearanceRevision() { return AppearanceEpoch; }
 uint64_t AllocateGamePresentationSequence() {
     if (Sequence == std::numeric_limits<uint64_t>::max())

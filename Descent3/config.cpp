@@ -1935,6 +1935,8 @@ struct video_menu
 };
 
 static video_menu* Config_active_video_menu = NULL;
+static struct details_menu* Config_active_details_menu = NULL;
+static void ConfigCaptureSetDynamicLights();
 static newuiMenu* Config_active_options_menu = NULL;
 static void (*Config_options_old_ui_callback)() = NULL;
 static const char* Config_options_capture_output = NULL;
@@ -1955,6 +1957,8 @@ static void ConfigOptionsUICallback()
 		*video.sampling_quality = SamplingQualityToIndex(2,4);
 		video.sheet->UpdateChanges();
 	}
+	if (Config_options_capture_output && Config_options_capture_frames == 3 && FindArg("-capture-options-lights"))
+		ConfigCaptureSetDynamicLights();
 	if (Config_options_capture_output && Config_options_capture_frames >= 5)
 	{
 		// Capture after this UI frame has been drawn and composited. Modal UI
@@ -2373,6 +2377,7 @@ struct details_menu
 	int* motion_blur;
 	int motion_blur_applied_index;
 	bool* cockpit, * weather, * skyboxes, * draw_distance;
+	bool* dynamic_shadows, * soft_shadows, * angle_falloff, * light_smoothing, * dynamic_bounce, * baked_lighting;
 	short* motion_blur_strength;
 
 	static float SliderValue(short value)
@@ -2442,6 +2447,19 @@ struct details_menu
 		weather = sheet->AddLongCheckBox("Weather", Render_enhanced_weather);
 		skyboxes = sheet->AddLongCheckBox("Skyboxes", Render_hires_skies);
 		draw_distance = sheet->AddLongCheckBox("Draw distance", Render_extended_draw_distance);
+
+		// What dynamic lights do beyond lighting: the first four need
+		// per-pixel lighting, and those after the first need the first; the
+		// smoothing is of the angle falloff. The last is a test: unticked,
+		// nothing baked lights anything, and what the dynamic lights do is
+		// seen alone.
+		sheet->NewGroup("Dynamic lights", 0, 150);
+		dynamic_shadows = sheet->AddLongCheckBox("Shadows", Render_preferred_state.dynamic_shadows);
+		soft_shadows = sheet->AddLongCheckBox("Soft shadows", Render_preferred_state.soft_shadows);
+		angle_falloff = sheet->AddLongCheckBox("Angle falloff", Render_preferred_state.light_angle_falloff);
+		light_smoothing = sheet->AddLongCheckBox("Smooth falloff", Render_preferred_state.light_smoothing);
+		dynamic_bounce = sheet->AddLongCheckBox("Bounced light", Render_preferred_state.dynamic_bounce);
+		baked_lighting = sheet->AddLongCheckBox("Baked lighting (test)", Render_preferred_state.baked_lighting);
 		return sheet;
 	};
 
@@ -2459,6 +2477,18 @@ struct details_menu
 		Render_enhanced_weather = *weather;
 		Render_hires_skies = *skyboxes;
 		Render_extended_draw_distance = *draw_distance;
+		if (Render_preferred_state.dynamic_shadows != *dynamic_shadows || Render_preferred_state.soft_shadows != *soft_shadows ||
+			Render_preferred_state.dynamic_bounce != *dynamic_bounce || Render_preferred_state.baked_lighting != *baked_lighting ||
+			Render_preferred_state.light_angle_falloff != *angle_falloff || Render_preferred_state.light_smoothing != *light_smoothing)
+		{
+			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
+			Render_preferred_state.soft_shadows = *soft_shadows;
+			Render_preferred_state.light_angle_falloff = *angle_falloff;
+			Render_preferred_state.light_smoothing = *light_smoothing;
+			Render_preferred_state.dynamic_bounce = *dynamic_bounce;
+			Render_preferred_state.baked_lighting = *baked_lighting;
+			rend_SetPreferredState(&Render_preferred_state);
+		}
 
 		sheet = NULL;
 	};
@@ -2502,10 +2532,48 @@ struct details_menu
 			rend_SetPreferredState(&Render_preferred_state);
 			changed = true;
 		}
+		if (sheet->HasChanged(dynamic_shadows) || sheet->HasChanged(soft_shadows) || sheet->HasChanged(dynamic_bounce) ||
+			sheet->HasChanged(baked_lighting) || sheet->HasChanged(angle_falloff) || sheet->HasChanged(light_smoothing))
+		{
+			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
+			Render_preferred_state.soft_shadows = *soft_shadows;
+			Render_preferred_state.light_angle_falloff = *angle_falloff;
+			Render_preferred_state.light_smoothing = *light_smoothing;
+			Render_preferred_state.dynamic_bounce = *dynamic_bounce;
+			Render_preferred_state.baked_lighting = *baked_lighting;
+			rend_SetPreferredState(&Render_preferred_state);
+			changed = true;
+		}
 		if (changed)
 			sheet->UpdateChanges();
 	};
 };
+
+// Capture-only: the dynamic-light choices are set through the detail page's
+// own checkboxes while the world is up, so that closing the menu must carry
+// them into it. The argument's digits are shadows, soft, bounced and, when
+// there are more, baked lighting, angle falloff and its smoothing.
+static void ConfigCaptureSetDynamicLights()
+{
+	if (!Config_active_details_menu || !Config_active_details_menu->sheet || !Config_active_options_menu ||
+		Config_active_options_menu->GetCurrentOption() != IDV_DCONFIG)
+		Error("Capture dynamic lights choice needs the detail page open");
+	const char* bits = GetArg(FindArg("-capture-options-lights") + 1);
+	if (!bits || strlen(bits) < 3)
+		Error("Capture dynamic lights choice needs three digits");
+	details_menu& details = *Config_active_details_menu;
+	*details.dynamic_shadows = bits[0] == '1';
+	*details.soft_shadows = bits[1] == '1';
+	*details.dynamic_bounce = bits[2] == '1';
+	if (bits[3])
+		*details.baked_lighting = bits[3] == '1';
+	if (bits[3] && bits[4])
+		*details.angle_falloff = bits[4] == '1';
+	if (bits[3] && bits[4] && bits[5])
+		*details.light_smoothing = bits[5] == '1';
+	details.sheet->UpdateChanges();
+	AutomatedCaptureLog("detail menu set dynamic lights %s", bits);
+}
 
 //////////////////////////////////////////////////////////////////
 //	new Options menu
@@ -2563,6 +2631,7 @@ void OptionsMenu()
 			ui_SuppressLeftMouseUntilRelease();
 
 			Config_active_video_menu = &video;
+			Config_active_details_menu = &details;
 			Config_active_options_menu = &menu;
 			Config_options_old_ui_callback = GetUICallback();
 			Config_options_capture_output = capture_options ? options_capture_output : NULL;
@@ -2612,6 +2681,7 @@ void OptionsMenu()
 			Config_options_capture_output = NULL;
 			Config_active_options_menu = NULL;
 			Config_active_video_menu = NULL;
+			Config_active_details_menu = NULL;
 
 			// get settings
 			hud.finish();

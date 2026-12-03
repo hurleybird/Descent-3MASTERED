@@ -333,6 +333,12 @@ struct renderer_preferred_state
 	float afterburner_pixel_blur_multiplier;
 	ubyte anisotropy; //1 (off), 2, 4, 8, or 16. Effective only with mipmaps.
 	bool vsync;
+	bool dynamic_shadows = false;
+	bool soft_shadows = true;     // dynamic shadows take their emitters' size; off, every emitter is a point
+	bool light_angle_falloff = true;  // with shadows, dynamic light falls off as a surface turns from its emitter
+	bool light_smoothing = true;  // that angle turns across the flat faces of a rounded surface instead of stepping at their edges
+	bool dynamic_bounce = false;  // shadowed emitters' light is carried on one bounce
+	bool baked_lighting = true;   // off, as a test, only dynamic emitters light anything; never saved
 };
 
 enum renderer_ao_class

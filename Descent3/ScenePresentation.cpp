@@ -607,7 +607,7 @@ void RenderGameModelImage(GameSceneResources& resources,const GameModelImage& re
 }
 
 void PrepareGameInspectionBanner(d3scene::FrameData& data) {
-    if (!SceneGeometryInspection()) return;
+    if (!SceneGeometryInspection() || (FindArg("-capture-frame") && FindArg("-capture-shadow-lab"))) return;
     SceneTextStyle style; style.font = HUD_FONT; style.color = {1,220/255.f,80/255.f}; style.additive = true;
     int order = 0;
     for (int pass = 0; pass < 2; ++pass) PrepareSceneText(data,SceneInspectionBanner,order,12,12,

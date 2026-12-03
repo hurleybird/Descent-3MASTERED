@@ -63,6 +63,12 @@ struct MeshGeometry {
     std::vector<Vec3> vertex_colors; // empty means white; explicit authored Gouraud color
     std::vector<Vec2> raster_offsets; // optional raster-pixel offsets for batched background markers
     std::vector<MeshPolygon> polygons;
+    // Which way each corner is taken to face for the angle a dynamic light
+    // meets it at: one per corner, polygon after polygon. A rounded surface
+    // built of flat faces carries directions that turn across each face, so
+    // its light does not step at their edges. Empty means the corner's
+    // vertex normal, or its polygon's.
+    std::vector<Vec3> shading_normals;
 };
 bool operator==(const MeshGeometry& a, const MeshGeometry& b);
 class MeshAsset final {
@@ -813,6 +819,10 @@ struct Light {
     Vec3 position, color, direction{0,0,1};
     float radius = 0, falloff = 1, cone = 0;
     float specular_strength = 1;
+    // How large the glowing thing is. A point casts hard edges; an emitter of
+    // some size is partly hidden behind an edge, and its shadow softens with
+    // distance from whatever casts it.
+    float source_radius = 0;
     bool directional = false, headlight = false;
 };
 
@@ -1017,6 +1027,11 @@ struct FrameData {
     bool observation_inputs_prepared = false;
     bool draw_statistics = false; // opt-in detailed native-submission attribution
     Vec3 player_control_delta; // realized player-controlled translation, not camera motion
+    // Where the world is being watched from, for ranking which emitters get
+    // a shadow map. A property of the published world, not of any one view:
+    // every view of this frame shares the same shadowed emitters.
+    Vec3 shadow_focus;
+    bool has_shadow_focus = false;
     float afterburner_factor = 0;
     LightingQuality lighting_quality = LightingQuality::Pixel;
     std::vector<RoomState> rooms;

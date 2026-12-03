@@ -3093,6 +3093,107 @@ void GameRenderFrame(void)
 				AutomatedCaptureLog("scene real model audience fixture owner=%u marked=%d definition=%d",source.handle,marked,prototype);
 			}
 		}
+		if (AutomatedCaptureFrameIndex() == 0 && FindArg("-capture-shadow-caster-fixture") && Player_object) {
+			// A still body ahead and a still flare off the line to it: the body's
+			// shadow must fall across whatever lies beyond. Optional values:
+			// body distance ahead; flare ahead, right, up; robot definition.
+			const int at = FindArg("-capture-shadow-caster-fixture");
+			const auto setting = [&](int index,float fallback) {
+				const char* text = at+index < MAX_ARGS ? GameArgs[at+index] : nullptr;
+				return text && (isdigit(static_cast<unsigned char>(text[0])) || (text[0] == '-' && isdigit(static_cast<unsigned char>(text[1])))) ? float(atof(text)) : fallback;
+			};
+			int robot = int(setting(5,-1));
+			if (robot < 0) {
+				robot = GENOBJ_GUIDEBOT;
+				for (int i = 0; i <= Highest_object_index; ++i) if (Objects[i].type == OBJ_ROBOT) robot = Objects[i].id;
+			}
+			const int flare = FindWeaponName("Yellow flare");
+			const auto& pose = Player_object->orient;
+			auto body_position = Player_object->pos+pose.fvec*setting(1,14);
+			auto flare_position = Player_object->pos+pose.fvec*setting(2,5)+pose.rvec*setting(3,5)+pose.uvec*setting(4,1);
+			const int body = ObjCreate(OBJ_ROBOT,robot,Player_object->roomnum,&body_position,&pose);
+			const int light = flare < 0 ? -1 : ObjCreate(OBJ_WEAPON,flare,Player_object->roomnum,&flare_position,&pose,Player_object->handle);
+			if (body < 0 || light < 0) Error("Shadow caster fixture initialization failed");
+			Objects[body].control_type = CT_NONE; Objects[body].movement_type = MT_NONE; Objects[body].shields = 100000;
+			Objects[light].control_type = CT_NONE; Objects[light].movement_type = MT_NONE;
+			Objects[light].lifeleft = Objects[light].lifetime = 60; Objects[light].ctype.laser_info.casts_light = true;
+			AutomatedCaptureLog("shadow caster fixture body=%u definition=%d flare=%u",Objects[body].handle,robot,Objects[light].handle);
+		}
+		struct ShadowLabOrbit { int handle; vector centre; float radius,period; };
+		static std::vector<ShadowLabOrbit> shadow_lab_orbits;
+		if (AutomatedCaptureFrameIndex() == 0 && FindArg("-capture-shadow-lab") && Player_object) {
+			// Shadow lab case (tools/shadow-lab): the viewer and a set of point
+			// emitters at stated positions. Lines: "eye x y z", "look x y z",
+			// "light x y z radius r g b", "orbit x y z radius seconds" (the light
+			// before it circles that point, level), "robot x y z [name]" (a still
+			// body). After a "relative" line positions are right, up and forward
+			// of the viewer as the level or save left it, which stages a case in
+			// any room. Each emitter is a weapon object whose definition's light
+			// is given the stated reach and colour for this run.
+			const char* path = GetArg(FindArg("-capture-shadow-lab")+1);
+			FILE* file = path ? fopen(path,"rt") : nullptr;
+			if (!file) Error("Shadow lab case could not be opened");
+			vector eye = Player_object->pos,look = Player_object->pos+Player_object->orient.fvec;
+			int carrier = -1,lights = 0,latest = -1;
+			bool relative = false,moved = false;
+			const vector origin = Player_object->pos;
+			const matrix frame = Player_object->orient;
+			const auto place = [&](const float* v) {
+				const vector stated = {v[0],v[1],v[2]};
+				return relative ? origin+frame.rvec*v[0]+frame.uvec*v[1]+frame.fvec*v[2] : stated;
+			};
+			char line[256],name[64];
+			while (fgets(line,sizeof(line),file)) {
+				float v[7];
+				if (!strncmp(line,"relative",8)) relative = true;
+				else if (sscanf(line,"eye %f %f %f",v,v+1,v+2) == 3) { eye = place(v); moved = true; }
+				else if (sscanf(line,"look %f %f %f",v,v+1,v+2) == 3) { look = place(v); moved = true; }
+				else if (sscanf(line,"light %f %f %f %f %f %f %f",v,v+1,v+2,v+3,v+4,v+5,v+6) == 7) {
+					if (!lights) carrier = FindWeaponName("Yellow flare");
+					else do ++carrier; while (carrier < MAX_WEAPONS && (!Weapons[carrier].used || carrier == FindWeaponName("Yellow flare")));
+					if (carrier < 0 || carrier >= MAX_WEAPONS) Error("Shadow lab has no weapon definition left to carry a light");
+					auto& info = Weapons[carrier].lighting_info;
+					info.flags = 0; info.light_distance = v[3];
+					info.red_light1 = v[4]; info.green_light1 = v[5]; info.blue_light1 = v[6];
+					vector position = place(v);
+					const int light = ObjCreate(OBJ_WEAPON,carrier,Player_object->roomnum,&position,&Player_object->orient,Player_object->handle);
+					if (light < 0) Error("Shadow lab light could not be created");
+					Objects[light].control_type = CT_NONE; Objects[light].movement_type = MT_NONE;
+					Objects[light].lifeleft = Objects[light].lifetime = 600; Objects[light].ctype.laser_info.casts_light = true;
+					AutomatedCaptureLog("shadow lab light=%d handle=%u weapon=%s position=%.4f,%.4f,%.4f radius=%.4f color=%.4f,%.4f,%.4f",
+						lights,Objects[light].handle,Weapons[carrier].name,position.x,position.y,position.z,v[3],v[4],v[5],v[6]);
+					++lights; latest = light;
+				}
+				else if (sscanf(line,"orbit %f %f %f %f %f",v,v+1,v+2,v+3,v+4) == 5 && latest >= 0 && v[4] > 0)
+					shadow_lab_orbits.push_back({Objects[latest].handle,place(v),v[3],v[4]});
+				else if (sscanf(line,"robot %f %f %f %63s",v,v+1,v+2,name) >= 3) {
+					const int fields = sscanf(line,"robot %f %f %f %63s",v,v+1,v+2,name);
+					int definition = fields == 4 ? FindObjectIDName(name) : -1;
+					if (definition < 0) definition = GENOBJ_GUIDEBOT;
+					vector position = place(v),toward = {0,0,-1},above = {0,1,0};
+					if (relative) { toward = -frame.fvec; above = frame.uvec; }
+					matrix facing; vm_VectorToMatrix(&facing,&toward,&above,nullptr);
+					const int body = ObjCreate(OBJ_ROBOT,definition,Player_object->roomnum,&position,&facing);
+					if (body < 0) Error("Shadow lab robot could not be created");
+					Objects[body].control_type = CT_NONE; Objects[body].movement_type = MT_NONE; Objects[body].shields = 100000;
+					AutomatedCaptureLog("shadow lab robot=%s handle=%u size=%.2f",Object_info[definition].name,Objects[body].handle,Objects[body].size);
+				}
+			}
+			fclose(file);
+			matrix orient; vector forward = look-eye,up = {0,1,0};
+			vm_NormalizeVector(&forward);
+			vm_VectorToMatrix(&orient,&forward,&up,nullptr);
+			if (moved) ObjSetPos(Player_object,&eye,Player_object->roomnum,&orient,false);
+			Player_object->mtype.phys_info.velocity = {0,0,0}; Player_object->mtype.phys_info.rotvel = {0,0,0};
+			AutomatedCaptureLog("shadow lab eye=%.4f,%.4f,%.4f look=%.4f,%.4f,%.4f lights=%d",eye.x,eye.y,eye.z,look.x,look.y,look.z,lights);
+		}
+		if (AutomatedCaptureFrameIndex() >= 0) for (const auto& orbit : shadow_lab_orbits) {
+			object* light = ObjGet(orbit.handle);
+			if (!light) continue;
+			const float angle = 6.2831853f*AutomatedCaptureFrameIndex()*Frametime/orbit.period;
+			vector position = {orbit.centre.x+orbit.radius*cosf(angle),orbit.centre.y,orbit.centre.z+orbit.radius*sinf(angle)};
+			ObjSetPos(light,&position,light->roomnum,nullptr,false);
+		}
 		if (AutomatedCaptureFrameIndex() == 0 && FindArg("-scene-object-emissions-probe") && Player_object) {
 			int powerup = -1,robot = GENOBJ_GUIDEBOT;
 			for (int i = 0; i <= Highest_object_index; ++i) {

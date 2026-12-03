@@ -1,6 +1,8 @@
 SET (MAIN_SOURCES
 		Descent3/SceneExtraction.h
 		Descent3/SceneExtraction.cpp
+		Descent3/SceneShadingNormals.h
+		Descent3/SceneShadingNormals.cpp
 		Descent3/ScenePresentation.cpp
 		Descent3/SceneCanvas.cpp
 		Descent3/SceneModuleContext.cpp

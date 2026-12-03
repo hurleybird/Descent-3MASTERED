@@ -275,6 +275,10 @@ void validateGeometry(const MeshGeometry& geometry) {
     for (const auto& color : geometry.vertex_colors) require(finite(color),"Invalid mesh color");
     require(geometry.vertex_normals.empty() || geometry.vertex_normals.size() == geometry.vertices.size(), "Incomplete mesh normals");
     for (const auto& normal : geometry.vertex_normals) require(finite(normal), "Non-finite mesh normal");
+    for (const auto& normal : geometry.shading_normals) require(finite(normal), "Non-finite shading normal");
+    size_t corners = 0;
+    for (const auto& polygon : geometry.polygons) corners += polygon.corners.size();
+    require(geometry.shading_normals.empty() || geometry.shading_normals.size() == corners, "Incomplete shading normals");
     for (const auto& vertex : geometry.vertices)
         require(finite(vertex), "Non-finite scene vertex");
     for (const auto& polygon : geometry.polygons) {
@@ -332,6 +336,9 @@ bool operator==(const MeshGeometry& a, const MeshGeometry& b) {
     if (a.vertex_normals.size() != b.vertex_normals.size()) return false;
     for (size_t i = 0; i < a.vertex_normals.size(); ++i)
         if (!equal(a.vertex_normals[i],b.vertex_normals[i])) return false;
+    if (a.shading_normals.size() != b.shading_normals.size()) return false;
+    for (size_t i = 0; i < a.shading_normals.size(); ++i)
+        if (!equal(a.shading_normals[i],b.shading_normals[i])) return false;
     if (a.vertices.size() != b.vertices.size() || a.polygons.size() != b.polygons.size()) return false;
     for (size_t i = 0; i < a.vertices.size(); ++i)
         if (!equal(a.vertices[i], b.vertices[i])) return false;

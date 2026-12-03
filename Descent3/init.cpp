@@ -96,6 +96,7 @@
 #include "debuggraph.h"
 #include "vibeinterface.h"
 #include "gamespy.h"
+#include "SceneShadingNormals.h"
 
 
 //Uncomment this to allow all languages
@@ -394,6 +395,11 @@ void SaveGameSettings()
 	Database->write("RS_msaa_samples", Render_preferred_state.msaa_samples);
 	Database->write("RS_supersampling", Render_preferred_state.supersampling_factor);
 	Database->write("RS_per_pixel_lighting", Render_preferred_state.per_pixel_lighting);
+	Database->write("RS_dynamic_shadows", Render_preferred_state.dynamic_shadows);
+	Database->write("RS_soft_shadows", Render_preferred_state.soft_shadows);
+	Database->write("RS_dynamic_bounce", Render_preferred_state.dynamic_bounce);
+	Database->write("RS_light_angle_falloff", Render_preferred_state.light_angle_falloff);
+	Database->write("RS_light_smoothing", Render_preferred_state.light_smoothing);
 	Database->write("RS_bloom_enabled", Render_preferred_state.bloom_enabled);
 	sprintf(tempbuffer, "%f", Render_preferred_state.bloom_threshold);
 	Database->write("RS_bloom_threshold", tempbuffer, strlen(tempbuffer) + 1);
@@ -875,6 +881,26 @@ void LoadGameSettings()
 	}
 	Render_preferred_state.antialised = Render_preferred_state.msaa_samples > 0;
 	Database->read("RS_per_pixel_lighting", &Render_preferred_state.per_pixel_lighting);
+	Database->read("RS_dynamic_shadows", &Render_preferred_state.dynamic_shadows);
+	if (FindArg("-dynamic-shadows")) Render_preferred_state.dynamic_shadows = true;
+	if (FindArg("-no-dynamic-shadows")) Render_preferred_state.dynamic_shadows = false;
+	Database->read("RS_soft_shadows", &Render_preferred_state.soft_shadows);
+	if (FindArg("-soft-shadows")) Render_preferred_state.soft_shadows = true;
+	if (FindArg("-hard-shadows")) Render_preferred_state.soft_shadows = false;
+	Database->read("RS_light_angle_falloff", &Render_preferred_state.light_angle_falloff);
+	if (FindArg("-angle-falloff")) Render_preferred_state.light_angle_falloff = true;
+	if (FindArg("-no-angle-falloff")) Render_preferred_state.light_angle_falloff = false;
+	Database->read("RS_light_smoothing", &Render_preferred_state.light_smoothing);
+	if (FindArg("-light-smoothing")) Render_preferred_state.light_smoothing = true;
+	if (FindArg("-no-light-smoothing")) Render_preferred_state.light_smoothing = false;
+	// The directions that smoothing reads are part of every room's geometry from the first one published.
+	InstallGameRoomShadingNormals();
+	Database->read("RS_dynamic_bounce", &Render_preferred_state.dynamic_bounce);
+	if (FindArg("-dynamic-bounce")) Render_preferred_state.dynamic_bounce = true;
+	if (FindArg("-no-dynamic-bounce")) Render_preferred_state.dynamic_bounce = false;
+	// A test, so it is not kept between runs: a game must not start dark
+	// because of a box left unticked the last time.
+	Render_preferred_state.baked_lighting = !FindArg("-no-baked-lighting");
 	if (FindArg("-noperpixellighting") || FindArg("-no-per-pixel-lighting"))
 		Render_preferred_state.per_pixel_lighting = false;
 	else if (FindArg("-perpixellighting") || FindArg("-per-pixel-lighting"))

@@ -12,8 +12,10 @@
 #include "renderer.h"
 #include "lighting.h"
 #include "viseffect.h"
+#include "args.h"
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 
 namespace {
 d3scene::Vec3 value(const vector& v) { return {v.x,v.y,v.z}; }
@@ -22,12 +24,15 @@ float envelope(float lifetime, float remaining) {
     const float age = (lifetime-remaining)/lifetime;
     return std::max(0.f,1.f-std::abs(2.f*age-1.f));
 }
+// The size of what glows, for the softness of its shadows: a body's own
+// extent, kept between a spark and a small fireball.
+float glow(float size, float low = .15f, float high = .75f) { return std::max(low,std::min(size,high)); }
 void emit(d3scene::FrameData& frame, d3scene::LightId id, int room, const vector& position,
-    float radius, float r, float g, float b, const vector* direction = nullptr, float cone = 0, bool headlight = false) {
+    float radius, float source, float r, float g, float b, const vector* direction = nullptr, float cone = 0, bool headlight = false) {
     if (!(radius > 0)) return;
     d3scene::Light light;
     light.id = id; light.room = room; light.position = value(position);
-    light.radius = radius; light.color = {r,g,b};
+    light.radius = radius; light.color = {r,g,b}; light.source_radius = source;
     light.headlight = headlight; light.directional = direction != nullptr;
     light.specular_strength = headlight ? Render_per_pixel_headlight_specular_strength : Render_per_pixel_dynamic_specular_strength;
     if (direction) {
@@ -46,6 +51,9 @@ void emit(d3scene::FrameData& frame, d3scene::LightId id, int room, const vector
 
 void PrepareGameSceneLights(d3scene::FrameData& frame) {
     frame.lights.clear();
+    const auto* watcher = Viewer_object ? Viewer_object : Player_object;
+    frame.has_shadow_focus = watcher != nullptr;
+    if (watcher) frame.shadow_focus = value(watcher->pos);
     const float time = static_cast<float>(frame.simulation_time);
     const int flare = FindWeaponName("Yellow flare"), greenflare = FindWeaponName("GreenFlare");
     for (int i = 0; i <= Highest_object_index; ++i) {
@@ -58,22 +66,22 @@ void PrepareGameSceneLights(d3scene::FrameData& frame) {
         if (obj.type == OBJ_FIREBALL) {
             if (Detail_settings.Dynamic_lighting && (obj.flags & OF_USES_LIFELEFT) && Fireballs[obj.id].type == FT_EXPLOSION) {
                 const float amount = envelope(obj.lifetime,obj.lifeleft);
-                if (amount > .05f) emit(frame,identity(0),obj.roomnum,obj.pos,40*amount,sign,.5f*sign,0);
+                if (amount > .05f) emit(frame,identity(0),obj.roomnum,obj.pos,40*amount,glow(obj.size*amount,.3f,3.f),sign,.5f*sign,0);
             }
             continue;
         }
         if (obj.type == OBJ_PLAYER) {
             const auto& player = Players[obj.id];
             if (player.flags & PLAYER_FLAGS_HEADLIGHT)
-                emit(frame,identity(0),obj.roomnum,obj.pos,PLAYER_HEADLIGHT_DISTANCE,sign,sign,sign,
+                emit(frame,identity(0),obj.roomnum,obj.pos,PLAYER_HEADLIGHT_DISTANCE,.2f,sign,sign,sign,
                     &obj.orient.fvec,PLAYER_HEADLIGHT_DOT,true);
             if (Detail_settings.Dynamic_lighting) {
                 if (player.light_dist > .5f)
-                    emit(frame,identity(1),obj.roomnum,obj.pos,player.light_dist,sign*player.r,sign*player.g,sign*player.b);
+                    emit(frame,identity(1),obj.roomnum,obj.pos,player.light_dist,.5f,sign*player.r,sign*player.g,sign*player.b);
                 for (int ball = 0; ball < player.num_balls; ++ball) {
                     vector position;
                     PlayerGetBallPosition(&position,obj.id,ball);
-                    emit(frame,identity(2+ball),obj.roomnum,position,25,sign*player.ball_r[ball],sign*player.ball_g[ball],sign*player.ball_b[ball]);
+                    emit(frame,identity(2+ball),obj.roomnum,position,25,.3f,sign*player.ball_r[ball],sign*player.ball_g[ball],sign*player.ball_b[ball]);
                 }
             }
             continue;
@@ -110,7 +118,8 @@ void PrepareGameSceneLights(d3scene::FrameData& frame) {
             const int bit = static_cast<int>(std::fmod(time,info->time_interval)*8/info->time_interval);
             if (!(info->timebits & (1 << std::max(0,std::min(bit,7))))) continue;
         }
-        emit(frame,identity(0),obj.roomnum,obj.pos,radius*std::max(0.f,scalar),r*sign,g*sign,b*sign,
+        emit(frame,identity(0),obj.roomnum,obj.pos,radius*std::max(0.f,scalar),
+            obj.type == OBJ_WEAPON ? glow(obj.size) : glow(.5f*obj.size,.3f,2.f),r*sign,g*sign,b*sign,
             info->flags & OLF_DIRECTIONAL ? &obj.orient.fvec : nullptr,info->directional_dot);
     }
     if (Detail_settings.Dynamic_lighting && VisEffects) for (int i = 0; i <= Highest_vis_effect_index; ++i) {
@@ -121,6 +130,7 @@ void PrepareGameSceneLights(d3scene::FrameData& frame) {
         if (amount <= .05f) continue;
         const auto color = GR_16_TO_COLOR(effect.lighting_color);
         emit(frame,{d3scene::LightSource::Effect,VisEffectGeneration(i),0},effect.roomnum,effect.pos,effect.size*amount*3,
+            glow(effect.size*amount,.3f,3.f),
             GR_COLOR_RED(color)/255.f,GR_COLOR_GREEN(color)/255.f,GR_COLOR_BLUE(color)/255.f);
     }
     // Camera-mounted headlight retains its visual shake without changing the
@@ -129,5 +139,10 @@ void PrepareGameSceneLights(d3scene::FrameData& frame) {
         for (const auto& effect : frame.camera_perturbations)
             if (light.id.source == d3scene::LightSource::Object && light.id.owner == effect.owner)
                 light.direction = d3scene::transformDirection(effect.rotation,light.direction);
+    // Capture-only: every emitter the stated size, so a reference renderer can be given the same one.
+    if (FindArg("-capture-frame") && FindArg("-capture-shadow-source")) {
+        const float source = float(std::atof(GetArg(FindArg("-capture-shadow-source")+1)));
+        for (auto& light : frame.lights) light.source_radius = source;
+    }
     d3scene::prepareLightInfluences(frame);
 }

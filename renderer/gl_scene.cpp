@@ -173,6 +173,243 @@ float sceneEmitterAttenuation(int light,vec3 world_position,out vec3 incident) {
     }
     return attenuation;
 }
+)GLSL" R"GLSL(#if SCENE_SHADOW_RECEIVER
+// A shadowed emitter's record carries slot+1, plus half its fade weight, in
+// its spare component. A slot is a cube around the emitter: six layers.
+uniform sampler2DArrayShadow scene_shadow_maps;
+uniform sampler2DArray scene_shadow_depths;  // the same maps, read as stored depth
+// Scales every emitter's size for its shadows' edges: at zero each is a point.
+uniform float scene_shadow_softness;
+// How an emitter's light falls off as a surface turns from it. At zero it
+// does not, which is the game's own rule: a face turned a hair toward an
+// emitter is lit in full, its neighbour turned a hair away not at all, and
+// the edge between them shows as a step. Otherwise this is the power p in
+// 1-(1-cosine)^p: at 1 the cosine itself, as light falls on a matte surface.
+uniform float scene_light_facing;
+// One when that angle is taken from each flat face's own plane, so that the
+// light steps at the edges of a rounded surface's faces; zero when it is
+// taken from the direction the surface carries, which turns across them.
+uniform float scene_light_faceted;
+// Points of a unit disc: x and y, then the distance from the centre.
+const vec3 scene_shadow_search[SCENE_SHADOW_SEARCH] = vec3[SCENE_SHADOW_SEARCH](SCENE_SHADOW_SEARCH_POINTS);
+const vec3 scene_shadow_taps[SCENE_SHADOW_TAPS] = vec3[SCENE_SHADOW_TAPS](SCENE_SHADOW_TAPS_POINTS);
+vec3 scene_shadow_normal;    // unit geometric normal of this fragment's triangle, toward the viewer
+vec3 scene_shading_normal;   // unit direction the surface is taken to face here, on the same side
+#if SCENE_SHADING_DEBUG == 4
+vec3 scene_facing_trace = vec3(0.0);
+#endif
+vec3 scene_shadow_position;  // this fragment's place in the world, inside its own triangle
+float scene_shadow_memo[8];  // diffuse and specular share one evaluation per emitter
+#if SCENE_SHADOW_DEBUG
+// Inspection view: red, green and blue are the visibility of the emitters in
+// slots 0, 1 and 2; any further slot dims all three.
+vec3 scene_shadow_trace = vec3(1.0);
+float sceneShadowTrace(float code,float visible) {
+    int slot = int(code)-1;
+    if (slot < 3) scene_shadow_trace[slot] = min(scene_shadow_trace[slot],visible);
+    else scene_shadow_trace *= .5+.5*visible;
+    return visible;
+}
+#else
+#define sceneShadowTrace(code,visible) (visible)
+#endif
+// The cube face a direction from the emitter falls in: map coordinate, face,
+// and the direction's extent along that face's axis.
+vec4 sceneShadowFace(vec3 d) {
+    vec3 a = abs(d);
+    float major = max(a.x,max(a.y,a.z));
+    float face; vec2 st;
+    if (a.x >= a.y && a.x >= a.z) { face = d.x > 0.0 ? 0.0 : 1.0; st = vec2(d.x > 0.0 ? -d.z : d.z,-d.y); }
+    else if (a.y >= a.z) { face = d.y > 0.0 ? 2.0 : 3.0; st = vec2(d.x,d.y > 0.0 ? d.z : -d.z); }
+    else { face = d.z > 0.0 ? 4.0 : 5.0; st = vec2(d.z > 0.0 ? d.x : -d.x,-d.y); }
+    return vec4(st/(major*SCENE_SHADOW_SPREAD)*.5+.5,face,major);
+}
+float sceneShadowDepth(float major,float reach) {
+    return .5*((reach+SCENE_SHADOW_NEAR)-2.0*reach*SCENE_SHADOW_NEAR/max(major,1.e-6))/(reach-SCENE_SHADOW_NEAR)+.5;
+}
+// The share of an emitter's light a surface takes for the angle it is met at.
+// An emitter is a ball of some size, and is never taken to stand nearer a
+// surface than that: one lying on a wall, or sunk a little into it, lights
+// the wall as one resting against it would. A body is lit from within by
+// what it carries, so which side of its faces the emitter is on is not asked.
+// A sprite has no facing.
+float sceneEmitterFacing(int light) {
+    float receiver = draw_params[21].w;
+    if (scene_light_facing <= 0.0 || receiver == 0.0 || receiver == 2.0) return 1.0;
+    vec3 p = scene_shadow_position-sceneLight(light).xyz;
+    // Whether the emitter stands behind the face is asked of the face's own
+    // plane, as its shadow is; the angle its light arrives at is asked of the
+    // direction the surface carries, which does not step from face to face.
+    if (receiver != 3.0 && -dot(scene_shadow_normal,p) < -SCENE_SHADOW_EMBEDDED) return 0.0;
+    float height = -dot(scene_shading_normal,p);
+    if (receiver == 3.0) height = abs(height);
+    float lifted = max(height,sceneLight(light+3).y);
+    float cosine = lifted*inversesqrt(max(max(dot(p,p)-height*height,0.0)+lifted*lifted,1.e-12));
+    return 1.0-pow(1.0-clamp(cosine,0.0,1.0),scene_light_facing);
+}
+float sceneEmitterVisibility(int light) {
+    float code = sceneLight(light+3).w;
+    float receiver = draw_params[21].w;
+    if (code < 1.0 || receiver == 0.0) return 1.0;
+    float strength = min(1.0,fract(code)*2.0);
+    // No emitter is set apart by where it stands: one at this view's own eye,
+    // as the ship's beam is, is asked of its map like any other.
+    vec4 position_radius = sceneLight(light);
+    vec3 p = scene_shadow_position-position_radius.xyz;
+    float side = float(textureSize(scene_shadow_maps,0).x);
+    vec3 a = abs(p);
+    // World size of one shadow texel at this receiver, per unit of depth.
+    float texel = 2.0*SCENE_SHADOW_SPREAD/side;
+    float source = sceneLight(light+3).y*scene_shadow_softness;
+    float clearance = texel*(source > 0.0 ? SCENE_SHADOW_SOFT_BIAS_TEXELS : SCENE_SHADOW_BIAS_TEXELS);
+    if (receiver != 2.0) {
+        // The mine's own surfaces are sealed: seen from this side, a wall with
+        // the emitter behind its plane is hidden from it. The map cannot be
+        // asked, because beside the edge where such a wall meets a lit one the
+        // two lie closer together than the map resolves. An emitter lying in
+        // the wall itself, as a blast or a resting flare does, still lights it.
+        // A body is not held to this: the emitter it carries sits inside it,
+        // behind every one of its faces, and lights them all the same.
+        if (receiver == 1.0 && dot(scene_shadow_normal,p) > SCENE_SHADOW_EMBEDDED)
+            return sceneShadowTrace(code,1.0-strength);
+        // Compare from a point stepped off the surface, toward this view, by
+        // the filter's reach. Depth across one texel of a plane changes
+        // without bound as the light grazes it; a step along the normal clears
+        // the plane at any angle, where a depth offset alone cannot. A face
+        // turned away from the emitter steps away from it, behind whatever
+        // lit front stands before it.
+        p += scene_shadow_normal*(max(a.x,max(a.y,a.z))*clearance);
+    } else {
+        // Camera-facing sprites have no plane; step toward the emitter.
+        p *= 1.0-clearance;
+    }
+    float reach = position_radius.w;
+    float first = (floor(code)-1.0)*6.0;
+    if (source > 0.0) {
+        // An emitter of some size. Seen from this point it is a disc, and
+        // whatever stands inside the cone from this point to that disc hides
+        // part of it. The map holds what the disc's centre sees in each
+        // direction, so a direction a little aside from this one answers for
+        // a part of the disc a little aside the other way: by how much
+        // depends on where along the cone the caster stands. A caster a
+        // fraction z of the way here from the emitter, seen aside by tangent
+        // t, covers the disc at t*z*range/(range-z) from its centre. First
+        // find how far in front the casters stand, then test across the
+        // directions that casters at that distance could hide the disc from.
+        //
+        // The cone is also the test for what counts as a caster. A wall that
+        // meets this surface at a crease, or the lit side of a post standing
+        // on it, is nearer the emitter than this surface carried on beyond
+        // the crease, yet stands outside the cone and hides nothing: only
+        // what is nearer than the cone's own edge in a direction counts.
+        float range = length(p);
+        vec3 axis = p/range;
+        vec3 across = normalize(cross(axis,abs(axis.y) < .9 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0)));
+        vec3 along = cross(axis,across);
+        // Each neighbouring direction is followed to this surface's own plane
+        // and compared there. Compared at this point's distance instead, a
+        // tilted surface would find half of its own neighbourhood in front.
+        float plane = dot(scene_shadow_normal,p);
+        float tilt = receiver != 2.0 && abs(plane) > .02*range ? 1.0/plane : 0.0;
+        // The pattern turns from pixel to pixel: a fixed one shows as bands.
+        float turn = 6.2831853*fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
+        vec4 spin = vec4(cos(turn),sin(turn),-sin(turn),cos(turn));
+        // Within two texels of this direction the map cannot tell directions
+        // apart, and the cone's edge is taken to start there.
+        float core = 2.0*texel;
+        float narrow = range/(source*SCENE_SHADOW_SLACK);
+        // Casters nearer the emitter than one unit are taken as one unit away.
+        float cone = clamp(source*(1.0-1.0/range),core,SCENE_SHADOW_CONE);
+        float casters = 0.0, nearer = 0.0, covered = 0.0;
+        for (int i = 0; i < SCENE_SHADOW_SEARCH; ++i) {
+            vec3 point = scene_shadow_search[i];
+            vec2 aside = (spin.xy*point.x+spin.zw*point.y)*cone;
+            vec3 d = axis+across*aside.x+along*aside.y;
+            float meet = tilt != 0.0 ? clamp(1.0/max(dot(scene_shadow_normal,d)*tilt,.5/range),.5*range,2.0*range) : range;
+            vec4 at = sceneShadowFace(d);
+            float stored = texture(scene_shadow_depths,vec3(at.xy,first+at.z)).r;
+            float caster = 2.0*reach*SCENE_SHADOW_NEAR/((reach+SCENE_SHADOW_NEAR)-(2.0*stored-1.0)*(reach-SCENE_SHADOW_NEAR));
+            if (caster < at.w*meet) {
+                covered += 1.0;
+                if (caster < at.w*min(meet,range/(1.0+narrow*max(point.z*cone-core,0.0)))) { casters += 1.0; nearer += caster/at.w; }
+            }
+        }
+        float lit = 1.0;
+        // Every direction covered: deep in shadow, with nothing left to find.
+        if (covered == float(SCENE_SHADOW_SEARCH)) lit = 0.0;
+        else if (casters > 0.0) {
+            lit = 0.0;
+            float caster = nearer/casters;
+            float spread = clamp(source*(range-caster)/(caster*range),1.5*texel,SCENE_SHADOW_CONE);
+            for (int i = 0; i < SCENE_SHADOW_TAPS; ++i) {
+                vec3 point = scene_shadow_taps[i];
+                vec2 aside = (spin.xy*point.x+spin.zw*point.y)*spread;
+                vec3 d = axis+across*aside.x+along*aside.y;
+                float meet = tilt != 0.0 ? clamp(1.0/max(dot(scene_shadow_normal,d)*tilt,.5/range),.5*range,2.0*range) : range;
+                meet = min(meet,range/(1.0+narrow*max(point.z*spread-core,0.0)));
+                vec4 at = sceneShadowFace(d);
+                lit += texture(scene_shadow_maps,vec4(at.xy,first+at.z,sceneShadowDepth(at.w*meet,reach)));
+            }
+            lit *= 1.0/float(SCENE_SHADOW_TAPS);
+        }
+        return sceneShadowTrace(code,mix(1.0,lit,strength));
+    }
+    vec4 at = sceneShadowFace(p);
+    float depth = sceneShadowDepth(at.w,reach);
+    // Nine bilinear comparisons, one texel apart: a smooth four-texel edge.
+    float lit = 0.0;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+        lit += texture(scene_shadow_maps,vec4(at.xy+vec2(x,y)/side,first+at.z,depth));
+    return sceneShadowTrace(code,mix(1.0,lit*(1.0/9.0),strength));
+}
+)GLSL" R"GLSL(#if SCENE_BOUNCE
+// What a shadowed emitter's light gives back after striking the surfaces
+// around it once. A volume of cells about the emitter holds, for each cell,
+// how much of that would fall on a face there turned each of six ways: along
+// the three axes, and against them. A surface turned some other way takes
+// from the three it leans toward, by the squares of its normal's parts.
+// Nothing that arrives from behind a surface is counted for it.
+// Each volume is a flat sheet: its slices side by side, a band of rows to an
+// emitter. A read blends the two slices it lies between.
+uniform sampler2D scene_bounce;       // on faces turned to +x, +y, +z
+uniform sampler2D scene_bounce_back;  // on faces turned to -x, -y, -z
+uniform sampler2DArray scene_bounce_extents;  // each volume's low and high corners about its emitter
+#if SCENE_BOUNCE_DEBUG
+vec3 scene_bounce_trace = vec3(0.0);
+#endif
+float sceneEmitterBounce(int light) {
+    float code = sceneLight(light+3).w;
+    float receiver = draw_params[21].w;
+    if (code < 1.0 || receiver == 0.0) return 0.0;
+    vec4 position_radius = sceneLight(light);
+    vec3 p = scene_shadow_position-position_radius.xyz;
+    float fade = clamp((1.0-length(p)/position_radius.w)*5.0,0.0,1.0);
+    int slot = int(code)-1;
+    vec3 low = texelFetch(scene_bounce_extents,ivec3(0,0,slot*2),0).xyz;
+    vec3 span = texelFetch(scene_bounce_extents,ivec3(0,0,slot*2+1),0).xyz-low;
+    // Read a little off the surface, toward the open side.
+    if (receiver != 2.0) p += scene_shadow_normal*(SCENE_BOUNCE_OFFSET*dot(abs(scene_shadow_normal),span)/SCENE_BOUNCE_CELLS);
+    // Past the volume's sides the nearest cell answers, less with distance.
+    vec3 past = max(low-p,vec3(0.0))+max(p-low-span,vec3(0.0));
+    fade /= 1.0+16.0*dot(past,past)/dot(span,span);
+    vec3 at = clamp((p-low)/span,vec3(.5/SCENE_BOUNCE_CELLS),vec3(1.0-.5/SCENE_BOUNCE_CELLS));
+    float slice = at.z*SCENE_BOUNCE_CELLS-.5, under = floor(slice);
+    vec2 lower = vec2((under+at.x)/SCENE_BOUNCE_CELLS,(float(slot)+at.y)/SCENE_BOUNCE_SLOTS);
+    vec2 upper = vec2((min(under+1.0,SCENE_BOUNCE_CELLS-1.0)+at.x)/SCENE_BOUNCE_CELLS,lower.y);
+    vec3 ahead = mix(texture(scene_bounce,lower).rgb,texture(scene_bounce,upper).rgb,slice-under);
+    vec3 behind = mix(texture(scene_bounce_back,lower).rgb,texture(scene_bounce_back,upper).rgb,slice-under);
+    float arriving;
+    if (receiver != 2.0) {
+        vec3 share = scene_shadow_normal*scene_shadow_normal;
+        arriving = dot(share,mix(behind,ahead,step(0.0,scene_shadow_normal)))/max(share.x+share.y+share.z,1.e-9);
+    } else {
+        // Nothing with a facing of its own: the mean of the six.
+        arriving = dot(ahead+behind,vec3(1.0/6.0));
+    }
+    return SCENE_BOUNCE_ALBEDO*arriving*fade*min(1.0,fract(code)*2.0);
+}
+#endif
+#endif
 vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     vec3 dynamic_color = vec3(0);
     for (int index = 0; index < influences.y; ++index) {
@@ -180,6 +417,34 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         vec4 color_falloff = sceneLight(light+1);
         vec3 incident;
         float attenuation = sceneEmitterAttenuation(light,world_position,incident);
+#if SCENE_SHADOW_RECEIVER
+#if SCENE_SHADOW_DEBUG
+        // The inspection view asks every emitter in reach, whichever way the surface is turned.
+        float asked = attenuation;
+        attenuation *= sceneEmitterFacing(light);
+#else
+        attenuation *= sceneEmitterFacing(light);
+        float asked = attenuation;
+#endif
+#if SCENE_SHADING_DEBUG == 4
+        // Inspection view: red, green and blue are the share the angle leaves of the emitters in slots 0, 1 and 2.
+        if (sceneLight(light+3).w >= 1.0 && sceneLight(light+3).w < 4.0)
+            scene_facing_trace[int(sceneLight(light+3).w)-1] = sceneEmitterFacing(light);
+#endif
+        // Below half a display step the emitter cannot be seen, shadowed or not.
+        float visible = 1.0;
+        if (abs(asked)*max(abs(color_falloff.r),max(abs(color_falloff.g),abs(color_falloff.b))) > .002)
+            visible = sceneEmitterVisibility(light);
+        if (index < 8) scene_shadow_memo[index] = visible;
+        attenuation *= visible;
+#if SCENE_BOUNCE
+        float back = sceneEmitterBounce(light);
+        dynamic_color += color_falloff.rgb*back;
+#if SCENE_BOUNCE_DEBUG
+        scene_bounce_trace += color_falloff.rgb*back;
+#endif
+#endif
+#endif
         dynamic_color += color_falloff.rgb*attenuation;
     }
     return dynamic_color;
@@ -194,6 +459,7 @@ layout(location=4) in vec3 normal;
 layout(location=5) in vec3 vertex_color;
 layout(location=6) in vec2 raster_offset;
 layout(location=7) in uint polygon;
+layout(location=8) in vec3 shading_normal;
 uniform samplerBuffer instance_uvs;
 
 
@@ -310,8 +576,23 @@ void main() {
     float shade = directional_ambient != 0 && lighting_per_pixel == 0 ? clamp((1.0-dot(world_normal,ambient_direction))*0.5,0.0,1.0) : 1.0;
     vec3 ambient = ambient_color*shade;
     surface_payload[0] = vec4(world,ambient.x);
+#if SCENE_SHADOW_VERTEX
+    // Shadow reception is per-pixel only, so the vertex-lighting components
+    // are free. They carry the camera-relative position: a triangle's plane
+    // cannot be recovered by differentiating absolute world coordinates,
+    // which are quantized far more coarsely than a pixel near the camera.
+    surface_payload[1] = vec4(ambient.yz,relative.xy);
+    surface_payload[2] = vec4(relative.z,vertex_color);
+    // The direction the surface is taken to face for the angle light meets
+    // it at rides in three components no fragment reads: a clip position's
+    // depth is not used for motion, and the seventh reflection vector has
+    // only three values to carry.
+    vec3 shading = model_right*shading_normal.x + model_up*shading_normal.y + model_forward*shading_normal.z;
+    current_clip.z = shading.x; previous_clip.z = shading.y; reflection_payload[6].w = shading.z;
+#else
     surface_payload[1] = vec4(ambient.yz,vertex_dynamic.xy);
     surface_payload[2] = vec4(vertex_dynamic.z,vertex_color);
+#endif
 }
 )GLSL";
 // Shared classification keeps the layer composite and full-resolution repair
@@ -383,6 +664,11 @@ uniform vec4 fragment_mapping; // raster pixel -> owning scene pixel (scale, off
 uniform float fog_field_range;
 uniform vec4 fog_field_color; // W selects scalar optical depth; RGB is shared fog color.
 uniform int fog_debug;
+// A test view: at 1 nothing baked lights anything. Lightmaps, the ambient
+// light bodies are given, and the highlights of the mine's own fixed lamps
+// all go, and what the dynamic emitters do is seen alone. What glows of
+// itself is not lighting, and stays.
+uniform float dynamic_light_only;
 
 uniform sampler2D opaque_depth;
 uniform ivec2 depth_snapshot_origin;
@@ -408,7 +694,12 @@ in vec4 reflection_payload[7];
 in vec4 surface_payload[3];
 #define world_position (surface_payload[0].xyz)
 #define ambient vec3(surface_payload[0].w,surface_payload[1].xy)
+#if SCENE_SHADOW_RECEIVER
+#define vertex_dynamic vec3(0)
+#define shadow_relative vec3(surface_payload[1].zw,surface_payload[2].x)
+#else
 #define vertex_dynamic vec3(surface_payload[1].zw,surface_payload[2].x)
+#endif
 #define authored_color (surface_payload[2].yzw)
 flat in ivec2 primitive_influences;
 in vec4 texture_coordinates;
@@ -551,6 +842,22 @@ vec3 applySceneFog(vec3 radiance,out float transmission) {
 }
 void main() {
     vec2 material_uv=texcoord*texture_scale+texture_offset;
+#if SCENE_SHADOW_RECEIVER
+    // The triangle's own plane, taken before any discard or emitter loop.
+    // Interpolated shading normals are not the plane the depth map saw.
+    vec3 shadow_area = cross(dFdx(shadow_relative),dFdy(shadow_relative));
+    scene_shadow_normal = shadow_area*inversesqrt(max(dot(shadow_area,shadow_area),1.e-30));
+    if (dot(scene_shadow_normal,shadow_relative) > 0.0) scene_shadow_normal = -scene_shadow_normal;
+    // Geometry that carries no direction of its own faces the way its plane does.
+    vec3 shading = vec3(current_clip.z,previous_clip.z,reflection_payload[6].w);
+    float carried = dot(shading,shading);
+    scene_shading_normal = carried > 1.e-12 && scene_light_faceted == 0.0 ? shading*inversesqrt(carried) : scene_shadow_normal;
+    if (dot(scene_shading_normal,scene_shadow_normal) < 0.0) scene_shading_normal = -scene_shading_normal;
+    // Where a multisampled pixel's centre lies off the triangle, the centre's
+    // position lies off it too: past the edge, behind the neighbouring wall,
+    // and so in that wall's shadow. Ask about a point the triangle covers.
+    scene_shadow_position = interpolateAtCentroid(surface_payload[0]).xyz;
+#endif
 #if SCENE_PARTICLE_LAYER
     vec2 scene_pixel = gl_FragCoord.xy*fragment_mapping.xy+fragment_mapping.zw;
     if (volume_edge_only != 0 && !particleDepthEdge(scene_pixel)) discard;
@@ -597,6 +904,7 @@ void main() {
             vec3 direction = ambient_direction/max(length(ambient_direction),1.e-8);
             illumination *= clamp((1.0-dot(n,direction))*.5,0.0,1.0);
         }
+        illumination *= 1.0-dynamic_light_only;
         vec3 dynamic_color = lighting_per_pixel != 0 ? scenePixelLighting(world_position) : vertex_dynamic;
         illumination = clamp(illumination+dynamic_color,vec3(0),vec3(1));
     }
@@ -629,15 +937,20 @@ void main() {
             float response = pow(max(0.0,dot(v,reflect(incident/distance,n))),specular_response.y);
             reflected += texelFetch(scene_reflections,reflection_offset+i*2+1).rgb*response*weights[i];
         }
-        reflected *= static_specular_strength;
+        reflected *= static_specular_strength*(1.0-dynamic_light_only);
         for (int index = 0; index < primitive_influences.y; ++index) {
             int light = sceneInfluenceLight(primitive_influences,index);
             vec3 incident;
             float attenuation = sceneEmitterAttenuation(light,world_position,incident);
+#if SCENE_SHADOW_RECEIVER
+            if (attenuation != 0.0) attenuation *= index < 8 ? scene_shadow_memo[index] : sceneEmitterVisibility(light);
+#endif
             float response = pow(max(0.0,dot(v,reflect(incident,n))),specular_response.y);
             reflected += sceneLight(light+1).rgb*attenuation*response*sceneLight(light+3).z;
         }
-        reflected *= mix(vec3(1),clamp(use_reflection_field != 0 ? reflection_payload[6].xyz : baked,vec3(0),vec3(1)),specular_response.z);
+        // Without baked light there is none to hold a dynamic highlight back by.
+        reflected *= mix(vec3(1),clamp(use_reflection_field != 0 ? reflection_payload[6].xyz : baked,vec3(0),vec3(1)),
+            specular_response.z*(1.0-dynamic_light_only));
         float mask = texture(specular_texture,material_uv).a;
         color.rgb += clamp(reflected*specular_response.x,vec3(0),vec3(1))*
             clamp(mask*specular_response.w*vertex_alpha,0.0,1.0);
@@ -677,6 +990,32 @@ void main() {
         color.rgb += surface_radiance*transmission*(pow(ao,scene_occlusion_intensity)-1);
     }
     post_coverage = 1.0-transmission;
+#if SCENE_SHADOW_RECEIVER
+#if SCENE_SHADOW_DEBUG
+    if (unlit == 0) color.rgb = scene_shadow_trace;
+#endif
+)GLSL" R"GLSL(    // Inspection views of what the angle is asked of: the direction the
+    // surface carries, its triangle's own plane, or how far off it is (in
+    // sixteens of a unit, sixteenths, and what is left of a sixteenth).
+#if SCENE_SHADING_DEBUG == 1
+    if (unlit == 0) color.rgb = .5+.5*scene_shading_normal;
+#elif SCENE_SHADING_DEBUG == 2
+    if (unlit == 0) color.rgb = .5+.5*scene_shadow_normal;
+#elif SCENE_SHADING_DEBUG == 4
+    if (unlit == 0) color.rgb = scene_facing_trace;
+#elif SCENE_SHADING_DEBUG == 3
+    if (unlit == 0) {
+        float away = length(shadow_relative);
+        color.rgb = vec3(floor(away/16.0)/255.0,floor(mod(away,16.0)*16.0)/255.0,fract(away*16.0));
+    }
+#endif
+#if SCENE_BOUNCE
+#if SCENE_BOUNCE_DEBUG
+    // Inspection view: the bounced light alone, times a stated gain.
+    color.rgb = unlit == 0 ? scene_bounce_trace*SCENE_BOUNCE_GAIN : vec3(0.0);
+#endif
+#endif
+#endif
 }
 )GLSL";
 }
@@ -847,6 +1186,7 @@ void GL4Renderer::DestroySceneResources() {
     scene_asset_lifetime = 0;
 }
 void GL4Renderer::DestroyScenePrograms() {
+    DestroySceneShadows();
     // Programs and their uniform locations belong to the GL context, never
     // to an individual level, save, image target or published scene.
     scene_sample_resolve_verified = false;
@@ -997,9 +1337,12 @@ void GL4Renderer::PrepareSceneViewTables(const d3scene::PreparedView& prepared) 
             const float record[16] = {light.position.x,light.position.y,light.position.z,light.radius,
                 light.color.x,light.color.y,light.color.z,light.falloff,
                 light.direction.x,light.direction.y,light.direction.z,light.cone,
-                light.directional ? 1.f : 0.f,light.headlight ? 1.f : 0.f,light.specular_strength,0};
+                light.directional ? 1.f : 0.f,light.source_radius,light.specular_strength,0};
             lights.insert(lights.end(),record,record+16);
         }
+        // Emitters with a shadow map name it in their record's spare component.
+        for (size_t i = 0; i < scene_shadow_codes.size() && i < frame.data().lights.size(); ++i)
+            lights[i*16+15] = scene_shadow_codes[i];
         if (lights.empty()) lights.resize(16,0);
         }
         auto& indices=scene_influence_records;
@@ -1414,21 +1757,24 @@ void GL4Renderer::ReleaseSceneMesh(SceneMeshGpu& gpu) {
     scene_geometry_allocator.release(gpu.vertices);
     gpu = {};
 }
-struct GL4Renderer::SceneVertex { d3scene::Vec3 position; float u, v, lu, lv, alpha; d3scene::Vec3 normal, color; d3scene::Vec2 raster_offset; uint32_t polygon; };
+struct GL4Renderer::SceneVertex { d3scene::Vec3 position; float u, v, lu, lv, alpha; d3scene::Vec3 normal, color; d3scene::Vec2 raster_offset; uint32_t polygon; d3scene::Vec3 shading; };
 void GL4Renderer::UploadSceneMesh(SceneMeshGpu& gpu, d3scene::AssetId id, const d3scene::MeshGeometry& geometry,const d3scene::ModelPart* model) {
     if (gpu.id == id) return;
     ReleaseSceneMesh(gpu);
     std::vector<SceneVertex> vertices;
+    size_t first_corner = 0;
     for (const auto& polygon : geometry.polygons) {
         const uint32_t first = static_cast<uint32_t>(vertices.size());
         d3scene::forEachTriangleCorner(polygon.corners.size(),[&](size_t corner) {
                 const auto& c = polygon.corners[corner];
-                vertices.push_back({geometry.vertices[c.vertex],c.u,c.v,c.light_u,c.light_v,c.alpha/255.f,
-                    geometry.vertex_normals.empty() ? polygon.normal : geometry.vertex_normals[c.vertex],
+                const auto normal = geometry.vertex_normals.empty() ? polygon.normal : geometry.vertex_normals[c.vertex];
+                vertices.push_back({geometry.vertices[c.vertex],c.u,c.v,c.light_u,c.light_v,c.alpha/255.f,normal,
                     geometry.vertex_colors.empty() ? d3scene::Vec3{1,1,1} : geometry.vertex_colors[c.vertex],
                     geometry.raster_offsets.empty() ? d3scene::Vec2{} : geometry.raster_offsets[c.vertex],
-                    uint32_t(&polygon-geometry.polygons.data())});
+                    uint32_t(&polygon-geometry.polygons.data()),
+                    geometry.shading_normals.empty() ? normal : geometry.shading_normals[first_corner+corner]});
         });
+        first_corner += polygon.corners.size();
         gpu.polygons.emplace_back(first,static_cast<uint32_t>(vertices.size())-first);
     }
     if (vertices.size() > INT32_MAX) throw std::overflow_error("Scene geometry exceeds draw address range");
@@ -1460,7 +1806,7 @@ void GL4Renderer::UploadTerrainBatch(SceneMeshGpu& gpu,d3scene::AssetId id,const
     std::vector<SceneVertex> vertices;
     vertices.reserve(batch.vertices.size());
     for (const auto& v : batch.vertices) {
-        vertices.push_back({v.position,v.uv.x,v.uv.y,v.baked_uv.x,v.baked_uv.y,1,v.normal,{1,1,1},{},uint32_t(vertices.size()/3)});
+        vertices.push_back({v.position,v.uv.x,v.uv.y,v.baked_uv.x,v.baked_uv.y,1,v.normal,{1,1,1},{},uint32_t(vertices.size()/3),v.normal});
     }
     UploadSceneVertices(gpu,id,vertices);
 }
@@ -1481,6 +1827,8 @@ void GL4Renderer::UploadSceneVertices(SceneMeshGpu& gpu,d3scene::AssetId id,cons
             }
             glEnableVertexAttribArray(7);
             glVertexAttribIPointer(7,1,GL_UNSIGNED_INT,sizeof(SceneVertex),reinterpret_cast<void*>(offsetof(SceneVertex,polygon)));
+            glEnableVertexAttribArray(8);
+            glVertexAttribPointer(8,3,GL_FLOAT,GL_FALSE,sizeof(SceneVertex),reinterpret_cast<void*>(offsetof(SceneVertex,shading)));
         } else glBindBuffer(GL_ARRAY_BUFFER,page.buffer);
         // GL preserves queued readers of a reused range. Static assets upload
         // once; only revised/retired geometry participates in allocator traffic.
@@ -1603,8 +1951,12 @@ void GL4Renderer::EnsureSceneLifetime(const d3scene::Presentation& presentation)
         scene_asset_lifetime = presentation.data().scene_lifetime;
     }
 }
-GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass) {
-    const size_t index = (uniform_lights ? 12 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 24 : 0);
+GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass,int shadow_level) {
+    // Bounced light is a program of its own, like shadows: either can be
+    // switched in the menu while the world is up, and neither costs a thing
+    // in the programs that go without.
+    const bool shadows = shadow_level > 0, bounce = shadow_level > 1;
+    const size_t index = (uniform_lights ? 12 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 24 : 0)+size_t(shadows ? bounce ? 96 : 48 : 0);
     auto& program = scene_programs[index];
     if (program.shader.Handle()) return program;
     const bool inline_lights = SceneInlineLightsEnabled();
@@ -1620,6 +1972,49 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
             reinterpret_cast<const char*>(glGetString(GL_RENDERER)),varying,vertex,fragment);
     }
     auto fragment = SceneFragmentShader;
+    if (shadows) {
+        // Points of a unit disc along a spiral, written out once so a tap
+        // costs no trigonometry: the count, then the points themselves. The
+        // filter's cover equal areas. The search's start at the centre and
+        // step outward evenly, crowding the middle, where a caster close in
+        // front of the receiver is only to be found.
+        const auto taps = [](const char* name,int fallback) {
+            const int at = FindArg(const_cast<char*>(name));
+            return at && at+1 < MAX_ARGS ? std::max(4,std::min(std::atoi(GameArgs[at+1]),64)) : fallback;
+        };
+        const auto disc = [](const std::string& name,int count,bool search) {
+            std::string text = "#define "+name+" "+std::to_string(count)+"\n#define "+name+"_POINTS ";
+            for (int i = 0; i < count; ++i) {
+                const float radius = search ? static_cast<float>(i)/count : std::sqrt((i+.5f)/count), angle = i*2.39996323f;
+                char point[96];
+                snprintf(point,sizeof(point),"%svec3(%.6f,%.6f,%.6f)",i ? "," : "",radius*std::cos(angle),radius*std::sin(angle),radius);
+                text += point;
+            }
+            return text+"\n";
+        };
+        // Four texels: the nine-tap filter reaches two and a half, and the
+        // comparison point must clear the receiving plane beyond that.
+        fragment.insert(fragment.find('\n')+1,"#extension GL_ARB_gpu_shader5 : require\n#define SCENE_SHADOW_RECEIVER 1\n#define SCENE_SHADOW_NEAR "+std::to_string(SceneShadowNear)+
+            "\n#define SCENE_SHADOW_SPREAD "+std::to_string(SceneShadowSpread)+"\n#define SCENE_SHADOW_EMBEDDED 0.1\n#define SCENE_SHADOW_BIAS_TEXELS 4.0\n"+
+            // A sized emitter's taps follow the receiver's own plane, so the
+            // comparison point need only clear one bilinear footprint. The cone
+            // is the widest penumbra, as a tangent seen from the emitter: wider
+            // and the taps stand too far apart to find the casters. The slack
+            // widens the cone a caster must stand in, since the casters' one
+            // averaged distance places its edge only roughly; at 2 the soft
+            // edges come out as wide as a path tracer draws them.
+            "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n"+
+            disc("SCENE_SHADOW_SEARCH",taps("-shadow-search",8),true)+disc("SCENE_SHADOW_TAPS",taps("-shadow-taps",16),false)+
+            "#define SCENE_SHADOW_DEBUG "+(FindArg("-scene-shadow-debug") ? "1" : "0")+"\n"+
+            "#define SCENE_SHADING_DEBUG "+std::to_string(FindArg("-scene-shading-debug") && FindArg("-capture-frame") ?
+                std::atoi(GameArgs[FindArg("-scene-shading-debug")+1]) : 0)+"\n"+
+            "#define SCENE_BOUNCE "+(bounce ? "1" : "0")+"\n#define SCENE_BOUNCE_CELLS "+std::to_string(SceneBounceCells())+
+            ".0\n#define SCENE_BOUNCE_SLOTS "+std::to_string(SceneShadowLightCapacity)+".0\n#define SCENE_BOUNCE_ALBEDO "+
+            std::to_string(SceneBounceAlbedo())+"\n#define SCENE_BOUNCE_OFFSET "+
+            std::to_string(FindArg("-bounce-offset") && FindArg("-bounce-offset")+1 < MAX_ARGS ? float(std::atof(GameArgs[FindArg("-bounce-offset")+1])) : .5f)+
+            "\n#define SCENE_BOUNCE_GAIN 1.0\n#define SCENE_BOUNCE_DEBUG "+
+            (FindArg("-capture-frame") && FindArg("-scene-bounce-debug") ? "1" : "0")+"\n");
+    }
     fragment.insert(fragment.find('\n')+1,"#define SCENE_FOG_SLICES "+std::to_string(SceneFogFieldSlices)+".0\n");
     if(FindArg("-scene-fog-arithmetic-reference")) {
         const auto replace=[&](const std::string& from,const std::string& to) {
@@ -1638,6 +2033,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     fragment.insert(fragment.find('\n')+1,std::string("#define SCENE_PARTICLE_LAYER ")+(layer_interface ? "1\n" : "0\n"));
     fragment.insert(fragment.find('\n')+1,"#define SCENE_FOG_MODE "+std::to_string(fog_mode)+"\n");
     auto vertex = SceneVertexShader;
+    if (shadows) vertex.insert(vertex.find('\n')+1,"#define SCENE_SHADOW_VERTEX 1\n");
     if(inline_lights) {
         vertex.insert(vertex.find('\n')+1,"#define SCENE_INLINE_LIGHTS 1\n");
         fragment.insert(fragment.find('\n')+1,"#define SCENE_INLINE_LIGHTS 1\n");
@@ -1668,6 +2064,10 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.fog_field_range = scene_shader.FindUniform("fog_field_range");
     scene_uniforms.fog_field_color = scene_shader.FindUniform("fog_field_color");
     scene_uniforms.fog_debug = scene_shader.FindUniform("fog_debug");
+    scene_uniforms.dynamic_light_only = scene_shader.FindUniform("dynamic_light_only");
+    scene_uniforms.scene_shadow_softness = scene_shader.FindUniform("scene_shadow_softness");
+    scene_uniforms.scene_light_facing = scene_shader.FindUniform("scene_light_facing");
+    scene_uniforms.scene_light_faceted = scene_shader.FindUniform("scene_light_faceted");
     scene_uniforms.surface_prepass = scene_shader.FindUniform("surface_prepass");
     scene_uniforms.scene_occlusion_enabled = scene_shader.FindUniform("scene_occlusion_enabled");
     scene_uniforms.scene_occlusion = scene_shader.FindUniform("scene_occlusion");
@@ -1698,6 +2098,15 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     glUniform1i(scene_shader.FindUniform("scene_fog_nodes"),13);
     glUniform1i(scene_uniforms.scene_occlusion,11);
     glUniform1i(scene_uniforms.opaque_depth,7);
+    if (shadows) {
+        glUniform1i(scene_shader.FindUniform("scene_shadow_maps"),15);
+        glUniform1i(scene_shader.FindUniform("scene_shadow_depths"),SceneShadowDepthUnit);
+        if (bounce) {
+            glUniform1i(scene_shader.FindUniform("scene_bounce"),SceneBounceUnit);
+            glUniform1i(scene_shader.FindUniform("scene_bounce_extents"),SceneBounceUnit+1);
+            glUniform1i(scene_shader.FindUniform("scene_bounce_back"),SceneBounceUnit+2);
+        }
+    }
     return program;
 }
 
@@ -1778,6 +2187,11 @@ void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
         SceneRasterProgram(fog_mode,true,false,false,true);
         SceneRasterProgram(fog_mode,true,true,false);
         if (SupersamplingFactor() > 1) SceneRasterProgram(fog_mode,true,true,true);
+        if (SceneShadowsRequested()) {
+            const int level = SceneBounceRequested() ? 2 : 1;
+            SceneRasterProgram(fog_mode,true,false,false,false,level);
+            SceneRasterProgram(fog_mode,true,false,false,true,level);
+        }
     };
     prepare(0);
     if (has_fog) {
@@ -1814,6 +2228,16 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         AutomatedCaptureLog("scene view collection=%llu target=%u projection=%u surfaces=%u",
             static_cast<unsigned long long>(view.collection),static_cast<unsigned>(view.target),
             static_cast<unsigned>(view.projection),static_cast<unsigned>(visibility.surfaces.size()));
+    if (AutomatedCapturePending() && FindArg("-capture-shadow-lab")) {
+        // The shadow lab's prediction rebuilds every pixel's ray from this.
+        const auto& camera = visibility.camera;
+        const auto& t = camera.transform; const auto& p = camera.projection;
+        AutomatedCaptureLog("shadow lab view target=%u projection=%u position=%.5f,%.5f,%.5f right=%.6f,%.6f,%.6f up=%.6f,%.6f,%.6f forward=%.6f,%.6f,%.6f "
+            "scale=%.7f,%.7f offset=%.7f,%.7f near=%.5f viewport=%d,%d,%d,%d",
+            static_cast<unsigned>(view.target),static_cast<unsigned>(view.projection),t.position.x,t.position.y,t.position.z,
+            t.right.x,t.right.y,t.right.z,t.up.x,t.up.y,t.up.z,t.forward.x,t.forward.y,t.forward.z,
+            p.x_scale,p.y_scale,p.x_offset,p.y_offset,p.near_distance,view.viewport.x,view.viewport.y,view.viewport.width,view.viewport.height);
+    }
     if (FindArg("-scene-lod-probe") && (AutomatedCapturePending() || AutomatedCaptureFrameIndex() == 0)) {
         std::vector<unsigned> polygons(presentation.data().model_instances.size(),0);
         for (const auto& item : visibility.surfaces) if (item.model) ++polygons[item.model_instance_index];
@@ -1888,6 +2312,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         have_previous_view_projection = history.previous_valid;
         std::memcpy(previous_view_projection,history.previous.view_projection.data(),sizeof(previous_view_projection));
     }
+    // Once per published frame, before its emitter table is uploaded: the
+    // table records which emitters own a shadow map.
+    PrepareSceneShadows(presentation);
     PrepareSceneViewTables(prepared);
     check_scene_error("frame upload");
     const bool field_fog = scene_view_fog.count && SceneFogFieldEnabled(visibility.camera);
@@ -1913,11 +2340,20 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         return pass.specular && pass.begin != pass.end && pass.kind != d3scene::ViewPassKind::DepthSurface &&
             pass.kind != d3scene::ViewPassKind::UnlitWorld && pass.kind != d3scene::ViewPassKind::SoftVolumes;
     });
-    auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse);
+    // Chosen by the setting, not by whether an emitter is shadowed this frame:
+    // a program must not change because a flare burned out.
+    const int shadows = SceneShadowsRequested() && scene_shadow_texture && view.dynamic_lighting && !view.collection &&
+        presentation.data().has_shadow_focus && presentation.data().lighting_quality == d3scene::LightingQuality::Pixel ?
+        SceneBounceRequested() ? 2 : 1 : 0;
+    auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse,shadows);
     auto& volume_program = specialize_volumes ? SceneRasterProgram(fog_mode,uniform_lights,true,true) : view_program;
     auto& unlit_program = specialize_unlit ? SceneRasterProgram(fog_mode,uniform_lights,true,false) : view_program;
     auto& diffuse_program = specialize_diffuse && !primary_diffuse ?
-        SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,true) : view_program;
+        SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,true,shadows) : view_program;
+    if (shadows) {
+        DrawSceneShadows(presentation);
+        check_scene_error("shadow maps");
+    }
     auto& scene_shader = view_program.shader;
     auto& scene_uniforms = view_program.uniforms;
 
@@ -2263,6 +2699,10 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1f(scene_uniforms.fog_field_range,field_range);
     glUniform4f(scene_uniforms.fog_field_color,field_color.x,field_color.y,field_color.z,scalar_field ? 1.f : 0.f);
     glUniform1i(scene_uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
+    glUniform1f(scene_uniforms.dynamic_light_only,OpenGL_preferred_state.baked_lighting ? 0.f : 1.f);
+    glUniform1f(scene_uniforms.scene_shadow_softness,SceneShadowSoftness());
+    glUniform1f(scene_uniforms.scene_light_facing,SceneLightFacing());
+    glUniform1f(scene_uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
     for (auto* program : {specialize_volumes ? &volume_program : nullptr,specialize_unlit ? &unlit_program : nullptr,
         specialize_diffuse && !primary_diffuse ? &diffuse_program : nullptr}) {
         if (!program) continue;
@@ -2270,6 +2710,10 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1f(program->uniforms.fog_field_range,field_range);
         glUniform4f(program->uniforms.fog_field_color,field_color.x,field_color.y,field_color.z,scalar_field ? 1.f : 0.f);
         glUniform1i(program->uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
+        glUniform1f(program->uniforms.dynamic_light_only,OpenGL_preferred_state.baked_lighting ? 0.f : 1.f);
+        glUniform1f(program->uniforms.scene_shadow_softness,SceneShadowSoftness());
+        glUniform1f(program->uniforms.scene_light_facing,SceneLightFacing());
+        glUniform1f(program->uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
     }
     scene_shader.Use();
     const auto exteriorRoom = [&](int room) {
@@ -2433,6 +2877,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         record[74] = float(surface.baked_image != 0);
         record[75] = float(policy.texture_alpha != d3scene::TextureAlpha::Ignore);
         record[76] = float(policy.alpha_cutoff);
+        // Shadow reception: the mine and terrain are sealed surfaces, a body's
+        // polygons have a plane to compare from, camera-facing sprites do not.
+        if (shadows) record[87] = item.mesh ? 2.f : item.model ? 3.f : 1.f;
         record[60] = float(surface.lightmap_u_scale); record[61] = float(surface.lightmap_v_scale);
         const float time = float(presentation.data().simulation_time);
         record[58] = surface.u_offset+(surface.scroll_period.x ? std::fmod(time/surface.scroll_period.x,1.f) : 0.f);
@@ -2487,6 +2934,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glBindTexture(GL_TEXTURE_2D,0);
     }
     glActiveTexture(GL_TEXTURE0);
+    if (shadows) BindSceneShadows();
     // Diagnostic timestamps are confined to the requested screenshot frame.
     // Queue every marker before reading results so individual passes do not
     // acquire CPU/GPU synchronization points during execution.

@@ -36,6 +36,12 @@ void InvalidateGameSceneGeometry();
 void InvalidateGameSceneAppearance();
 uint64_t GameSceneGeometryRevision();
 uint64_t GameSceneAppearanceRevision();
+// Where a room's published geometry gets the direction each face corner is
+// taken to face for dynamic light: one per corner, face after face, for the
+// geometry revision current at the call. With none set, or an empty answer,
+// every face is lit by its own plane.
+using GameRoomShading = const std::vector<d3scene::Vec3>& (*)(int room);
+void SetGameRoomShading(GameRoomShading source);
 // Publish only immutable room geometry/volume. UI/map consumers do not need a
 // gameplay frame, object inventory, material table or temporal advance for it.
 d3scene::RoomAssetRef PrepareGameRoomAsset(int number,bool audit_geometry = false);

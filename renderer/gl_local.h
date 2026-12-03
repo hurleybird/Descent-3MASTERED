@@ -171,6 +171,8 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_range = -1;
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
+		GLint dynamic_light_only = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -185,11 +187,76 @@ class GL4Renderer : public IRenderer
 		GLint planar_projection = -1;
 	};
 	struct SceneProgram { ShaderProgram shader; SceneUniformLocations uniforms; };
-	SceneProgram& SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse = false);
+	// shadows: 0 receives none, 1 receives shadows, 2 shadows and bounced light.
+	SceneProgram& SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse = false,int shadows = 0);
 	void DestroyScenePrograms();
-	// Light storage x fog mode x layer interface x lighting contract. Level
-	// loading prepares common combinations; the rest link on first use.
-	std::array<SceneProgram,48> scene_programs;
+	// Light storage x fog mode x layer interface x lighting contract x shadow
+	// reception. Level loading prepares common combinations; the rest link on
+	// first use.
+	std::array<SceneProgram,144> scene_programs;
+	// Shadow maps for a budget of the frame's dynamic emitters. One cube per
+	// emitter, six array layers each, shared by every view of that frame.
+	static constexpr int SceneShadowLightCapacity = 8;
+	// Each cube face is a perspective view from the emitter. Geometry nearer
+	// than the near distance is not a caster: an emitter resting on, or a hair
+	// inside, a wall must not be eclipsed by that wall. The field of view is a
+	// little wider than a right angle so a filter tap near a face's edge still
+	// lands inside that face.
+	static constexpr float SceneShadowNear = .1f, SceneShadowSpread = 1.02f;
+	static constexpr float SceneShadowSlopeBias = 3.f; // texels of a caster's depth slope: the receiver filter's reach
+	struct SceneShadowSlot {
+		d3scene::LightId id{};
+		int light = -1;        // index in the prepared frame's emitter table
+		float weight = 0;      // fades shadowing in/out when the budget changes hands
+		bool used = false;
+		bool drawn = false;    // this frame's map exists; drawn when a view first samples it
+		bool bounced = false;  // its bounce volume holds this emitter's light from an earlier frame
+		bool bounded = false;  // low and high hold the rooms and terrain the emitter reaches
+		d3scene::Vec3 low{}, high{};
+	};
+	std::array<SceneShadowSlot,SceneShadowLightCapacity> scene_shadow_slots{};
+	std::vector<d3scene::LightId> scene_shadow_known_lights;
+	// One value per emitter of the prepared frame, stored in its table record:
+	// zero is unshadowed, otherwise slot+1 plus half the slot's weight.
+	std::vector<float> scene_shadow_codes;
+	uint64_t scene_shadow_sequence = UINT64_MAX, scene_shadow_lifetime = 0, scene_shadow_state_lifetime = 0;
+	double scene_shadow_time = 0;
+	int scene_shadow_side = 0, scene_shadow_budget = 0;
+	GLuint scene_shadow_texture = 0, scene_shadow_framebuffer = 0;
+	// The same maps read as distances instead of comparisons, for finding how
+	// far in front of a receiver its casters stand.
+	GLuint scene_shadow_depth_sampler = 0;
+	static constexpr int SceneShadowDepthUnit = 16;
+	ShaderProgram scene_shadow_program;
+	GLint scene_shadow_model = -1, scene_shadow_light = -1, scene_shadow_face = -1;
+	// front: winding, in a shadow face, of the side that casts; zero when both sides do.
+	struct SceneShadowBatch { GLuint vao; GLint first; GLsizei count; d3scene::Transform pose; unsigned faces; GLenum front; };
+	std::vector<SceneShadowBatch> scene_shadow_batches;
+	bool SceneShadowsRequested() const;
+	float SceneShadowSoftness() const;
+	float SceneLightFacing() const;
+	void PrepareSceneShadows(const d3scene::Presentation&);
+	void DrawSceneShadows(const d3scene::Presentation&);
+	void RasterSceneShadow(const d3scene::Presentation&,int slot);
+	void BindSceneShadows();
+	void DestroySceneShadows();
+	// One bounce of a shadowed emitter's light. Its maps show every surface it
+	// lights; a coarse sample of those surfaces, each with the light it takes
+	// and the area it stands for, is gathered into a volume of cells about the
+	// emitter that the receiving shader reads once per pixel.
+	int SceneBouncePoints() const;  // samples along a cube face's side
+	int SceneBounceCells() const;   // cells along the volume's side
+	static constexpr int SceneBounceUnit = 17;
+	// Two volumes: what falls on faces turned along the axes, and against them.
+	// Each is a flat sheet, its slices side by side, a band of rows to a slot.
+	GLuint scene_bounce_looks[2]{}, scene_bounce_points[2]{}, scene_bounce_volume[2]{}, scene_bounce_framebuffers[4]{};
+	// Each volume's low and high corners about its emitter: two layers a slot.
+	GLuint scene_bounce_extents = 0;
+	float scene_bounce_share = 1;  // of this frame's gathering in the volume; the rest stays from before
+	ShaderProgram scene_bounce_point_program, scene_bounce_join_program, scene_bounce_volume_program;
+	bool SceneBounceRequested() const;
+	float SceneBounceAlbedo() const;
+	void GatherSceneBounce(const d3scene::Presentation&,int slot);
 	GLuint scene_light_buffer = 0, scene_light_texture = 0;
 	GLuint scene_draw_buffer = 0;
     GLuint scene_view_buffer = 0;
