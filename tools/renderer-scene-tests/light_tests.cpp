@@ -148,6 +148,8 @@ int runLightTests() {
             Light light = point;
             light.position = {float(int(i%7)-3)*7,float(int(i%5)-2)*9,float(int(i%11)-5)*3};
             light.radius = 1.f+float(i%13)*3; light.directional = (i%3 == 0);
+            // Those that shine to one side each shine a different way.
+            light.direction = {std::cos(float(i)*.9f),0,std::sin(float(i)*.9f)};
             candidates.lights.push_back(light); candidates.light_candidate_indices.push_back(i);
         }
         const auto& polygon = mesh.polygons[0];
@@ -172,7 +174,19 @@ int runLightTests() {
                 const float x = std::max(low.x-light.position.x,std::max(0.f,light.position.x-high.x));
                 const float y = std::max(low.y-light.position.y,std::max(0.f,light.position.y-high.y));
                 const float z = std::max(low.z-light.position.z,std::max(0.f,light.position.z-high.z));
-                if (x*x+y*y+z*z <= light.radius*light.radius) expected.push_back(int32_t(i));
+                // What shines to one side of a plane is left out of the list
+                // of a surface wholly behind that plane, and must then give
+                // it nothing anywhere.
+                bool behind = false;
+                if (light.directional && light.cone >= 0) {
+                    const auto& d = light.direction;
+                    behind = d.x*((d.x > 0 ? high.x : low.x)-light.position.x)+d.y*((d.y > 0 ? high.y : low.y)-light.position.y)+
+                        d.z*((d.z > 0 ? high.z : low.z)-light.position.z) <= 0;
+                    if (behind) for (const auto& corner : polygon.corners)
+                        check(lightAttenuation(light,transformPoint(placement,mesh.vertices[corner.vertex])) == 0,
+                            "A surface left out as behind an emitter is lit by it");
+                }
+                if (!behind && x*x+y*y+z*z <= light.radius*light.radius) expected.push_back(int32_t(i));
             }
             appendSurfaceLightIndices(candidates,{0,32},MeshView(mesh),polygon,placement,actual);
             check(actual == expected,"Shared surface bounds changed light coverage or candidate order");

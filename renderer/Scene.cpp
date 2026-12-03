@@ -941,7 +941,8 @@ PresentationRef Presentation::complete(FrameData data) {
         require(finite(light.position) && finite(light.color) && finite(light.direction) &&
             std::isfinite(light.specular_strength) && light.specular_strength >= 0 &&
             std::isfinite(light.radius) && light.radius > 0 && std::isfinite(light.falloff) && light.falloff > 0 &&
-            std::isfinite(light.cone) && light.cone >= -1 && light.cone < 1, "Invalid scene light");
+            std::isfinite(light.cone) && light.cone >= -1 && light.cone < 1 &&
+            std::isfinite(light.area) && light.area >= 0, "Invalid scene light");
         const auto& n = light.direction;
         require(!light.directional || std::abs(n.x*n.x+n.y*n.y+n.z*n.z-1) < .001f, "Scene light direction is not normalized");
     }

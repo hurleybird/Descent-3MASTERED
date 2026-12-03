@@ -1,6 +1,7 @@
 // Descent 3MASTERED - GPL-3.0-or-later
 #include "SceneExtraction.h"
 #include "../renderer/SceneLighting.h"
+#include "SceneFixtureLights.h"
 #include "object.h"
 #include "object_lighting.h"
 #include "objinfo.h"
@@ -133,6 +134,7 @@ void PrepareGameSceneLights(d3scene::FrameData& frame) {
             glow(effect.size*amount,.3f,3.f),
             GR_COLOR_RED(color)/255.f,GR_COLOR_GREEN(color)/255.f,GR_COLOR_BLUE(color)/255.f);
     }
+    AppendGameFixtureLights(frame);
     // Camera-mounted headlight retains its visual shake without changing the
     // ship's physical pose, other lights, or geometry seen by another view.
     for (auto& light : frame.lights) if (light.headlight)

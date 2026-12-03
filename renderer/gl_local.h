@@ -172,7 +172,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
-		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -196,7 +196,9 @@ class GL4Renderer : public IRenderer
 	std::array<SceneProgram,144> scene_programs;
 	// Shadow maps for a budget of the frame's dynamic emitters. One cube per
 	// emitter, six array layers each, shared by every view of that frame.
-	static constexpr int SceneShadowLightCapacity = 8;
+	// The most emitters that may be given maps at once (-shadow-lights, which is 8 unless stated), and the most
+	// that may also be given a bounce volume.
+	static constexpr int SceneShadowLightCapacity = 64, SceneBounceLightCapacity = 8;
 	// Each cube face is a perspective view from the emitter. Geometry nearer
 	// than the near distance is not a caster: an emitter resting on, or a hair
 	// inside, a wall must not be eclipsed by that wall. The field of view is a
@@ -213,12 +215,25 @@ class GL4Renderer : public IRenderer
 		bool bounced = false;  // its bounce volume holds this emitter's light from an earlier frame
 		bool bounded = false;  // low and high hold the rooms and terrain the emitter reaches
 		d3scene::Vec3 low{}, high{};
+		// What each face's layer holds: a digest of where the emitter stood and
+		// of every draw made into the face, in order. Zero when not known.
+		std::array<uint64_t,6> held{};
+		// A face's draws fall in two parts: the mine and terrain, which stay
+		// as they are around an emitter that stays where it is, and the
+		// models, some of which move. held_fixed is the digest of the first
+		// part as the face's layer holds it; seen, each part of a model drawn
+		// into the layer, in the order they were gathered: its runs' digest,
+		// and the part of the layer it fell in.
+		std::array<uint64_t,6> held_fixed{};
+		struct Seen { uint64_t digest; int rect[4]; };
+		std::array<std::vector<Seen>,6> seen;
 	};
 	std::array<SceneShadowSlot,SceneShadowLightCapacity> scene_shadow_slots{};
 	std::vector<d3scene::LightId> scene_shadow_known_lights;
 	// One value per emitter of the prepared frame, stored in its table record:
 	// zero is unshadowed, otherwise slot+1 plus half the slot's weight.
 	std::vector<float> scene_shadow_codes;
+	int scene_lamps_from = 0;  // record of the first of the level's lamps, which close the frame's emitter table
 	uint64_t scene_shadow_sequence = UINT64_MAX, scene_shadow_lifetime = 0, scene_shadow_state_lifetime = 0;
 	double scene_shadow_time = 0;
 	int scene_shadow_side = 0, scene_shadow_budget = 0;
@@ -230,8 +245,43 @@ class GL4Renderer : public IRenderer
 	ShaderProgram scene_shadow_program;
 	GLint scene_shadow_model = -1, scene_shadow_light = -1, scene_shadow_face = -1;
 	// front: winding, in a shadow face, of the side that casts; zero when both sides do.
-	struct SceneShadowBatch { GLuint vao; GLint first; GLsizei count; d3scene::Transform pose; unsigned faces; GLenum front; };
+	// digest: of the draw itself, the asset its vertices are of and where it stands among it.
+	// caster: for a model's draw, which of this emitter's casters it is of; a room's or the terrain's has none.
+	struct SceneShadowBatch { GLuint vao; GLint first; GLsizei count; d3scene::Transform pose; unsigned faces; GLenum front; uint64_t digest;
+		uint32_t caster = UINT32_MAX; };
+	// The part of each face of one emitter's map that one part of a model falls in: left, bottom, right and top texels.
+	struct SceneShadowCover { int rect[6][4]; };
+	std::vector<SceneShadowCover> scene_shadow_covers;
 	std::vector<SceneShadowBatch> scene_shadow_batches;
+	// What a room, or one part of a model, draws into any emitter's map this
+	// frame: its solid polygons, joined into runs where one follows another.
+	struct SceneShadowRun { GLuint vao; GLint first; GLsizei count; GLenum front; uint64_t digest; };
+	// The runs outlast the frame they were read out in for as long as what
+	// they were read out of stays the same: the asset, where the card holds
+	// its vertices, the published table of its surfaces, and, for a part of
+	// a model, which part it is and whether its pose turns it inside out.
+	struct SceneShadowRuns { uint64_t lifetime = 0, sequence = UINT64_MAX; d3scene::Transform pose{}; std::vector<SceneShadowRun> runs;
+		d3scene::AssetId asset; d3scene::RoomSurfaces surfaces; GLuint vao = 0; uint64_t offset = 0; uint32_t part = UINT32_MAX;
+		bool built = false, reversed = false, palette = false;
+		uint64_t sum = 0; };  // of its runs' digests, this frame
+	std::vector<SceneShadowRuns> scene_shadow_room_runs;
+	// The rooms and terrain patches whose lists name each slot's emitter,
+	// in the frame's own order, read out of those lists once a frame.
+	std::array<std::vector<uint32_t>,SceneShadowLightCapacity> scene_shadow_reach_rooms, scene_shadow_reach_patches;
+	uint64_t scene_shadow_reach_lifetime = 0, scene_shadow_reach_sequence = UINT64_MAX;
+	std::vector<std::vector<SceneShadowRuns>> scene_shadow_model_runs;
+	// Every model that may cast, set down once a frame apart from the scene's
+	// own records, and the parts of those some emitter has come near. Each
+	// emitter with a map goes over them all: going over the scene's records
+	// themselves for every one of sixty-four was most of the gathering.
+	struct SceneShadowCaster { d3scene::Bounds bounds; uint32_t instance, owner; int32_t first; uint32_t count; bool has_owner, refused; };
+	struct SceneShadowCasterPart { d3scene::Bounds bounds; uint32_t part; };
+	std::vector<SceneShadowCaster> scene_shadow_casters;
+	std::vector<SceneShadowCasterPart> scene_shadow_caster_parts;
+	uint64_t scene_shadow_casters_lifetime = 0, scene_shadow_casters_sequence = UINT64_MAX;
+	unsigned scene_shadow_faces_drawn = 0, scene_shadow_faces_kept = 0, scene_shadow_draws = 0;  // this frame's
+	unsigned scene_shadow_faces_partial = 0;  // of those drawn: only where models lay
+	uint64_t scene_shadow_vertices = 0, scene_shadow_texels = 0;  // handed over, and the area cleared for them
 	bool SceneShadowsRequested() const;
 	float SceneShadowSoftness() const;
 	float SceneLightFacing() const;

@@ -45,9 +45,20 @@
 #include "gameloop.h"
 #include "args.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+
+// Capture-only attribution of a frame's map drawing: the time spent gathering
+// what each emitter's maps are to hold, comparing it with what they hold, and
+// handing the card what is to be drawn anew; and how much was gathered.
+static double shadow_gather_ms, shadow_compare_ms, shadow_submit_ms;
+static double shadow_fixed_ms, shadow_cover_ms, shadow_push_ms;
+static unsigned shadow_instances_seen, shadow_instances_near, shadow_parts_seen;
+static unsigned shadow_runs_read, shadow_runs_kept, shadow_batches_spared;
+static unsigned shadow_batches_fixed, shadow_batches_models, shadow_groups_fixed, shadow_groups_models;
 
 extern int Last_texel_unit_set;
 
@@ -64,6 +75,17 @@ float Distance(d3scene::Vec3 a,d3scene::Vec3 b) {
     const float x = a.x-b.x, y = a.y-b.y, z = a.z-b.z;
     return std::sqrt(x*x+y*y+z*z);
 }
+// A running digest of what is drawn into a face of a shadow map.
+uint64_t Blend(uint64_t digest,uint64_t value) {
+    digest ^= value+0x9e3779b97f4a7c15ull+(digest<<6)+(digest>>2);
+    digest *= 0xff51afd7ed558ccdull;
+    return digest^(digest>>33);
+}
+uint64_t Blend(uint64_t digest,float value) {
+    uint32_t bits; std::memcpy(&bits,&value,sizeof(bits));
+    return Blend(digest,uint64_t(bits));
+}
+uint64_t Holds(d3scene::AssetId id) { return Blend(Blend(Blend(1,id.lifetime),id.revision),uint64_t(id.slot)); }
 // Seconds for shadowing to arrive at, or leave, an emitter that existed before
 // the budget reached it. A newly created emitter is shadowed from its first frame.
 constexpr float ShadowFadeIn = .12f, ShadowFadeOut = .2f;
@@ -170,15 +192,35 @@ void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
     if (scene_shadow_lifetime == data.scene_lifetime && scene_shadow_sequence == data.sequence) return;
     scene_shadow_lifetime = data.scene_lifetime; scene_shadow_sequence = data.sequence;
     scene_shadow_codes.assign(data.lights.size(),0.f);
+    scene_shadow_faces_drawn = scene_shadow_faces_kept = scene_shadow_draws = 0;
+    scene_shadow_faces_partial = 0; scene_shadow_vertices = scene_shadow_texels = 0;
+    shadow_gather_ms = shadow_compare_ms = shadow_submit_ms = 0;
+    shadow_fixed_ms = shadow_cover_ms = shadow_push_ms = 0;
+    shadow_instances_seen = shadow_instances_near = shadow_parts_seen = 0;
+    shadow_runs_read = shadow_runs_kept = shadow_batches_spared = 0;
+    shadow_batches_fixed = shadow_batches_models = shadow_groups_fixed = shadow_groups_models = 0;
     // Only a published game world names a focus. Menus, previews and readiness
     // scenes pass through without disturbing the world's slots.
     if (!SceneShadowsRequested() || !data.has_shadow_focus ||
         data.lighting_quality != d3scene::LightingQuality::Pixel) return;
     PERF_MARKER_SCOPE("Scene.Shadows");
 
+    // Lit by its lamps, a room has many emitters at once, and they stay where
+    // they are: more maps, each of them smaller. A size or a count asked for
+    // by name holds whatever lights the rooms. The maps are made again when
+    // the choice changes, and every emitter then draws its own anew.
+    static const int stated_side = ShadowSetting("-shadow-resolution",0,64,4096);
+    static const int stated_budget = ShadowSetting("-shadow-lights",0,1,SceneShadowLightCapacity);
+    const bool lamps = OpenGL_preferred_state.lamp_lighting;
+    const int side = stated_side ? stated_side : lamps ? 512 : 1024, count = stated_budget ? stated_budget : lamps ? 64 : 8;
+    if (scene_shadow_texture && (side != scene_shadow_side || count != scene_shadow_budget)) {
+        glDeleteTextures(1,&scene_shadow_texture); glDeleteFramebuffers(1,&scene_shadow_framebuffer);
+        glDeleteSamplers(1,&scene_shadow_depth_sampler);
+        scene_shadow_texture = scene_shadow_framebuffer = scene_shadow_depth_sampler = 0;
+        scene_shadow_slots = {}; scene_shadow_known_lights.clear();
+    }
     if (!scene_shadow_texture) {
-        scene_shadow_side = ShadowSetting("-shadow-resolution",1024,64,4096);
-        scene_shadow_budget = ShadowSetting("-shadow-lights",SceneShadowLightCapacity,1,SceneShadowLightCapacity);
+        scene_shadow_side = side; scene_shadow_budget = count;
         glGenTextures(1,&scene_shadow_texture);
         glActiveTexture(GL_TEXTURE15); glBindSampler(15,0);
         glBindTexture(GL_TEXTURE_2D_ARRAY,scene_shadow_texture);
@@ -257,6 +299,17 @@ void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
         candidates.push_back({score,i});
     }
     std::stable_sort(candidates.begin(),candidates.end(),[](const Candidate& a,const Candidate& b) { return a.score > b.score; });
+    if (AutomatedCapturePending()) {
+        // How many emitters there were to choose among, and how steeply what they offer falls away.
+        std::string scores;
+        for (size_t i = 0; i < candidates.size() && i < 32; ++i) {
+            char text[48];
+            snprintf(text,sizeof(text),"%s%.3f/%.0f",i ? "," : "",candidates[i].score,data.lights[candidates[i].light].radius);
+            scores += text;
+        }
+        AutomatedCaptureLog("shadow candidates lights=%u wanted=%u budget=%u score/radius=%s",unsigned(data.lights.size()),
+            unsigned(candidates.size()),unsigned(budget),scores.c_str());
+    }
     if (candidates.size() > budget) candidates.resize(budget);
 
     // Residents keep their slot while wanted. One that drops out of the budget
@@ -322,10 +375,22 @@ void GL4Renderer::DrawSceneShadows(const d3scene::Presentation& frame) {
         PERF_MARKER_SCOPE("Scene.Shadows.Draw");
         RasterSceneShadow(frame,int(s));
         // A volume left from before the setting was last off is not carried on.
-        if (SceneBounceRequested()) { GatherSceneBounce(frame,int(s)); slot.bounced = true; }
+        if (SceneBounceRequested() && int(s) < SceneBounceLightCapacity) { GatherSceneBounce(frame,int(s)); slot.bounced = true; }
         else slot.bounced = false;
         slot.drawn = true;
     }
+    if (AutomatedCapturePending() && restore)
+        AutomatedCaptureLog("shadow maps faces drawn=%u kept=%u draws=%u partial=%u vertices=%llu texels=%llu of %llu",scene_shadow_faces_drawn,
+            scene_shadow_faces_kept,scene_shadow_draws,scene_shadow_faces_partial,static_cast<unsigned long long>(scene_shadow_vertices),
+            static_cast<unsigned long long>(scene_shadow_texels),
+            static_cast<unsigned long long>(scene_shadow_faces_drawn)*uint64_t(scene_shadow_side)*uint64_t(scene_shadow_side));
+    if (AutomatedCapturePending() && restore)
+        AutomatedCaptureLog("shadow maps cpu gather=%.3f compare=%.3f submit=%.3f ms batches fixed=%u models=%u draws fixed=%u models=%u",
+            shadow_gather_ms,shadow_compare_ms,shadow_submit_ms,shadow_batches_fixed,shadow_batches_models,shadow_groups_fixed,shadow_groups_models);
+    if (AutomatedCapturePending() && restore)
+        AutomatedCaptureLog("shadow maps gather fixed=%.3f cover=%.3f push=%.3f ms instances seen=%u near=%u parts=%u run lists read=%u kept=%u spared=%u",
+            shadow_fixed_ms,shadow_cover_ms,shadow_push_ms,shadow_instances_seen,shadow_instances_near,shadow_parts_seen,
+            shadow_runs_read,shadow_runs_kept,shadow_batches_spared);
     if (!restore) return;
     glBindVertexArray(0);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,GLuint(previous_framebuffer));
@@ -335,6 +400,11 @@ void GL4Renderer::DrawSceneShadows(const d3scene::Presentation& frame) {
 }
 
 void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_index) {
+    const auto clock = [] { return std::chrono::steady_clock::now(); };
+    const auto since = [](std::chrono::steady_clock::time_point from,std::chrono::steady_clock::time_point to) {
+        return std::chrono::duration<double,std::milli>(to-from).count();
+    };
+    const auto started = clock();
     const auto& data = frame.data();
     const auto& slot = scene_shadow_slots[size_t(slot_index)];
     const auto& light = data.lights[size_t(slot.light)];
@@ -344,9 +414,11 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
     const bool everything = FindArg("-capture-frame") && FindArg("-scene-shadow-all-casters-reference");
     const auto near_bounds = [&](const d3scene::Bounds& b) {
         if (everything) return true;
-        const float x = std::max({b.minimum.x-origin.x,origin.x-b.maximum.x,0.f});
-        const float y = std::max({b.minimum.y-origin.y,origin.y-b.maximum.y,0.f});
-        const float z = std::max({b.minimum.z-origin.z,origin.z-b.maximum.z,0.f});
+        // Two at a time: given a list, max is a call and a loop, and this is
+        // asked of every model for every emitter with a map.
+        const float x = std::max(std::max(b.minimum.x-origin.x,origin.x-b.maximum.x),0.f);
+        const float y = std::max(std::max(b.minimum.y-origin.y,origin.y-b.maximum.y),0.f);
+        const float z = std::max(std::max(b.minimum.z-origin.z,origin.z-b.maximum.z),0.f);
         return x*x+y*y+z*z <= light.radius*light.radius;
     };
 
@@ -385,7 +457,7 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
         for (int axis = 0; axis < 3; ++axis) {
             const int a = (axis+1)%3, b = (axis+2)%3;
             // Nearest the bounds come to this axis, in the pyramid's own slope.
-            const float aside = std::max({0.f,lo[a],-hi[a],lo[b],-hi[b]})/SceneShadowSpread;
+            const float aside = std::max(std::max(std::max(lo[a],-hi[a]),std::max(lo[b],-hi[b])),0.f)/SceneShadowSpread;
             if (hi[axis] >= aside && hi[axis] >= SceneShadowNear) faces |= 1u<<(axis*2);
             if (-lo[axis] >= aside && -lo[axis] >= SceneShadowNear) faces |= 2u<<(axis*2);
         }
@@ -407,44 +479,134 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
         if (surface.two_sided || both_sides) return 0;
         return terrain != d3scene::reversesWinding(pose) ? GL_CW : GL_CCW;
     };
-    const auto add = [&](GLuint vao,GLint first,GLsizei count,const d3scene::Transform& pose,unsigned faces,size_t begin,GLenum winding) {
-        if (batches.size() > begin && batches.back().vao == vao && batches.back().front == winding &&
-            batches.back().first+batches.back().count == first) batches.back().count += count;
-        else batches.push_back({vao,first,count,pose,faces,winding});
+    // What a room or a part of a model draws is the same for every emitter
+    // that reaches it, so it is gathered once a frame: with a room's lamps
+    // lighting it, dozens of emitters reach the same few rooms, and walking
+    // every polygon of each for every one of them was most of a frame's work
+    // here. A run's digest is of the asset its vertices are of, of the draw,
+    // and of where it stands.
+    //
+    // Nor does it often change from one frame to the next. Which polygons
+    // are solid, and which way round they are drawn, is settled by the asset
+    // and by the table of its surfaces, and a table that has been published
+    // is never altered: while a room or a part is still of the same asset,
+    // held in the same place on the card, with the same published table, its
+    // runs are as they were and no polygon of it is walked again. Only a
+    // part's place moves, and with it its runs' digests.
+    const auto fresh = [&](SceneShadowRuns& held) {
+        if (held.lifetime == data.scene_lifetime && held.sequence == data.sequence) return false;
+        const bool carried = held.lifetime == data.scene_lifetime;
+        held.lifetime = data.scene_lifetime; held.sequence = data.sequence;
+        if (!carried) held.built = false;
+        return true;
+    };
+    static const bool reread = FindArg("-scene-shadow-reread-runs") != 0;
+    const auto unchanged = [&](const SceneShadowRuns& held,const d3scene::AssetId& id,const SceneMeshGpu& gpu,
+            const d3scene::RoomSurfaces& surfaces,uint32_t part,bool reversed,bool palette) {
+        return !reread && held.built && held.asset == id && held.vao == gpu.vao && held.offset == uint64_t(gpu.vertices.offset) &&
+            held.part == part && held.reversed == reversed && held.palette == palette && held.surfaces.sharesPublication(surfaces);
+    };
+    const auto keep = [&](SceneShadowRuns& held,const d3scene::AssetId& id,const SceneMeshGpu& gpu,
+            const d3scene::RoomSurfaces& surfaces,uint32_t part,bool reversed,bool palette) {
+        held.built = true; held.asset = id; held.vao = gpu.vao; held.offset = uint64_t(gpu.vertices.offset);
+        held.part = part; held.reversed = reversed; held.palette = palette;
+        // Only a published table is held on to: any other is the scene's own to change.
+        if (surfaces.published()) held.surfaces = surfaces; else { held.surfaces.clear(); held.built = false; }
+    };
+    const auto join = [](std::vector<SceneShadowRun>& runs,GLuint vao,GLint first,GLsizei count,GLenum winding) {
+        if (!runs.empty() && runs.back().vao == vao && runs.back().front == winding && runs.back().first+runs.back().count == first)
+            runs.back().count += count;
+        else runs.push_back({vao,first,count,winding,0});
+    };
+    const auto sealed = [](uint64_t content,GLuint vao,GLint first,GLsizei count,GLenum winding,const d3scene::Transform& t) {
+        uint64_t draw = Blend(Blend(Blend(Blend(content,uint64_t(vao)),uint64_t(uint32_t(first))),uint64_t(uint32_t(count))),uint64_t(winding));
+        for (const float part : {t.right.x,t.right.y,t.right.z,t.up.x,t.up.y,t.up.z,t.forward.x,t.forward.y,t.forward.z,
+            t.position.x,t.position.y,t.position.z}) draw = Blend(draw,part);
+        return draw;
     };
     const bool capture = AutomatedCaptureFrameIndex() >= 0;
     const d3scene::Transform identity{};
 
+    // Which rooms and patches name which emitter is read out of their lists
+    // once a frame. Asking every list about every emitter in turn was, with a
+    // room's lamps lighting it, a few million comparisons a frame.
+    if (scene_shadow_reach_lifetime != data.scene_lifetime || scene_shadow_reach_sequence != data.sequence) {
+        scene_shadow_reach_lifetime = data.scene_lifetime; scene_shadow_reach_sequence = data.sequence;
+        for (auto& list : scene_shadow_reach_rooms) list.clear();
+        for (auto& list : scene_shadow_reach_patches) list.clear();
+        static thread_local std::vector<int> slot_of;
+        slot_of.assign(data.lights.size(),-1);
+        for (int s = 0; s < scene_shadow_budget; ++s) {
+            const auto& other = scene_shadow_slots[size_t(s)];
+            if (other.used && other.light >= 0 && size_t(other.light) < slot_of.size()) slot_of[size_t(other.light)] = s;
+        }
+        const auto name = [&](std::vector<uint32_t>& list,uint32_t index) { if (list.empty() || list.back() != index) list.push_back(index); };
+        for (size_t r = 0; r < data.rooms.size(); ++r) {
+            const auto& room = data.rooms[r];
+            if (!room.asset || room.number < 0) continue;
+            // A room with no list is reached by whatever stands near enough.
+            if (!room.light_influences_prepared) {
+                for (int s = 0; s < scene_shadow_budget; ++s) if (scene_shadow_slots[size_t(s)].used) name(scene_shadow_reach_rooms[size_t(s)],uint32_t(r));
+                continue;
+            }
+            for (const uint32_t named : data.lightCandidates(room.light_candidates))
+                if (named < slot_of.size() && slot_of[named] >= 0) name(scene_shadow_reach_rooms[size_t(slot_of[named])],uint32_t(r));
+        }
+        if (data.terrain.asset && data.terrain.light_influences_prepared) {
+            const size_t patches = std::min(data.terrain.asset->patches().size(),data.terrain.patches.size());
+            for (size_t patch = 0; patch < patches; ++patch)
+                for (const uint32_t named : data.lightCandidates(data.terrain.patches[patch].light_candidates))
+                    if (named < slot_of.size() && slot_of[named] >= 0) name(scene_shadow_reach_patches[size_t(slot_of[named])],uint32_t(patch));
+        }
+    }
+    static thread_local std::vector<uint32_t> all_rooms, all_patches;
+    if (everything) {
+        all_rooms.resize(data.rooms.size());
+        for (size_t r = 0; r < all_rooms.size(); ++r) all_rooms[r] = uint32_t(r);
+    }
+    const auto& reached_rooms = everything ? all_rooms : scene_shadow_reach_rooms[size_t(slot_index)];
+
     // The mine itself. Rooms the emitter reaches are exactly the rooms it can
     // light, and their walls are what stands between it and their surfaces.
     if (!(capture && FindArg("-capture-shadow-models-only")))
-        for (const auto& room : data.rooms) {
+        for (const uint32_t r : reached_rooms) {
+            const auto& room = data.rooms[r];
             if (!room.asset || room.number < 0 || !near_bounds(room.asset->bounds())) continue;
-            if (room.light_influences_prepared && !everything) {
-                const auto reached = data.lightCandidates(room.light_candidates);
-                if (std::find(reached.begin(),reached.end(),uint32_t(slot.light)) == reached.end()) continue;
-            }
             reaches(room.asset->bounds());
             const unsigned faces = faces_for(room.asset->bounds());
             if (!faces) continue;
-            if (scene_rooms.size() <= size_t(room.number)) scene_rooms.resize(size_t(room.number)+1);
-            auto& gpu = scene_rooms[size_t(room.number)];
-            UploadSceneMesh(gpu,room.asset->id(),room.asset->geometry());
-            const size_t begin = batches.size();
-            for (size_t polygon = 0; polygon < gpu.polygons.size() && polygon < room.surfaces.size(); ++polygon) {
-                const auto range = gpu.polygons[polygon];
-                if (range.count && solid(room.surfaces[polygon]))
-                    add(gpu.vao,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),identity,faces,begin,
-                        front(room.surfaces[polygon],false,identity));
+            if (scene_shadow_room_runs.size() <= size_t(room.number)) scene_shadow_room_runs.resize(size_t(room.number)+1);
+            auto& held = scene_shadow_room_runs[size_t(room.number)];
+            if (fresh(held)) {
+                if (scene_rooms.size() <= size_t(room.number)) scene_rooms.resize(size_t(room.number)+1);
+                auto& gpu = scene_rooms[size_t(room.number)];
+                UploadSceneMesh(gpu,room.asset->id(),room.asset->geometry());
+                if (unchanged(held,room.asset->id(),gpu,room.surfaces,UINT32_MAX,false,false)) ++shadow_runs_kept;
+                else {
+                    ++shadow_runs_read;
+                    held.runs.clear();
+                    for (size_t polygon = 0; polygon < gpu.polygons.size() && polygon < room.surfaces.size(); ++polygon) {
+                        const auto range = gpu.polygons[polygon];
+                        if (range.count && solid(room.surfaces[polygon]))
+                            join(held.runs,gpu.vao,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),
+                                front(room.surfaces[polygon],false,identity));
+                    }
+                    const uint64_t content = Holds(room.asset->id());
+                    for (auto& run : held.runs) run.digest = sealed(content,run.vao,run.first,run.count,run.front,identity);
+                    keep(held,room.asset->id(),gpu,room.surfaces,UINT32_MAX,false,false);
+                }
             }
+            for (const auto& run : held.runs) batches.push_back({run.vao,run.first,run.count,identity,faces,run.front,run.digest});
         }
 
     // Terrain patches the emitter lights.
     if (data.terrain.asset && data.terrain.light_influences_prepared && !(capture && FindArg("-capture-shadow-models-only"))) {
         const auto& patches = data.terrain.asset->patches();
-        for (size_t patch = 0; patch < patches.size() && patch < data.terrain.patches.size(); ++patch) {
-            const auto reached = data.lightCandidates(data.terrain.patches[patch].light_candidates);
-            if (!everything && std::find(reached.begin(),reached.end(),uint32_t(slot.light)) == reached.end()) continue;
+        if (everything) {
+            all_patches.resize(std::min(patches.size(),data.terrain.patches.size()));
+            for (size_t patch = 0; patch < all_patches.size(); ++patch) all_patches[patch] = uint32_t(patch);
+        }
+        for (const uint32_t patch : everything ? all_patches : scene_shadow_reach_patches[size_t(slot_index)]) {
             reaches(patches[patch].bounds);
             const unsigned faces = faces_for(patches[patch].bounds);
             if (!faces) continue;
@@ -456,58 +618,178 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
                 if (!solid(surface)) continue;
                 auto& gpu = gpu_batches[batch];
                 UploadTerrainBatch(gpu,data.terrain.asset->id(),patches[patch].batches[batch]);
-                if (gpu.vertices.count)
-                    add(gpu.vao,GLint(gpu.vertices.offset),GLsizei(gpu.vertices.count),identity,faces,batches.size(),
-                        front(surface,true,identity));
+                if (gpu.vertices.count) {
+                    const GLenum winding = front(surface,true,identity);
+                    batches.push_back({gpu.vao,GLint(gpu.vertices.offset),GLsizei(gpu.vertices.count),identity,faces,winding,
+                        sealed(Blend(Holds(data.terrain.asset->id()),uint64_t(patch*4096+batch)),gpu.vao,GLint(gpu.vertices.offset),
+                            GLsizei(gpu.vertices.count),winding,identity)});
+                }
             }
         }
     }
 
+    // What has been gathered so far is the fixed part; the models are the rest.
+    const size_t fixed_count = batches.size();
+    shadow_fixed_ms += since(started,clock());
+    static const bool fine = FindArg("-scene-shadow-fine-timers") != 0;
+    // The part of each face a model's part lies within: left, bottom, right,
+    // top, in texels, and nothing where it lies in none of the face. Bounds
+    // that come nearer the emitter than a face's near plane could fall
+    // anywhere in it, and are given the whole face.
+    auto& covers = scene_shadow_covers;
+    covers.clear();
+    static thread_local std::vector<SceneShadowSlot::Seen> seen_now[6];
+    for (auto& list : seen_now) list.clear();
+    // The same face frames the map's own program draws with: which of a
+    // direction's parts runs across a face, up it and out through it, and
+    // which way round each is taken.
+    static const int frame_part[6][3] = {{2,1,0},{2,1,0},{0,2,1},{0,2,1},{0,1,2},{0,1,2}};
+    static const float frame_sign[6][3] = {{-1,-1,1},{1,-1,-1},{1,1,1},{1,-1,-1},{1,-1,1},{-1,-1,-1}};
+    const auto cover = [&](const d3scene::Bounds& b,unsigned faces,uint64_t sum) {
+        covers.emplace_back();
+        auto& covered = covers.back();
+        float corners[8][3];
+        for (int corner = 0; corner < 8; ++corner) {
+            corners[corner][0] = (corner&1 ? b.maximum.x : b.minimum.x)-origin.x;
+            corners[corner][1] = (corner&2 ? b.maximum.y : b.minimum.y)-origin.y;
+            corners[corner][2] = (corner&4 ? b.maximum.z : b.minimum.z)-origin.z;
+        }
+        for (int face = 0; face < 6; ++face) {
+            covered.rect[face][0] = covered.rect[face][1] = covered.rect[face][2] = covered.rect[face][3] = 0;
+            if (!(faces&(1u<<face))) continue;
+            float low[2] = {1.e30f,1.e30f}, high[2] = {-1.e30f,-1.e30f};
+            bool whole = false;
+            const int* const part_of = frame_part[face];
+            const float* const sign = frame_sign[face];
+            for (int corner = 0; corner < 8; ++corner) {
+                const float out = sign[2]*corners[corner][part_of[2]];
+                if (!(out > SceneShadowNear)) { whole = true; break; }
+                const float scale = 1.f/(SceneShadowSpread*out);
+                for (int axis = 0; axis < 2; ++axis) {
+                    const float at = sign[axis]*corners[corner][part_of[axis]]*scale;
+                    low[axis] = std::min(low[axis],at); high[axis] = std::max(high[axis],at);
+                }
+            }
+            int part[4] = {0,0,scene_shadow_side,scene_shadow_side};
+            if (!whole) for (int axis = 0; axis < 2; ++axis) {
+                // Two texels to spare on each side.
+                const float side = float(scene_shadow_side);
+                part[axis] = int(std::floor(std::max(0.f,std::min((low[axis]*.5f+.5f)*side-2.f,side))));
+                part[axis+2] = int(std::ceil(std::max(0.f,std::min((high[axis]*.5f+.5f)*side+2.f,side))));
+            }
+            if (part[2] <= part[0] || part[3] <= part[1]) continue;
+            for (int edge = 0; edge < 4; ++edge) covered.rect[face][edge] = part[edge];
+            seen_now[face].push_back({sum,{part[0],part[1],part[2],part[3]}});
+        }
+        return uint32_t(covers.size()-1);
+    };
+
     // Every model near the emitter, whether or not any camera sees it.
-    const size_t models = capture && FindArg("-capture-shadow-rooms-only") ? 0 : data.model_instances.size();
-    for (size_t i = 0; i < models; ++i) {
-        const auto& instance = data.model_instances[i];
-        if (!instance.visible || instance.collection || !instance.model_count || !instance.has_render_bounds ||
-            !near_bounds(instance.render_bounds)) continue;
+    auto& casters = scene_shadow_casters;
+    auto& caster_parts = scene_shadow_caster_parts;
+    if (scene_shadow_casters_lifetime != data.scene_lifetime || scene_shadow_casters_sequence != data.sequence) {
+        scene_shadow_casters_lifetime = data.scene_lifetime; scene_shadow_casters_sequence = data.sequence;
+        casters.clear(); caster_parts.clear();
+        for (size_t i = 0; i < data.model_instances.size(); ++i) {
+            const auto& instance = data.model_instances[i];
+            if (!instance.visible || instance.collection || !instance.model_count || !instance.has_render_bounds) continue;
+            casters.push_back({instance.render_bounds,uint32_t(i),instance.owner,-1,0,instance.has_owner,false});
+        }
+    }
+    const size_t models = capture && FindArg("-capture-shadow-rooms-only") ? 0 : casters.size();
+    shadow_instances_seen += unsigned(models);
+    for (size_t c = 0; c < models; ++c) {
+        if (!near_bounds(casters[c].bounds)) continue;
+        ++shadow_instances_near;
         // An emitter does not shadow the body it shines from, and one buried in
         // the middle of some other model is that model's glow.
-        if (instance.has_owner && light.id.source == d3scene::LightSource::Object && instance.owner == light.id.owner) continue;
+        if (casters[c].has_owner && light.id.source == d3scene::LightSource::Object && casters[c].owner == light.id.owner) continue;
         {
-            const auto& b = instance.render_bounds;
+            const auto& b = casters[c].bounds;
             const float inner[3] = {(b.maximum.x-b.minimum.x)*.25f,(b.maximum.y-b.minimum.y)*.25f,(b.maximum.z-b.minimum.z)*.25f};
             if (std::fabs(origin.x-(b.minimum.x+b.maximum.x)*.5f) < inner[0] &&
                 std::fabs(origin.y-(b.minimum.y+b.maximum.y)*.5f) < inner[1] &&
                 std::fabs(origin.z-(b.minimum.z+b.maximum.z)*.5f) < inner[2]) continue;
         }
-        // One fixed level of detail: a shadow must not change shape because a
-        // camera moved, or because a mirror happened to be drawn first.
-        const auto variant = instance.lod_models[0];
-        const auto& model = frame.resolvedModel(i,variant);
-        if (!model.asset || model.modulation.alpha < .999f) continue;
-        const auto id = model.asset->id();
-        if (scene_models.size() <= id.slot) scene_models.resize(size_t(id.slot)+1);
-        auto& meshes = scene_models[id.slot];
-        if (meshes.size() < model.parts.size()) meshes.resize(model.parts.size());
-        for (size_t j = 0; j < model.parts.size(); ++j) {
-            const auto& part = model.parts[j];
-            if (!part.draw || !part.has_render_bounds || !near_bounds(part.render_bounds)) continue;
-            const unsigned faces = faces_for(part.render_bounds);
-            if (!faces) continue;
-            const auto& asset = model.asset->geometry().parts[j];
-            UploadSceneMesh(meshes[j],id,asset.geometry,&asset);
-            const auto& gpu = meshes[j];
-            const auto pose = d3scene::compose(instance.current,part.current);
-            const size_t begin = batches.size();
-            for (size_t polygon = 0; polygon < gpu.polygons.size(); ++polygon) {
-                const auto range = gpu.polygons[polygon];
-                if (!range.count) continue;
-                const auto& surface = part.surface(asset,polygon);
-                if (solid(surface))
-                    add(gpu.vao,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),pose,faces,begin,front(surface,false,pose));
+        const size_t i = casters[c].instance;
+        if (casters[c].first < 0) {
+            // The first emitter to come near it this frame: whether it casts
+            // at all, and the parts of it that could.
+            // One fixed level of detail: a shadow must not change shape because a
+            // camera moved, or because a mirror happened to be drawn first.
+            casters[c].first = int32_t(caster_parts.size());
+            const auto& model = frame.resolvedModel(i,data.model_instances[i].lod_models[0]);
+            if (!model.asset || model.modulation.alpha < .999f) casters[c].refused = true;
+            else {
+                const auto id = model.asset->id();
+                if (scene_models.size() <= id.slot) scene_models.resize(size_t(id.slot)+1);
+                if (scene_models[id.slot].size() < model.parts.size()) scene_models[id.slot].resize(model.parts.size());
+                if (scene_shadow_model_runs.size() <= i) scene_shadow_model_runs.resize(i+1);
+                if (scene_shadow_model_runs[i].size() < model.parts.size()) scene_shadow_model_runs[i].resize(model.parts.size());
+                for (size_t j = 0; j < model.parts.size(); ++j)
+                    if (model.parts[j].draw && model.parts[j].has_render_bounds) caster_parts.push_back({model.parts[j].render_bounds,uint32_t(j)});
+                casters[c].count = uint32_t(caster_parts.size()-size_t(casters[c].first));
             }
+        }
+        if (casters[c].refused) continue;
+        auto& held_parts = scene_shadow_model_runs[i];
+        for (uint32_t k = 0; k < casters[c].count; ++k) {
+            const auto& candidate = caster_parts[size_t(casters[c].first)+k];
+            if (!near_bounds(candidate.bounds)) continue;
+            const unsigned faces = faces_for(candidate.bounds);
+            if (!faces) continue;
+            ++shadow_parts_seen;
+            const size_t j = candidate.part;
+            auto& held = held_parts[j];
+            if (fresh(held)) {
+                // The scene's own records are wanted only here, once a frame for each part.
+                const auto& instance = data.model_instances[i];
+                const auto& model = frame.resolvedModel(i,instance.lod_models[0]);
+                const auto& part = model.parts[j];
+                const auto id = model.asset->id();
+                auto& meshes = scene_models[id.slot];
+                const auto& asset = model.asset->geometry().parts[j];
+                UploadSceneMesh(meshes[j],id,asset.geometry,&asset);
+                const auto& gpu = meshes[j];
+                held.pose = d3scene::compose(instance.current,part.current);
+                const bool reversed = d3scene::reversesWinding(held.pose);
+                if (unchanged(held,id,gpu,part.surfaces,uint32_t(j),reversed,part.material_palette)) ++shadow_runs_kept;
+                else {
+                    ++shadow_runs_read;
+                    held.runs.clear();
+                    for (size_t polygon = 0; polygon < gpu.polygons.size(); ++polygon) {
+                        const auto range = gpu.polygons[polygon];
+                        if (!range.count) continue;
+                        const auto& surface = part.surface(asset,polygon);
+                        if (solid(surface))
+                            join(held.runs,gpu.vao,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),front(surface,false,held.pose));
+                    }
+                    keep(held,id,gpu,part.surfaces,uint32_t(j),reversed,part.material_palette);
+                }
+                const uint64_t content = Blend(Holds(id),uint64_t(j));
+                held.sum = 3;
+                for (auto& run : held.runs) {
+                    run.digest = sealed(content,run.vao,run.first,run.count,run.front,held.pose);
+                    held.sum = Blend(held.sum,run.digest);
+                }
+            }
+            if (held.runs.empty()) continue;
+            if (fine) {
+                const auto a = clock();
+                const uint32_t caster = cover(candidate.bounds,faces,held.sum);
+                const auto b = clock();
+                for (const auto& run : held.runs) batches.push_back({run.vao,run.first,run.count,held.pose,faces,run.front,run.digest,caster});
+                shadow_cover_ms += since(a,b); shadow_push_ms += since(b,clock());
+                continue;
+            }
+            const uint32_t caster = cover(candidate.bounds,faces,held.sum);
+            for (const auto& run : held.runs) batches.push_back({run.vao,run.first,run.count,held.pose,faces,run.front,run.digest,caster});
         }
     }
 
+    const auto gathered = clock();
+    shadow_gather_ms += since(started,gathered);
+    shadow_batches_fixed += unsigned(fixed_count); shadow_batches_models += unsigned(batches.size()-fixed_count);
     if (!scene_shadow_program.Handle()) {
         scene_shadow_program.AttachSource(R"GLSL(#version 330 core
 layout(location=0) in vec3 position;
@@ -534,6 +816,48 @@ void main() {}
         glUniform2f(scene_shadow_program.FindUniform("lens"),SceneShadowNear,SceneShadowSpread);
     }
 
+    // What a face's layer comes to hold is settled by where the emitter
+    // stands, how far it reaches, and the draws made into the face, in order.
+    // Most emitters stay where they are from one frame to the next, and so
+    // does most of what stands around them: a face whose draws would be the
+    // same again is left as it is, and only what something moved across is
+    // drawn anew. A capture can ask for every face every frame, to show the
+    // image is the same.
+    //
+    // A face that must be drawn anew is seldom new in every part. Around an
+    // emitter that stays where it is, the mine and terrain it draws stay as
+    // they are, and it is a model turning or passing that changes the face:
+    // a powerup spinning in a hall makes every lamp that sees it draw the
+    // hall again, every frame, and most of that work is filling texels with
+    // the hall's walls over and over. So where a face's layer holds the
+    // fixed part as it now is, the face is cleared and drawn only inside the
+    // part of it that models lie within, now or when it was last drawn:
+    // everywhere else it already holds what drawing it whole would give.
+    // (Keeping the fixed part in a second layer and copying it back was
+    // tried first: on the card this was made on, the copy cost more than
+    // drawing the rooms.)
+    uint64_t digest[6], fixed_digest[6];
+    {
+        const uint64_t placed = Blend(Blend(Blend(Blend(Blend(2,uint64_t(scene_shadow_side)),origin.x),origin.y),origin.z),light.radius);
+        for (auto& face : fixed_digest) face = placed;
+        for (size_t i = 0; i < fixed_count; ++i)
+            for (int face = 0; face < 6; ++face) if (batches[i].faces&(1u<<face)) fixed_digest[face] = Blend(fixed_digest[face],batches[i].digest);
+        for (int face = 0; face < 6; ++face) digest[face] = fixed_digest[face];
+        for (size_t i = fixed_count; i < batches.size(); ++i)
+            for (int face = 0; face < 6; ++face) if (batches[i].faces&(1u<<face)) digest[face] = Blend(digest[face],batches[i].digest);
+        for (auto& face : digest) if (!face) face = 1;
+        for (auto& face : fixed_digest) if (!face) face = 1;
+    }
+    const bool every_face = FindArg("-capture-frame") && FindArg("-scene-shadow-redraw-reference");
+    static const bool whole_faces = FindArg("-scene-shadow-whole-faces") != 0;
+    unsigned wanted = 0;
+    for (int face = 0; face < 6; ++face)
+        if ((lit_faces&(1u<<face)) && (every_face || fitted.held[size_t(face)] != digest[face])) wanted |= 1u<<face;
+    for (int face = 0; face < 6; ++face) if (lit_faces&~wanted&(1u<<face)) ++scene_shadow_faces_kept;
+    unsigned drawn = 0;
+    const auto compared = clock();
+    shadow_compare_ms += since(gathered,compared);
+    if (wanted) {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,scene_shadow_framebuffer);
     glDrawBuffer(GL_NONE);
     glViewport(0,0,scene_shadow_side,scene_shadow_side);
@@ -550,37 +874,103 @@ void main() {}
     scene_shadow_program.Use();
     glUniform4f(scene_shadow_light,origin.x,origin.y,origin.z,light.radius);
     const GLfloat lit = 1;
-    unsigned drawn = 0;
     GLuint bound = 0;
+    // A room's runs differ only in which of its vertices they are: those
+    // that follow one another with the same vertices, place and facing
+    // are handed over together. A big room lit by its lamps is otherwise
+    // some thousands of calls a frame.
+    static thread_local std::vector<GLint> firsts;
+    static thread_local std::vector<GLsizei> counts;
+    const auto draw = [&](int face,const int* within) {
+        const size_t from = 0, to = batches.size();
+        const SceneShadowBatch* group = nullptr;
+        const auto flush = [&] {
+            if (firsts.empty()) return;
+            if (firsts.size() == 1) glDrawArrays(GL_TRIANGLES,firsts[0],counts[0]);
+            else glMultiDrawArrays(GL_TRIANGLES,firsts.data(),counts.data(),GLsizei(firsts.size()));
+            for (const GLsizei count : counts) scene_shadow_vertices += uint64_t(count);
+            firsts.clear(); counts.clear(); ++drawn;
+        };
+        for (size_t i = from; i < to; ++i) {
+            const auto& batch = batches[i];
+            if (!(batch.faces&(1u<<face))) continue;
+            if (within && batch.caster != UINT32_MAX) {
+                // A model's part that lies clear of what is being drawn anew is in the layer already.
+                const int* const lies = covers[batch.caster].rect[face];
+                if (lies[2] <= within[0] || lies[0] >= within[2] || lies[3] <= within[1] || lies[1] >= within[3]) { ++shadow_batches_spared; continue; }
+            }
+            if (!group || group->vao != batch.vao || group->front != batch.front || std::memcmp(&group->pose,&batch.pose,sizeof(batch.pose))) {
+                flush();
+                group = &batch;
+                if (i < fixed_count) ++shadow_groups_fixed; else ++shadow_groups_models;
+                const auto& t = batch.pose;
+                const GLfloat matrix[16] = {t.right.x,t.right.y,t.right.z,0,t.up.x,t.up.y,t.up.z,0,
+                    t.forward.x,t.forward.y,t.forward.z,0,t.position.x,t.position.y,t.position.z,1};
+                glUniform4fv(scene_shadow_model,4,matrix);
+                if (batch.vao != bound) { glBindVertexArray(batch.vao); bound = batch.vao; }
+                if (batch.front != winding) {
+                    if (!batch.front) glDisable(GL_CULL_FACE);
+                    else { if (!winding) glEnable(GL_CULL_FACE); glFrontFace(batch.front); }
+                    winding = batch.front;
+                }
+            }
+            firsts.push_back(batch.first); counts.push_back(batch.count);
+        }
+        flush();
+    };
     for (int face = 0; face < 6; ++face) {
         // Faces outside a spot's cone are never sampled; leave them alone.
-        if (!(lit_faces&(1u<<face))) continue;
-        glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,scene_shadow_texture,0,slot_index*6+face);
-        glClearBufferfv(GL_DEPTH,0,&lit);
+        // So are those that already hold what would be drawn.
+        if (!(wanted&(1u<<face))) continue;
+        const size_t f = size_t(face);
+        const GLint layer = slot_index*6+face;
+        fitted.held[f] = digest[face]; ++scene_shadow_faces_drawn;
         glUniform1i(scene_shadow_face,face);
-        for (const auto& batch : batches) {
-            if (!(batch.faces&(1u<<face))) continue;
-            const auto& t = batch.pose;
-            const GLfloat matrix[16] = {t.right.x,t.right.y,t.right.z,0,t.up.x,t.up.y,t.up.z,0,
-                t.forward.x,t.forward.y,t.forward.z,0,t.position.x,t.position.y,t.position.z,1};
-            glUniform4fv(scene_shadow_model,4,matrix);
-            if (batch.vao != bound) { glBindVertexArray(batch.vao); bound = batch.vao; }
-            if (batch.front != winding) {
-                if (!batch.front) glDisable(GL_CULL_FACE);
-                else { if (!winding) glEnable(GL_CULL_FACE); glFrontFace(batch.front); }
-                winding = batch.front;
+        int part[4] = {0,0,scene_shadow_side,scene_shadow_side};
+        const bool partial = !every_face && !whole_faces && fitted.held_fixed[f] == fixed_digest[face];
+        auto& before = fitted.seen[f];
+        const auto& after = seen_now[face];
+        if (partial) {
+            // What has to be drawn anew is where a model's part has come,
+            // gone or moved since the layer was drawn: where it was, and
+            // where it is. The two lists are in the order the parts were
+            // gathered, which seldom changes; one that stands in the same
+            // place in both with the same digest is the same part where it
+            // was, and anything else is taken to have changed. A part that
+            // joins or leaves the list so sets every part after it down as
+            // changed, once: more is drawn than need be, never less.
+            part[0] = part[1] = scene_shadow_side; part[2] = part[3] = 0;
+            const auto grow = [&](const int* rect) {
+                part[0] = std::min(part[0],rect[0]); part[1] = std::min(part[1],rect[1]);
+                part[2] = std::max(part[2],rect[2]); part[3] = std::max(part[3],rect[3]);
+            };
+            const size_t most = std::max(before.size(),after.size());
+            for (size_t k = 0; k < most; ++k) {
+                if (k < before.size() && k < after.size() && before[k].digest == after[k].digest) continue;
+                if (k < before.size()) grow(before[k].rect);
+                if (k < after.size()) grow(after[k].rect);
             }
-            glDrawArrays(GL_TRIANGLES,batch.first,batch.count);
-            ++drawn;
         }
+        fitted.held_fixed[f] = fixed_digest[face];
+        before.assign(after.begin(),after.end());
+        if (part[2] <= part[0] || part[3] <= part[1]) continue;
+        glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,scene_shadow_texture,0,layer);
+        if (partial) { glEnable(GL_SCISSOR_TEST); glScissor(part[0],part[1],part[2]-part[0],part[3]-part[1]); ++scene_shadow_faces_partial; }
+        glClearBufferfv(GL_DEPTH,0,&lit);
+        draw(face,partial ? part : nullptr);
+        if (partial) glDisable(GL_SCISSOR_TEST);
+        scene_shadow_texels += uint64_t(part[2]-part[0])*uint64_t(part[3]-part[1]);
     }
     glDisable(GL_CULL_FACE); glFrontFace(GL_CCW);
     glDisable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(0,0);
+    scene_shadow_draws += drawn;
+    shadow_submit_ms += since(compared,clock());
+    }
     if (AutomatedCapturePending())
-        AutomatedCaptureLog("shadow slot=%d emitter=%d source=%d owner=%llu channel=%u radius=%.2f weight=%.3f faces=%02x batches=%u draws=%u focus_distance=%.2f headlight=%d "
+        AutomatedCaptureLog("shadow slot=%d emitter=%d source=%d owner=%llu channel=%u radius=%.2f weight=%.3f faces=%02x kept=%02x batches=%u draws=%u focus_distance=%.2f headlight=%d "
             "position=%.4f,%.4f,%.4f focus=%.2f,%.2f,%.2f color=%.4f,%.4f,%.4f falloff=%.3f size=%.4f ball=%.4f facing=%.3f",
             slot_index,slot.light,int(light.id.source),static_cast<unsigned long long>(light.id.owner),unsigned(light.id.channel),light.radius,slot.weight,
-            lit_faces,unsigned(batches.size()),drawn,Distance(origin,data.shadow_focus),int(light.headlight),
+            lit_faces,lit_faces&~wanted,unsigned(batches.size()),drawn,Distance(origin,data.shadow_focus),int(light.headlight),
             origin.x,origin.y,origin.z,data.shadow_focus.x,data.shadow_focus.y,data.shadow_focus.z,light.color.x,light.color.y,light.color.z,light.falloff,
             light.source_radius*SceneShadowSoftness(),light.source_radius,SceneLightFacing());
 }
@@ -642,13 +1032,13 @@ void GL4Renderer::GatherSceneBounce(const d3scene::Presentation& frame,int slot_
         glGenTextures(2,scene_bounce_looks);
         for (GLuint texture : scene_bounce_looks) sheet(texture,GL_RGBA32F,6*n*parts,n*parts,GL_NEAREST);
         glGenTextures(2,scene_bounce_points);
-        for (GLuint texture : scene_bounce_points) sheet(texture,GL_RGBA32F,6*n,n*SceneShadowLightCapacity,GL_NEAREST);
+        for (GLuint texture : scene_bounce_points) sheet(texture,GL_RGBA32F,6*n,n*SceneBounceLightCapacity,GL_NEAREST);
         glGenTextures(2,scene_bounce_volume);
-        for (GLuint texture : scene_bounce_volume) sheet(texture,GL_RGBA16F,g*g,g*SceneShadowLightCapacity,GL_LINEAR);
+        for (GLuint texture : scene_bounce_volume) sheet(texture,GL_RGBA16F,g*g,g*SceneBounceLightCapacity,GL_LINEAR);
         glBindTexture(GL_TEXTURE_2D,0);
         glGenTextures(1,&scene_bounce_extents);
         glBindTexture(GL_TEXTURE_2D_ARRAY,scene_bounce_extents);
-        glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA32F,1,1,2*SceneShadowLightCapacity,0,GL_RGBA,GL_FLOAT,nullptr);
+        glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA32F,1,1,2*SceneBounceLightCapacity,0,GL_RGBA,GL_FLOAT,nullptr);
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
@@ -829,7 +1219,7 @@ void main() {
     glBindSampler(SceneShadowDepthUnit,scene_shadow_depth_sampler);
     glBindTexture(GL_TEXTURE_2D_ARRAY,scene_shadow_texture);
     scene_bounce_point_program.Use();
-    glUniform4f(scene_bounce_point_program.FindUniform("emitter"),light.radius,light.falloff,float(slot_index*6),float(n*parts));
+    glUniform4f(scene_bounce_point_program.FindUniform("emitter"),light.radius,light.area > 0 ? 2.f : light.falloff,float(slot_index*6),float(n*parts));
     glUniform4f(scene_bounce_point_program.FindUniform("beam"),light.direction.x,light.direction.y,light.direction.z,
         light.directional ? std::max(-1.f,std::min(light.cone,1.f)) : -2.f);
     glUniform3f(scene_bounce_point_program.FindUniform("lens"),SceneShadowNear,SceneShadowSpread,float(scene_shadow_side));

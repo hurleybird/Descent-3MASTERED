@@ -4,6 +4,8 @@
 #include "room.h"
 #include "args.h"
 #include "gameloop.h"
+#include "gametexture.h"
+#include "SceneFixtureLights.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -70,14 +72,20 @@ void build() {
     std::vector<Corner> corners;
     std::vector<Edge> edges;
     std::vector<uint32_t> placed;
+    // Diagnostic: the faces the level's own baked light was cast from.
+    std::vector<uint32_t> owner, group, home; std::vector<uint8_t> emits; size_t coronas = 0, used_rooms = 0;
     for (int number = 0; number <= Highest_room_index; ++number) {
         const room& source = Rooms[number];
         if (!source.used) continue;
-        placed.resize(source.num_verts);
+        placed.resize(source.num_verts); ++used_rooms;
         for (int i = 0; i < source.num_verts; ++i) placed[i] = place(source.verts[i]);
         for (int i = 0; i < source.num_faces; ++i) {
             const face& face = source.faces[i];
             const uint32_t first = uint32_t(corners.size());
+            const uint32_t index = uint32_t(emits.size());
+            const bool known = face.tmap >= 0 && face.tmap < MAX_TEXTURES;
+            emits.push_back(known && GameFaceEmits(face));
+            group.push_back(index); home.push_back(uint32_t(number)); coronas += (face.flags & FF_CORONA) != 0;
             for (int j = 0; j < face.num_verts; ++j) {
                 const int next = (j+1)%face.num_verts;
                 const vector& at = source.verts[face.face_verts[j]];
@@ -87,6 +95,7 @@ void build() {
                 const float bx = after.x-at.x, by = after.y-at.y, bz = after.z-at.z;
                 const float cx = ay*bz-az*by, cy = az*bx-ax*bz, cz = ax*by-ay*bx;
                 const float angle = std::atan2(std::sqrt(cx*cx+cy*cy+cz*cz),ax*bx+ay*by+az*bz);
+                owner.push_back(index);
                 corners.push_back({face.normal,face.portal_num == -1 && angle > 0 && std::isfinite(angle) ? angle : 0,first+j});
                 const uint32_t a = placed[face.face_verts[j]], b = placed[face.face_verts[next]];
                 if (face.portal_num != -1 || a == b) continue;
@@ -110,11 +119,31 @@ void build() {
             for (size_t b = a+1; b < last; ++b) {
                 const vector& m = corners[edges[a].low].normal; const vector& n = corners[edges[b].low].normal;
                 const float facing = m.x*n.x+m.y*n.y+m.z*n.z;
+                {
+                    auto top = [&](uint32_t f) { while (group[f] != f) f = group[f] = group[group[f]]; return f; };
+                    const uint32_t fa = owner[edges[a].low], fb = owner[edges[b].low];
+                    if (emits[fa] && emits[fb]) group[top(fa)] = top(fb);
+                }
                 ++steps[std::min(6,int(std::acos(std::max(-1.f,std::min(facing,1.f)))*(12/3.14159265f)))];
                 if (facing < limit) continue;
                 corners[one(edges[a].low)].one = one(edges[b].low);
                 corners[one(edges[a].high)].one = one(edges[b].high);
             }
+    }
+    {
+        size_t faces = 0, fixtures = 0, rooms = 0, most = 0;
+        std::vector<uint32_t> per(MAX_ROOMS,0);
+        for (uint32_t f = 0; f < emits.size(); ++f) {
+            if (!emits[f]) continue;
+            ++faces;
+            if (group[f] == f) { ++fixtures; ++per[home[f]]; }
+        }
+        std::vector<uint32_t> counts;
+        for (const auto count : per) if (count) { ++rooms; most = std::max(most,size_t(count)); counts.push_back(count); }
+        std::sort(counts.begin(),counts.end());
+        AutomatedCaptureLog("emitting faces=%u of %u fixtures=%u rooms with any=%u of %u median per such room=%u most=%u coronas=%u",
+            unsigned(faces),unsigned(emits.size()),unsigned(fixtures),unsigned(rooms),unsigned(used_rooms),
+            unsigned(counts.empty() ? 0 : counts[counts.size()/2]),unsigned(most),unsigned(coronas));
     }
     std::vector<vector> sums(corners.size(),vector{0,0,0});
     for (uint32_t corner = 0; corner < corners.size(); ++corner) {
@@ -136,6 +165,11 @@ void build() {
                 if (face.portal_num == -1 && length > 1.e-6f) normals.push_back({sum.x/length,sum.y/length,sum.z/length});
                 else normals.push_back({face.normal.x,face.normal.y,face.normal.z});
                 turned += normals.back().x*face.normal.x+normals.back().y*face.normal.y+normals.back().z*face.normal.z < .99985f;
+                // A face that is itself a lamp carries its direction at twice the length, and where the
+                // lamps light the rooms it is drawn lit.
+                if (GameFaceEmits(face)) {
+                    normals.back().x *= 2; normals.back().y *= 2; normals.back().z *= 2;
+                }
             }
         }
     }

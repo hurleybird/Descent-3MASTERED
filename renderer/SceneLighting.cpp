@@ -80,7 +80,11 @@ float lightAttenuation(const Light& light, Vec3 world) {
     const Vec3 delta{world.x-light.position.x,world.y-light.position.y,world.z-light.position.z};
     const float distance = std::sqrt(delta.x*delta.x+delta.y*delta.y+delta.z*delta.z);
     if (light.radius <= 0 || distance >= light.radius) return 0;
-    float attenuation = std::pow(1-distance/light.radius,light.falloff);
+    float attenuation;
+    if (light.area > 0) {
+        float part = distance/light.radius; part *= part; part = 1-part*part;
+        attenuation = light.area/(3.14159265f*distance*distance+light.area)*part*part;
+    } else attenuation = std::pow(1-distance/light.radius,light.falloff);
     if (light.directional) {
         const float dot = distance > 1.e-6f ? (delta.x*light.direction.x+delta.y*light.direction.y+
             delta.z*light.direction.z)/distance : 1.f;
@@ -128,7 +132,18 @@ public:
             }
             have_bounds_ = true;
         }
-        return touchesBounds(light,bounds_);
+        if (!touchesBounds(light,bounds_)) return false;
+        // What shines to one side gives nothing to what lies wholly behind
+        // it: a lamp on a wall lights neither that wall nor what is past it.
+        // Said only of a beam no wider than the half of space it faces.
+        if (light.directional && light.cone >= 0) {
+            const auto& d = light.direction;
+            const auto& low = bounds_.minimum; const auto& high = bounds_.maximum;
+            const float ahead = d.x*((d.x > 0 ? high.x : low.x)-light.position.x)+d.y*((d.y > 0 ? high.y : low.y)-light.position.y)+
+                d.z*((d.z > 0 ? high.z : low.z)-light.position.z);
+            if (ahead <= 0) return false;
+        }
+        return true;
     }
 };
 }

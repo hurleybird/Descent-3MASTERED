@@ -400,6 +400,7 @@ void SaveGameSettings()
 	Database->write("RS_dynamic_bounce", Render_preferred_state.dynamic_bounce);
 	Database->write("RS_light_angle_falloff", Render_preferred_state.light_angle_falloff);
 	Database->write("RS_light_smoothing", Render_preferred_state.light_smoothing);
+	Database->write("RS_mirror_lighting", Render_preferred_state.mirror_lighting);
 	Database->write("RS_bloom_enabled", Render_preferred_state.bloom_enabled);
 	sprintf(tempbuffer, "%f", Render_preferred_state.bloom_threshold);
 	Database->write("RS_bloom_threshold", tempbuffer, strlen(tempbuffer) + 1);
@@ -893,6 +894,9 @@ void LoadGameSettings()
 	Database->read("RS_light_smoothing", &Render_preferred_state.light_smoothing);
 	if (FindArg("-light-smoothing")) Render_preferred_state.light_smoothing = true;
 	if (FindArg("-no-light-smoothing")) Render_preferred_state.light_smoothing = false;
+	Database->read("RS_mirror_lighting", &Render_preferred_state.mirror_lighting);
+	if (FindArg("-mirror-lighting")) Render_preferred_state.mirror_lighting = true;
+	if (FindArg("-no-mirror-lighting")) Render_preferred_state.mirror_lighting = false;
 	// The directions that smoothing reads are part of every room's geometry from the first one published.
 	InstallGameRoomShadingNormals();
 	Database->read("RS_dynamic_bounce", &Render_preferred_state.dynamic_bounce);
@@ -901,6 +905,9 @@ void LoadGameSettings()
 	// A test, so it is not kept between runs: a game must not start dark
 	// because of a box left unticked the last time.
 	Render_preferred_state.baked_lighting = !FindArg("-no-baked-lighting");
+	// A trial, and not kept between runs either: indoors, a level's own
+	// lamps light its rooms in place of what was baked from them.
+	Render_preferred_state.lamp_lighting = FindArg("-lamp-lighting") || FindArg("-fixture-lights");
 	if (FindArg("-noperpixellighting") || FindArg("-no-per-pixel-lighting"))
 		Render_preferred_state.per_pixel_lighting = false;
 	else if (FindArg("-perpixellighting") || FindArg("-per-pixel-lighting"))

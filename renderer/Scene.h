@@ -807,7 +807,7 @@ struct ModelInstance {
     size_t compiled_owner = size_t(-1); // validated owner hint -> publication-owned ordinal
 };
 
-enum class LightSource : uint8_t { Object, Effect };
+enum class LightSource : uint8_t { Object, Effect, Fixture };
 struct LightId {
     LightSource source = LightSource::Object;
     uint64_t owner = 0;
@@ -823,6 +823,11 @@ struct Light {
     // some size is partly hidden behind an edge, and its shadow softens with
     // distance from whatever casts it.
     float source_radius = 0;
+    // A lit panel rather than a point, when this is more than nothing: its
+    // area. What it gives a point then thins as area/(pi*distance^2+area),
+    // as a matte disc's light does, and is eased to nothing at its reach;
+    // `falloff` is not asked.
+    float area = 0;
     bool directional = false, headlight = false;
 };
 

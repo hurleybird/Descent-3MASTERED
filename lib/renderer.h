@@ -339,6 +339,8 @@ struct renderer_preferred_state
 	bool light_smoothing = true;  // that angle turns across the flat faces of a rounded surface instead of stepping at their edges
 	bool dynamic_bounce = false;  // shadowed emitters' light is carried on one bounce
 	bool baked_lighting = true;   // off, as a test, only dynamic emitters light anything; never saved
+	bool mirror_lighting = false; // off, a mirror shows the world by baked light and unshadowed emitters; on, by all the main view uses
+	bool lamp_lighting = false;   // a trial, never saved: with shadows, rooms are lit by their own lamps in place of their baked light
 };
 
 enum renderer_ao_class
