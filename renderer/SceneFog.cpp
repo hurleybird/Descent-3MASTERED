@@ -57,6 +57,9 @@ FogIntegrationMode chooseFogIntegration(FogIntegrationMode request,bool field_su
     if (request == FogIntegrationMode::Field) throw std::invalid_argument("Requested fog field requires compute support");
     return FogIntegrationMode::Exact;
 }
+bool fogIntervalLayoutEligible(size_t count,Vec3 c) {
+    return count>0 && count<=2 && c.x>=0 && c.x<=1 && c.y>=0 && c.y<=1 && c.z>=0 && c.z<=1;
+}
 bool fogFieldCommonColor(const std::vector<FogVolume>& volumes,const std::vector<uint32_t>& candidates,Vec3& color) {
     color = {};
     if (candidates.empty()) return false;
@@ -494,6 +497,11 @@ float fogOccupiedLength(const FogVolume& volume,Vec3 eye,Vec3 endpoint,int windi
     const auto delta = sub(endpoint,eye); const double length = std::sqrt(dot(delta,delta));
     if (!(length > start_distance)) return 0;
     const Vec3 direction{float(delta.x/length),float(delta.y/length),float(delta.z/length)};
+    return fogOccupiedRayLength(volume,eye,direction,length,winding,start_distance);
+}
+float fogOccupiedRayLength(const FogVolume& volume,Vec3 eye,Vec3 direction,double length,int winding,float start_distance) {
+    if (!std::isfinite(start_distance) || start_distance < 0) throw std::invalid_argument("Invalid fog interval start");
+    if (!(length>start_distance)) return 0;
     std::vector<std::pair<double,int>> crossings;
     visitCrossings(volume,eye,direction,length,[&](const FogTriangle& triangle,double distance) {
         crossings.emplace_back(distance,dot(triangle.inward,direction) > 0 ? 1 : -1);

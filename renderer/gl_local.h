@@ -169,6 +169,9 @@ class GL4Renderer : public IRenderer
 		GLint specular_texture = -1;
 		GLint scene_fog = -1;
 		GLint fog_field_range = -1;
+		GLint fog_ray_density = -1;
+		GLint display_fog_active = -1;
+		GLint display_fog_mapping = -1;
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
@@ -193,7 +196,7 @@ class GL4Renderer : public IRenderer
 	// Light storage x fog mode x layer interface x lighting contract x shadow
 	// reception. Level loading prepares common combinations; the rest link on
 	// first use.
-	std::array<SceneProgram,144> scene_programs;
+	std::array<SceneProgram,192> scene_programs;
 	// Shadow maps for a budget of the frame's dynamic emitters. One cube per
 	// emitter, six array layers each, shared by every view of that frame.
 	// The most emitters that may be given maps at once (-shadow-lights, which is 8 unless stated), and the most
@@ -344,19 +347,27 @@ class GL4Renderer : public IRenderer
 	SceneFogGpu scene_empty_fog;
 	GLuint scene_fog_nodes_texture = 0; // float view of the shared per-view influence stream
 	struct FogFieldProgram { ShaderProgram shader; GLint range = -1, overflow_offset = -1; };
-	FogFieldProgram& FogProgram(bool scalar_field,bool half_field,int event_mode);
+	enum class FogKernel { FullBins, CompactBins, Repair, Intervals };
+	FogFieldProgram& FogProgram(bool scalar_field,bool half_field,FogKernel kernel);
 	void PrepareFogTileProgram();
 	void PrepareFogExecution();
+	void BuildDisplayFog(GLuint depth_texture,const d3scene::Rect&,float near_z,float field_range,bool diagnostic);
 	void RenderViewImage(const d3scene::PreparedViewImage&,GLint color_format);
 	int prepared_fog_samples = -1;
-	std::array<FogFieldProgram,12> scene_fog_field_programs;
+	std::array<FogFieldProgram,16> scene_fog_field_programs;
 	GLuint scene_fog_field_texture = 0;
+	GLuint scene_fog_intervals = 0;
+	int scene_interval_width = 0, scene_interval_height = 0;
+	GLuint display_fog_image = 0;
+	int display_fog_width = 0, display_fog_height = 0;
+	ShaderProgram display_fog_program;
+	GLint display_fog_origin = -1, display_fog_near_range = -1;
 	ShaderProgram scene_fog_tile_program;
 	GLuint scene_fog_tile_buffer = 0;
 	size_t scene_fog_tile_capacity = 0;
 	uint32_t scene_fog_tile_words = 0, scene_fog_tile_max_stride = 0;
 	GLenum scene_fog_field_format = GL_RGBA32F;
-	int scene_fog_field_width = 0, scene_fog_field_height = 0;
+	int scene_fog_field_width = 0, scene_fog_field_height = 0, scene_fog_field_slices = 0;
 	struct SceneDepthSnapshot {
 		GLuint texture = 0, framebuffer = 0;
 		int width = 0, height = 0;

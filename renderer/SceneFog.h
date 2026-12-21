@@ -18,6 +18,9 @@ FogIntegrationMode chooseFogIntegration(FogIntegrationMode request,bool field_su
 bool fogFieldFitsHalf(double optical_bound,size_t volume_count);
 // Exact common-color factorization; densities may differ. False leaves color zero.
 bool fogFieldCommonColor(const std::vector<FogVolume>&,const std::vector<uint32_t>& candidates,Vec3& color);
+// The interval record tags two density sources, and measures spatial
+// contrast in opacity. Call only after proving a common color per view.
+bool fogIntervalLayoutEligible(size_t candidate_count,Vec3 common_color);
 // Room-owned media use the same conservative portal admission as geometry.
 // Missing/unowned room metadata stays admitted; visible faces are not required.
 bool fogMayReachView(const FogVolume&,const Presentation&,const PortalVisibility&);
@@ -71,5 +74,8 @@ float fogSegmentLength(const FogVolume&,Vec3 eye,Vec3 endpoint,bool eye_inside,f
 // Slow independent reference for field audits/tests: sort crossings and integrate
 // positive occupancy, including overlapping sheets. Not a per-frame CPU query.
 float fogOccupiedLength(const FogVolume&,Vec3 eye,Vec3 endpoint,int eye_winding,float start_distance = 0);
+// Audit a field column along one fixed unit ray. Reconstructing a float world
+// endpoint and subtracting the eye for each sample can switch sides of an edge.
+float fogOccupiedRayLength(const FogVolume&,Vec3 eye,Vec3 unit_direction,double length,int eye_winding,float start_distance);
 float fogRayStart(const View&,Vec3 endpoint);
 }
