@@ -26,7 +26,29 @@
 int RendererOpenGLMajorVersion = 0;
 int RendererOpenGLMinorVersion = 0;
 char RendererOpenGLVersionString[128] = "";
-static IRenderer* renderer_inst;
+static IRenderer* renderer_real;
+#include "RenderThread.h"
+#include <memory>
+// Every renderer access below goes through this guard. With the prototype GL
+// thread active it drains deferred work and takes the context back first, so
+// any call that has not been made deferrable stays correct (but serializes).
+struct RendererAccess {
+	explicit RendererAccess(const char* caller) { RenderThread_AcquireForCaller(caller); }
+	IRenderer* operator->() const { return renderer_real; }
+};
+#define renderer_inst RendererAccess(__FUNCTION__)
+#define REND_DEFER_VOID(call) do { if (RenderThread_Deferring()) { RenderThread_Defer([=] { renderer_real->call; }); return; } } while (0)
+static bool Render_thread_display_pending = false;
+int FindArg(char* which);
+static void rend_StartRenderThreadIfRequested()
+{
+	// Perf markers are a single-thread facility; keep them on the ordinary path.
+	if (FindArg((char*)"-renderthread") && !FindArg((char*)"-perf-markers") && renderer_real)
+	{
+		Render_thread_display_pending = false;
+		RenderThread_Start(renderer_real);
+	}
+}
 
 d3scene::VisibilityReport d3scene::renderView(const Presentation& frame, const View& view)
 {
@@ -34,6 +56,17 @@ d3scene::VisibilityReport d3scene::renderView(const Presentation& frame, const V
 }
 d3scene::VisibilityReport d3scene::renderView(const PreparedView& prepared)
 {
+	if (RenderThread_Deferring())
+	{
+		// The report carries identity only; execution has no gameplay result.
+		auto owned = std::make_shared<PreparedView>(prepared);
+		RenderThread_Defer([owned] { renderer_real->RenderSceneView(*owned); });
+		VisibilityReport result;
+		result.frame_sequence = prepared.frame().data().sequence;
+		result.scene_lifetime = prepared.frame().data().scene_lifetime;
+		result.view_history_key = prepared.view().history_key;
+		return result;
+	}
 	return renderer_inst->RenderSceneView(prepared);
 }
 static oeApplication* Renderer_app;
@@ -43,11 +76,27 @@ void d3scene::renderViewImages(const Presentation& frame,const std::vector<ViewI
 }
 void d3scene::renderViewImages(const PreparedImagePlan& plan)
 {
+	if (RenderThread_Deferring())
+	{
+		for (const auto& image : plan.images())
+		{
+			auto owned = std::make_shared<PreparedViewImage>(image);
+			RenderThread_Defer([owned] { renderer_real->RenderViewImage(*owned); });
+		}
+		return;
+	}
 	for (const auto& image : plan.images()) renderer_inst->RenderViewImage(image);
 }
 void d3scene::renderForeground(const Presentation& frame, const ForegroundLayer& layer)
 {
 	validateForeground(layer);
+	if (RenderThread_Deferring())
+	{
+		auto owned_frame = frame.shared_from_this();
+		auto owned_layer = std::make_shared<ForegroundLayer>(layer);
+		RenderThread_Defer([owned_frame,owned_layer] { renderer_real->RenderForeground(*owned_frame,*owned_layer); });
+		return;
+	}
 	renderer_inst->RenderForeground(frame,layer);
 }
 d3scene::ImageMip d3scene::readViewImage(const Presentation& frame,uint64_t image)
@@ -108,16 +157,17 @@ static int rend_RecreateRenderer(renderer_preferred_state* pref_state)
 
 	mprintf((0, "Renderer framebuffer state changed; recreating GL renderer/context from scratch.\n"));
 
-	if (renderer_inst)
+	if (renderer_real)
 	{
+		RenderThread_Stop();
 		rend_ReleaseRegisteredRendererResources();
 		renderer_inst->Close();
-		delete renderer_inst;
-		renderer_inst = nullptr;
+		delete renderer_real;
+		renderer_real = nullptr;
 	}
 	Renderer_initted = false;
 
-	renderer_inst = rend_CreateRendererInstance();
+	renderer_real = rend_CreateRendererInstance();
 	Renderer_initted = true;
 	int retval = renderer_inst->Init(Renderer_app, pref_state);
 	if (retval == 0)
@@ -129,6 +179,7 @@ static int rend_RecreateRenderer(renderer_preferred_state* pref_state)
 	Renderer_last_preferred_state = *pref_state;
 	Renderer_last_preferred_state_valid = true;
 	Renderer_generation++;
+	rend_StartRenderThreadIfRequested();
 	return retval;
 }
 
@@ -153,7 +204,7 @@ int rend_Init(oeApplication* app, renderer_preferred_state* pref_state)
 	mprintf((0, "Renderer init is set to %d\n", Renderer_initted));
 
 	Renderer_app = app;
-	renderer_inst = rend_CreateRendererInstance();
+	renderer_real = rend_CreateRendererInstance();
 
 	Renderer_initted = true;
 	retval = renderer_inst->Init(app, pref_state);
@@ -167,6 +218,7 @@ int rend_Init(oeApplication* app, renderer_preferred_state* pref_state)
 			Renderer_last_preferred_state_valid = true;
 		}
 		Renderer_generation++;
+		rend_StartRenderThreadIfRequested();
 	}
 
 	return retval;
@@ -181,10 +233,11 @@ void rend_Close()
 	if (!Renderer_initted)
 		return;
 
+	RenderThread_Stop();
 	rend_ReleaseRegisteredRendererResources();
 	renderer_inst->Close();
-	delete renderer_inst;
-	renderer_inst = nullptr;
+	delete renderer_real;
+	renderer_real = nullptr;
 
 	Renderer_initted = false;
 	Renderer_last_preferred_state_valid = false;
@@ -221,6 +274,11 @@ void rend_GetStatistics(tRendererStats* stats)
 	if (!Renderer_initted)
 		return;
 
+	if (RenderThread_Deferring())
+	{
+		renderer_real->GetStatistics(stats); // last-frame counters; snapshot read
+		return;
+	}
 	renderer_inst->GetStatistics(stats);
 }
 
@@ -299,6 +357,7 @@ void rend_SetTextureType(texture_type tt)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetTextureType(tt));
 	renderer_inst->SetTextureType(tt);
 }
 
@@ -386,6 +445,7 @@ void rend_SetAOSuppression(float value)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetAOSuppression(value));
 	renderer_inst->SetAOSuppression(value);
 }
 
@@ -394,6 +454,7 @@ void rend_SetBloomSuppression(float value)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetBloomSuppression(value));
 	renderer_inst->SetBloomSuppression(value);
 }
 
@@ -402,6 +463,7 @@ void rend_SetAOClass(int value)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetAOClass(value));
 	renderer_inst->SetAOClass(value);
 }
 
@@ -410,6 +472,7 @@ void rend_SetPostMaskOnly(int state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetPostMaskOnly(state));
 	renderer_inst->SetPostMaskOnly(state);
 }
 
@@ -418,6 +481,7 @@ void rend_SetSoftParticleState(int state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetSoftParticleState(state));
 	renderer_inst->SetSoftParticleState(state);
 }
 
@@ -442,6 +506,7 @@ void rend_SetMipState(sbyte state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetMipState(state));
 	renderer_inst->SetMipState(state);
 }
 
@@ -451,6 +516,7 @@ void rend_SetFogState(sbyte on)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetFogState(on));
 	renderer_inst->SetFogState(on);
 }
 
@@ -460,6 +526,7 @@ void rend_SetFogBorders(float fog_near, float fog_far)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetFogBorders(fog_near, fog_far));
 	renderer_inst->SetFogBorders(fog_near, fog_far);
 }
 
@@ -469,6 +536,7 @@ void rend_SetFlatColor(ddgr_color color)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetFlatColor(color));
 	renderer_inst->SetFlatColor(color);
 }
 
@@ -479,6 +547,7 @@ void rend_StartFrame(int x1, int y1, int x2, int y2, int clear_flags)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(StartFrame(x1, y1, x2, y2, clear_flags));
 	renderer_inst->StartFrame(x1, y1, x2, y2, clear_flags);
 }
 
@@ -488,6 +557,7 @@ void rend_EndFrame()
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(EndFrame());
 	renderer_inst->EndFrame();
 }
 
@@ -496,6 +566,7 @@ void rend_PerfGpuSceneMark(renderer_gpu_scene_mark mark)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(PerfGpuSceneMark(mark));
 	renderer_inst->PerfGpuSceneMark(mark);
 }
 
@@ -504,6 +575,12 @@ bool rend_BeginPostPresentFrame()
 	if (!Renderer_initted)
 		return false;
 
+	if (RenderThread_Deferring())
+	{
+		RenderThread_Defer([] { renderer_real->BeginPostPresentFrame(); });
+		Render_thread_display_pending = true;
+		return true;
+	}
 	return renderer_inst->BeginPostPresentFrame();
 }
 
@@ -522,6 +599,14 @@ bool rend_IsPostPresentFramePending()
 	if (!Renderer_initted)
 		return false;
 
+	if (RenderThread_Deferring())
+	{
+		// Synchronous producers (modal UI, display frames) change this state
+		// directly; resynchronize the shadow whenever that costs nothing.
+		if (RenderThread_GameThreadSynchronized())
+			Render_thread_display_pending = renderer_real->IsPostPresentFramePending();
+		return Render_thread_display_pending;
+	}
 	return renderer_inst->IsPostPresentFramePending();
 }
 
@@ -530,6 +615,7 @@ void rend_StartPostPresentFrame(int x1, int y1, int x2, int y2, int clear_flags)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(StartPostPresentFrame(x1, y1, x2, y2, clear_flags));
 	renderer_inst->StartPostPresentFrame(x1, y1, x2, y2, clear_flags);
 }
 
@@ -538,6 +624,14 @@ void rend_EndPostPresentFrame()
 	if (!Renderer_initted)
 		return;
 
+	if (RenderThread_Deferring())
+	{
+		RenderThread_Defer([] { renderer_real->EndPostPresentFrame(); });
+		Render_thread_display_pending = false;
+		RenderThread_SubmitFrame();
+		rend_PublishDrawCallStats();
+		return;
+	}
 	renderer_inst->EndPostPresentFrame();
 	rend_PublishDrawCallStats();
 }
@@ -584,7 +678,7 @@ void rend_MapModalUIInput(int* x, int* y)
 
 void rend_SetModalUIGamma(bool enabled)
 {
-	if (renderer_inst)
+	if (renderer_real)
 		renderer_inst->SetModalUIGamma(enabled);
 }
 
@@ -612,6 +706,7 @@ void rend_SetFiltering(sbyte state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetFiltering(state));
 	renderer_inst->SetFiltering(state);
 }
 
@@ -621,6 +716,7 @@ void rend_SetZBufferState(sbyte state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetZBufferState(state));
 	renderer_inst->SetZBufferState(state);
 }
 
@@ -630,6 +726,7 @@ void rend_SetZValues(float nearz, float farz)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetZValues(nearz, farz));
 	renderer_inst->SetZValues(nearz, farz);
 }
 
@@ -639,6 +736,7 @@ void rend_SetOverlayMap(int handle)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetOverlayMap(handle));
 	renderer_inst->SetOverlayMap(handle);
 }
 
@@ -648,6 +746,7 @@ void rend_SetOverlayType(ubyte type)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetOverlayType(type));
 	renderer_inst->SetOverlayType(type);
 }
 
@@ -657,6 +756,7 @@ void rend_ClearScreen(ddgr_color color)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(ClearScreen(color));
 	renderer_inst->ClearScreen(color);
 }
 
@@ -666,6 +766,7 @@ void rend_FillRect(ddgr_color color, int x1, int y1, int x2, int y2)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(FillRect(color, x1, y1, x2, y2));
 	renderer_inst->FillRect(color, x1, y1, x2, y2);
 }
 
@@ -693,6 +794,7 @@ void rend_DrawFontCharacter(int bm_handle, int x1, int y1, int x2, int y2, float
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(DrawFontCharacter(bm_handle, x1, y1, x2, y2, u, v, w, h));
 	renderer_inst->DrawFontCharacter(bm_handle, x1, y1, x2, y2, u, v, w, h);
 }
 
@@ -701,6 +803,7 @@ void rend_FlushTextLayer()
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(FlushTextLayer());
 	renderer_inst->FlushTextLayer();
 }
 
@@ -710,6 +813,7 @@ void rend_DrawLine(int x1, int y1, int x2, int y2)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(DrawLine(x1, y1, x2, y2));
 	renderer_inst->DrawLine(x1, y1, x2, y2);
 }
 
@@ -737,6 +841,14 @@ void rend_Flip()
 	if (!Renderer_initted)
 		return;
 
+	if (RenderThread_Deferring())
+	{
+		RenderThread_Defer([] { renderer_real->Flip(); });
+		Render_thread_display_pending = false;
+		RenderThread_SubmitFrame();
+		rend_PublishDrawCallStats();
+		return;
+	}
 	renderer_inst->Flip();
 	rend_PublishDrawCallStats();
 }
@@ -754,6 +866,11 @@ bool rend_SchedulePresent(double interval_seconds)
 	if (!Renderer_initted)
 		return false;
 
+	if (RenderThread_Deferring())
+	{
+		RenderThread_Defer([=] { renderer_real->SchedulePresent(interval_seconds); });
+		return true;
+	}
 	return renderer_inst->SchedulePresent(interval_seconds);
 }
 
@@ -762,6 +879,12 @@ double rend_WaitForFramePacing()
 	if (!Renderer_initted)
 		return 0.0;
 
+	if (RenderThread_Deferring())
+	{
+		// The bounded GPU queue is serviced by the GL thread ahead of its swap.
+		RenderThread_Defer([] { renderer_real->WaitForFramePacing(); });
+		return 0.0;
+	}
 	return renderer_inst->WaitForFramePacing();
 }
 
@@ -775,6 +898,12 @@ void rend_GetFramePacingInfo(renderer_frame_pacing_info* info)
 		return;
 	}
 
+	if (RenderThread_Deferring())
+	{
+		// Telemetry snapshot; a torn read is acceptable for the prototype.
+		renderer_real->GetFramePacingInfo(info);
+		return;
+	}
 	renderer_inst->GetFramePacingInfo(info);
 }
 
@@ -797,6 +926,7 @@ void rend_SetCharacterParameters(ddgr_color color1, ddgr_color color2, ddgr_colo
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetCharacterParameters(color1, color2, color3, color4));
 	renderer_inst->SetCharacterParameters(color1, color2, color3, color4);
 }
 
@@ -806,6 +936,7 @@ void rend_SetFogColor(ddgr_color fogcolor)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetFogColor(fogcolor));
 	renderer_inst->SetFogColor(fogcolor);
 }
 
@@ -815,6 +946,7 @@ void rend_SetAlphaType(sbyte type)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetAlphaType(type));
 	renderer_inst->SetAlphaType(type);
 }
 
@@ -824,6 +956,7 @@ void rend_SetAlphaValue(ubyte val)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetAlphaValue(val));
 	renderer_inst->SetAlphaValue(val);
 }
 
@@ -834,6 +967,7 @@ void rend_SetAlphaFactor(float val)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetAlphaFactor(val));
 	renderer_inst->SetAlphaFactor(val);
 }
 
@@ -855,6 +989,7 @@ void rend_SetWrapType(wrap_type val)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetWrapType(val));
 	renderer_inst->SetWrapType(val);
 }
 
@@ -882,6 +1017,7 @@ void rend_SetZBias(float z_bias)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetZBias(z_bias));
 	renderer_inst->SetZBias(z_bias);
 }
 
@@ -903,11 +1039,13 @@ void rend_SetZBufferWriteMask(int state)
 		// A transparent queue owns the depth-write state.  Old draw helpers
 		// commonly restore it to one after their draw; do not let that punch a
 		// hole in the queue invariant.
+		REND_DEFER_VOID(SetZBufferWriteMask(0));
 		renderer_inst->SetZBufferWriteMask(0);
 		return;
 	}
 
 	Renderer_depth_write_requested_state = state;
+	REND_DEFER_VOID(SetZBufferWriteMask(state));
 	renderer_inst->SetZBufferWriteMask(state);
 }
 
@@ -1085,7 +1223,7 @@ int rend_SetPreferredState(renderer_preferred_state* pref_state)
 
 int rend_GetMaxAnisotropy()
 {
-	if (!Renderer_initted || !renderer_inst)
+	if (!Renderer_initted || !renderer_real)
 		return 1;
 
 	return renderer_inst->GetMaxAnisotropy();
@@ -1097,6 +1235,7 @@ void rend_SetGammaValue(float val)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetGammaValue(val));
 	renderer_inst->SetGammaValue(val);
 }
 
@@ -1125,6 +1264,7 @@ void rend_DrawSimpleBitmap(int bm_handle, int x, int y)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(DrawSimpleBitmap(bm_handle, x, y));
 	renderer_inst->DrawSimpleBitmap(bm_handle, x, y);
 }
 
@@ -1135,6 +1275,7 @@ void rend_SetCoplanarPolygonOffset(float factor)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetCoplanarPolygonOffset(factor));
 	renderer_inst->SetCoplanarPolygonOffset(factor);
 }
 
@@ -1184,6 +1325,7 @@ void rend_SetBumpmapReadyState(int state, int map)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetBumpmapReadyState(state, map));
 	renderer_inst->SetBumpmapReadyState(state, map);
 }
 
@@ -1193,6 +1335,7 @@ void rend_ClearZBuffer()
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(ClearZBuffer());
 	renderer_inst->ClearZBuffer();
 }
 
@@ -1255,6 +1398,7 @@ void rend_SetCullFace(bool state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetCullFace(state));
 	renderer_inst->SetCullFace(state);
 }
 
@@ -1356,6 +1500,7 @@ void rend_SetLighting(light_state state)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetLighting(state));
 	renderer_inst->SetLighting(state);
 }
 
@@ -1380,6 +1525,7 @@ void rend_SetColorModel(color_model model)
 	if (!Renderer_initted)
 		return;
 
+	REND_DEFER_VOID(SetColorModel(model));
 	renderer_inst->SetColorModel(model);
 }
 

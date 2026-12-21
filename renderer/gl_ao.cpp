@@ -309,6 +309,11 @@ void AOResources::DestroyShaders()
 	next_sampling_program = 1;
 	blur_x_shader.Destroy();
 	blur_y_shader.Destroy();
+	dual_down_shader.Destroy();
+	dual_up_shader.Destroy();
+	hex_shader.Destroy();
+	star5_shader.Destroy();
+	hex_up_shader.Destroy();
 	temporal_shader.Destroy();
 	if (noise_texture)
 	{
@@ -331,6 +336,9 @@ void AOResources::DestroyFramebuffers()
 	ao_depth_framebuffer.Destroy();
 	ao_framebuffer.Destroy();
 	ao_blur_framebuffer.Destroy();
+	ao_dual_down[0].Destroy();
+	ao_dual_down[1].Destroy();
+	ao_dual_up.Destroy();
 	ao_history_framebuffers[0].Destroy();
 	ao_history_framebuffers[1].Destroy();
 	ao_history_index = 0;
@@ -341,6 +349,218 @@ void AOResources::Destroy()
 {
 	DestroyFramebuffers();
 	DestroyShaders();
+}
+
+// Experimental replacement for the 13+13-tap separable bilateral blur: a dual
+// (Kawase-style) down/up filter. Depth awareness is kept by weighting every tap
+// against a reference depth: the reduced block's own depth going down, and the
+// finer level's depth going up (a joint-bilateral upsample). x=AO, y=depth/far.
+static const char* aoDualDownFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // finer level, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
+uniform vec2 offset;        // one finer-level texel
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv + shift).xy;
+    float total_ao = c.x * 4.0, total_w = 4.0;
+    const vec2 corners[4] = vec2[4](vec2(-1,-1), vec2(1,-1), vec2(-1,1), vec2(1,1));
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 s = texture(heh, outuv + shift + corners[i] * offset).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+static const char* aoDualUpFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // coarser level, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
+uniform sampler2D guide;    // this level before blurring, nearest: x=AO, y=depth
+uniform vec2 offset;        // half a coarser-level texel
+uniform float sharpness;
+void main()
+{
+    vec2 g = texture(guide, outuv).xy;
+    // The guide's own estimate keeps a small share, and guarantees a result
+    // where every coarse neighbour lies across a depth edge.
+    float total_ao = g.x, total_w = 1.0;
+    const vec3 taps[8] = vec3[8](vec3(-2,0,1), vec3(-1,1,2), vec3(0,2,1), vec3(1,1,2),
+        vec3(2,0,1), vec3(1,-1,2), vec3(0,-2,1), vec3(-1,-1,2));
+    for (int i = 0; i < 8; ++i)
+    {
+        vec2 s = texture(heh, outuv + shift + taps[i].xy * offset).xy;
+        float dz = (g.y - s.y) * sharpness;
+        float w = taps[i].z * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, g.y, 0.0, 1.0);
+}
+)GLSL";
+// Experimental reference-resolution blur, after the Flexible Blur asset: resample
+// to a fixed reference height with a 7-tap hexagonal kernel (centre 0.28, six
+// bilinear taps 0.12 at half a destination texel), then two more hexagonal
+// passes at that resolution with growing sample distance. Cost is independent
+// of display resolution apart from the final upsample. Each tap is weighted
+// against the centre depth; sharpness 0 gives the plain kernel.
+static const char* aoHexFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // bilinear: x=AO, y=depth/far
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
+uniform vec2 dist;          // (destination texel * distance * 0.57735, destination texel * distance)
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv + shift).xy;
+    float total_ao = 0.28 * c.x, total_w = 0.28;
+    const vec2 taps[6] = vec2[6](vec2(2,0), vec2(-2,0), vec2(1,1), vec2(1,-1), vec2(-1,1), vec2(-1,-1));
+    for (int i = 0; i < 6; ++i)
+    {
+        vec2 s = texture(heh, outuv + shift + taps[i] * dist).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = 0.12 * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+// Optional cheaper resample (-scene-ao-hex-down5): the asset's 5-tap star,
+// centre 0.5 and four diagonal bilinear taps 0.125, same depth weighting.
+static const char* aoStar5FragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
+uniform vec2 dist;          // destination texel * distance
+uniform float sharpness;
+void main()
+{
+    vec2 c = texture(heh, outuv + shift).xy;
+    float total_ao = 0.5 * c.x, total_w = 0.5;
+    const vec2 taps[4] = vec2[4](vec2(1,1), vec2(-1,1), vec2(1,-1), vec2(-1,-1));
+    for (int i = 0; i < 4; ++i)
+    {
+        vec2 s = texture(heh, outuv + shift + taps[i] * dist).xy;
+        float dz = (c.y - s.y) * sharpness;
+        float w = 0.125 * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, c.y, 0.0, 1.0);
+}
+)GLSL";
+static bool AOHexBlurStarResample()
+{
+	static const bool star = FindArg((char*)"-scene-ao-hex-down5") != 0;
+	return star;
+}
+static const char* aoHexUpFragmentSrc = R"GLSL(#version 450 core
+in vec2 outuv;
+out vec4 result;
+uniform sampler2D heh;      // reference-resolution result, bilinear
+uniform vec2 shift;         // capture-only sampling-grid phase probe; zero otherwise
+uniform sampler2D guide;    // full-resolution estimate, nearest: x=AO, y=depth/far
+uniform vec2 offset;        // half a reference texel
+uniform float sharpness;
+void main()
+{
+    vec2 g = texture(guide, outuv).xy;
+    // A token share of the unfiltered estimate only decides pixels whose every
+    // coarse neighbour lies across a depth edge.
+    float total_ao = g.x * 0.02, total_w = 0.02;
+    const vec3 taps[5] = vec3[5](vec3(0,0,2), vec3(-1,-1,1), vec3(1,-1,1), vec3(-1,1,1), vec3(1,1,1));
+    for (int i = 0; i < 5; ++i)
+    {
+        vec2 s = texture(heh, outuv + shift + taps[i].xy * offset).xy;
+        float dz = (g.y - s.y) * sharpness;
+        float w = taps[i].z * exp2(-dz * dz);
+        total_ao += s.x * w; total_w += w;
+    }
+    result = vec4(total_ao / total_w, g.y, 0.0, 1.0);
+}
+)GLSL";
+// 0 = off; otherwise the reference height (540 unless a number follows the flag).
+static int AOHexBlurReference()
+{
+	static const int reference = [] {
+		const int argument = FindArg((char*)"-scene-ao-hex-blur");
+		if (!argument) return 0;
+		const char* value = GetArg(argument + 1);
+		const int parsed = value ? atoi(value) : 0;
+		return parsed >= 90 ? parsed : 540;
+	}();
+	return reference;
+}
+// Additional hexagonal passes after the resample: 0, 1 (1.5 texels) or 2 (1.5, 2.5).
+static int AOHexBlurExtraPasses()
+{
+	static const int passes = [] {
+		const int argument = FindArg((char*)"-scene-ao-hex-passes");
+		const char* value = argument ? GetArg(argument + 1) : nullptr;
+		if (!value) return 2;
+		const int parsed = atoi(value);
+		return parsed < 0 ? 0 : parsed > 2 ? 2 : parsed;
+	}();
+	return passes;
+}
+static bool AOHexBlurPlain()
+{
+	static const bool plain = FindArg((char*)"-scene-ao-hex-blur-plain") != 0;
+	return plain;
+}
+
+// Uniform locations for the experimental blur programs, resolved once per
+// program rather than by name every frame (a synchronous driver query).
+static GLint AOCachedUniform(ShaderProgram& program, const char* name)
+{
+	struct Entry { GLuint handle; const char* name; GLint location; };
+	static Entry entries[32];
+	static int count = 0;
+	const GLuint handle = program.Handle();
+	for (int i = 0; i < count; ++i)
+		if (entries[i].handle == handle && entries[i].name == name) return entries[i].location;
+	const GLint location = program.FindUniform(name);
+	if (count < 32) entries[count++] = { handle, name, location };
+	return location;
+}
+// Capture-only temporal test: slide the reduced sampling grid by a different
+// sub-texel offset every frame (a 16-entry Halton sequence within +-0.5 coarse
+// texels) and undo it on reconstruction. With a static camera the ideal output
+// is constant, so any variation this adds is exactly the grid-phase shimmer a
+// moving camera would cause, measurable without motion compensation.
+static bool AOGridPhaseProbeActive()
+{
+	static const bool requested = FindArg((char*)"-scene-ao-grid-phase-probe") != 0;
+	return requested && AutomatedCaptureFrameIndex() >= 0;
+}
+static void AOGridPhaseProbe(float phase[2])
+{
+	phase[0] = phase[1] = 0.0f;
+	if (!AOGridPhaseProbeActive()) return;
+	const auto halton = [](unsigned index, unsigned base) {
+		float result = 0.0f, fraction = 1.0f;
+		while (index) { fraction /= (float)base; result += fraction * (float)(index % base); index /= base; }
+		return result;
+	};
+	const unsigned index = (unsigned)AutomatedCaptureFrameIndex() % 16u + 1u;
+	phase[0] = halton(index, 2) - 0.5f; phase[1] = halton(index, 3) - 0.5f;
+}
+
+static int AODualBlurLevels()
+{
+	static const int levels = [] {
+		const int argument = FindArg((char*)"-scene-ao-dual-blur");
+		if (!argument) return 0;
+		const char* value = GetArg(argument + 1);
+		return value && value[0] == '2' && !value[1] ? 2 : 1;
+	}();
+	return levels;
 }
 
 AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_state& pref_state)
@@ -571,7 +791,161 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 	int blur_radius = ClampInt((int)pref_state.ao_blur_radius, 0, 20);
 	ColorFramebuffer* blurred = &ao_framebuffer;
 
-	if (blur_radius > 0)
+	const int dual_levels = AODualBlurLevels();
+	const int hex_reference = AOHexBlurReference();
+	ColorFramebuffer* hex_folded_reference = nullptr;
+	float hex_folded_offset[2] = {}, hex_folded_sharpness = 0.0f;
+	if (blur_radius > 0 && hex_reference > 0)
+	{
+		float sharpness = farz / (radius * 4.0f);
+		if (sharpness < 180.0f) sharpness = 180.0f;
+		if (sharpness > 1400.0f) sharpness = 1400.0f;
+		if (AOHexBlurPlain()) sharpness = 0.0f;
+		if (!hex_shader.Handle())
+		{
+			extern const char* blitVertexSrc;
+			hex_shader.AttachSource(blitVertexSrc, aoHexFragmentSrc);
+			hex_shader.Use();
+			glUniform1i(AOCachedUniform(hex_shader, "heh"), 0);
+			star5_shader.AttachSource(blitVertexSrc, aoStar5FragmentSrc);
+			star5_shader.Use();
+			glUniform1i(AOCachedUniform(star5_shader, "heh"), 0);
+			hex_up_shader.AttachSource(blitVertexSrc, aoHexUpFragmentSrc);
+			hex_up_shader.Use();
+			glUniform1i(AOCachedUniform(hex_up_shader, "heh"), 0);
+			glUniform1i(AOCachedUniform(hex_up_shader, "guide"), 1);
+		}
+		// The reference height describes the visible screen; overscan keeps
+		// the same texel density.
+		const int visible = inputs.viewport.height > 0 ? inputs.viewport.height / ao_scale : ao_height;
+		int reference_height = (int)(((int64_t)hex_reference * ao_height + visible / 2) / (visible > 0 ? visible : 1));
+		if (reference_height > ao_height) reference_height = ao_height;
+		if (reference_height < 1) reference_height = 1;
+		int reference_width = (int)(((int64_t)ao_width * reference_height + ao_height / 2) / ao_height);
+		if (reference_width < 1) reference_width = 1;
+		ColorFramebuffer* reference[2] = { &ao_dual_down[0], &ao_dual_down[1] };
+		reference[0]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
+		reference[1]->Update(reference_width, reference_height, GL_RG16F, GL_RG, GL_FLOAT);
+		const float texel_x = 1.0f / (float)reference_width, texel_y = 1.0f / (float)reference_height;
+		float phase[2]; AOGridPhaseProbe(phase);
+		const float phase_x = phase[0] * texel_x, phase_y = phase[1] * texel_y;
+		{
+			PERF_MARKER_SCOPE("AO.HexReference");
+			hex_shader.Use();
+			glUniform1f(AOCachedUniform(hex_shader, "sharpness"), sharpness);
+			const GLint dist = AOCachedUniform(hex_shader, "dist");
+			// Resample, then two blur passes: sample distances in reference texels.
+			const float distances[3] = { 0.5f, 1.5f, 2.5f };
+			ColorFramebuffer* source = &ao_framebuffer;
+			for (int pass = 0; pass < 1 + AOHexBlurExtraPasses(); ++pass)
+			{
+				ColorFramebuffer* target = reference[pass & 1];
+				if (pass == 0 && AOHexBlurStarResample())
+				{
+					star5_shader.Use();
+					glUniform2f(AOCachedUniform(star5_shader, "shift"), phase_x, phase_y);
+					glUniform1f(AOCachedUniform(star5_shader, "sharpness"), sharpness);
+					glUniform2f(AOCachedUniform(star5_shader, "dist"), texel_x * distances[0], texel_y * distances[0]);
+				}
+				else
+				{
+					hex_shader.Use();
+					glUniform2f(AOCachedUniform(hex_shader, "shift"), pass == 0 ? phase_x : 0.0f, pass == 0 ? phase_y : 0.0f);
+					glUniform2f(dist, texel_x * distances[pass] * 0.57735026f, texel_y * distances[pass]);
+				}
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
+				AODrawFullscreen(target->Handle(), reference_width, reference_height);
+				source = target;
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_X);
+			// The temporal pass reads the blurred estimate once per pixel anyway.
+			// When it runs it can reconstruct from the reference image itself,
+			// saving a full-resolution write and re-read (-scene-ao-hex-fold).
+			static const bool fold_requested = FindArg((char*)"-scene-ao-hex-fold") != 0;
+			const float fold_blend = ClampFloat(pref_state.ao_temporal_blend, 0.0f, 0.995f);
+			hex_folded_reference = fold_requested && !AOGridPhaseProbeActive() && temporal_shader.Handle() != 0 &&
+				(fold_blend > 0.0f || pref_state.ao_temporal_debug_preview) ? source : nullptr;
+			hex_folded_offset[0] = 0.5f * texel_x; hex_folded_offset[1] = 0.5f * texel_y;
+			hex_folded_sharpness = sharpness;
+			if (hex_folded_reference)
+			{
+				GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+			}
+			else
+			{
+			PERF_MARKER_SCOPE("AO.HexUp");
+			hex_up_shader.Use();
+			glUniform1f(AOCachedUniform(hex_up_shader, "sharpness"), sharpness);
+			glUniform2f(AOCachedUniform(hex_up_shader, "offset"), 0.5f * texel_x, 0.5f * texel_y);
+			glUniform2f(AOCachedUniform(hex_up_shader, "shift"), -phase_x, -phase_y);
+			rend_ClearBoundTextures();
+			GL_BindFramebufferTexture(source->ColorTextureForRead(), 0, GL_LINEAR);
+			GL_BindFramebufferTexture(ao_framebuffer.ColorTextureForRead(), 1, GL_NEAREST);
+			AODrawFullscreen(ao_blur_framebuffer.Handle(), ao_width, ao_height);
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+			}
+		}
+		blurred = hex_folded_reference ? &ao_framebuffer : &ao_blur_framebuffer;
+	}
+	else if (blur_radius > 0 && dual_levels > 0)
+	{
+		float sharpness = farz / (radius * 4.0f);
+		if (sharpness < 180.0f) sharpness = 180.0f;
+		if (sharpness > 1400.0f) sharpness = 1400.0f;
+		if (!dual_down_shader.Handle())
+		{
+			extern const char* blitVertexSrc;
+			dual_down_shader.AttachSource(blitVertexSrc, aoDualDownFragmentSrc);
+			dual_down_shader.Use();
+			glUniform1i(AOCachedUniform(dual_down_shader, "heh"), 0);
+			dual_up_shader.AttachSource(blitVertexSrc, aoDualUpFragmentSrc);
+			dual_up_shader.Use();
+			glUniform1i(AOCachedUniform(dual_up_shader, "heh"), 0);
+			glUniform1i(AOCachedUniform(dual_up_shader, "guide"), 1);
+		}
+		int widths[3] = { ao_width, (ao_width + 1) / 2, (ao_width + 3) / 4 };
+		int heights[3] = { ao_height, (ao_height + 1) / 2, (ao_height + 3) / 4 };
+		ColorFramebuffer* levels[3] = { &ao_framebuffer, &ao_dual_down[0], &ao_dual_down[1] };
+		float dual_phase[2]; AOGridPhaseProbe(dual_phase);
+		const float dual_phase_x = dual_phase[0] / (float)widths[1], dual_phase_y = dual_phase[1] / (float)heights[1];
+		{
+			PERF_MARKER_SCOPE("AO.DualDown");
+			dual_down_shader.Use();
+			glUniform1f(AOCachedUniform(dual_down_shader, "sharpness"), sharpness);
+			for (int level = 1; level <= dual_levels; ++level)
+			{
+				levels[level]->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
+				glUniform2f(AOCachedUniform(dual_down_shader, "offset"), 1.0f / (float)widths[level - 1], 1.0f / (float)heights[level - 1]);
+				glUniform2f(AOCachedUniform(dual_down_shader, "shift"), level == 1 ? dual_phase_x : 0.0f, level == 1 ? dual_phase_y : 0.0f);
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(levels[level - 1]->ColorTextureForRead(), 0, GL_LINEAR);
+				AODrawFullscreen(levels[level]->Handle(), widths[level], heights[level]);
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_X);
+		}
+		{
+			PERF_MARKER_SCOPE("AO.DualUp");
+			dual_up_shader.Use();
+			glUniform1f(AOCachedUniform(dual_up_shader, "sharpness"), sharpness);
+			ColorFramebuffer* coarse = levels[dual_levels];
+			for (int level = dual_levels - 1; level >= 0; --level)
+			{
+				ColorFramebuffer* target = level == 0 ? &ao_blur_framebuffer : &ao_dual_up;
+				if (level != 0) target->Update(widths[level], heights[level], GL_RG16F, GL_RG, GL_FLOAT);
+				glUniform2f(AOCachedUniform(dual_up_shader, "offset"), 0.5f / (float)widths[level + 1], 0.5f / (float)heights[level + 1]);
+				glUniform2f(AOCachedUniform(dual_up_shader, "shift"), level == 0 ? -dual_phase_x : 0.0f, level == 0 ? -dual_phase_y : 0.0f);
+				rend_ClearBoundTextures();
+				GL_BindFramebufferTexture(coarse->ColorTextureForRead(), 0, GL_LINEAR);
+				GL_BindFramebufferTexture(levels[level]->ColorTextureForRead(), 1, GL_NEAREST);
+				AODrawFullscreen(target->Handle(), widths[level], heights[level]);
+				coarse = target;
+			}
+			GL4PerfGpuAOMark(GL4_GPU_AO_AFTER_BLUR_Y);
+		}
+		blurred = &ao_blur_framebuffer;
+	}
+	else if (blur_radius > 0)
 	{
 		//AO shader outputs depth as P.z / farz, so .y lives in [0, 1].
 		//The blur weight = exp2(-r^2/(2*sigma^2) - (sharpness * dz)^2).
@@ -687,7 +1061,20 @@ AOResult AOResources::Evaluate(const AOInputs& inputs, const renderer_preferred_
 		}
 
 		rend_ClearBoundTextures();
+		if (hex_folded_reference || temporal_upsample_set)
+		{
+			glUniform1i(AOCachedUniform(temporal_shader, "upsample_current"), hex_folded_reference ? 1 : 0);
+			temporal_upsample_set = hex_folded_reference != nullptr;
+			if (hex_folded_reference)
+			{
+				glUniform1i(AOCachedUniform(temporal_shader, "reference_ao"), 5);
+				glUniform2f(AOCachedUniform(temporal_shader, "reference_offset"), hex_folded_offset[0], hex_folded_offset[1]);
+				glUniform1f(AOCachedUniform(temporal_shader, "upsample_sharpness"), hex_folded_sharpness);
+			}
+		}
 		GL_BindFramebufferTexture(apply_source->ColorTextureForRead(), 0, GL_NEAREST);
+		if (hex_folded_reference)
+			GL_BindFramebufferTexture(hex_folded_reference->ColorTextureForRead(), 5, GL_LINEAR);
 		GL_BindFramebufferTexture(history_source->ColorTextureForRead(), 1, GL_LINEAR);
 		if (use_dynamic_velocity)
 		{

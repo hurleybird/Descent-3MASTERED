@@ -414,6 +414,17 @@ struct AOResources
 	ColorFramebuffer ao_framebuffer;
 	//Scratch used as ping-pong for the separable bilateral blur.
 	ColorFramebuffer ao_blur_framebuffer;
+	//Experimental depth-aware dual-filter blur (-scene-ao-dual-blur): reduced
+	//images for the down chain [half, quarter] and the half-resolution up step.
+	ColorFramebuffer ao_dual_down[2];
+	ColorFramebuffer ao_dual_up;
+	ShaderProgram dual_down_shader;
+	ShaderProgram dual_up_shader;
+	//Experimental reference-resolution hexagonal blur (-scene-ao-hex-blur).
+	ShaderProgram hex_shader;
+	ShaderProgram star5_shader;
+	bool temporal_upsample_set = false;
+	ShaderProgram hex_up_shader;
 	//Ping-pong history for temporal AO (RGBA16F: x=AO, y=depth, z=history weight).
 	ColorFramebuffer ao_history_framebuffers[2];
 	int ao_history_index = 0;

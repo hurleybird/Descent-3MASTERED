@@ -162,6 +162,8 @@ public:
 	// Explicit world retirement. Preserve window/presentation/UI resources.
 	virtual void RetireScene() = 0;
 	virtual void PrepareLevelPrograms(bool has_fog) = 0;
+	// Prototype GL thread: bind (true) or unbind (false) the context on the calling thread.
+	virtual void ThreadMakeCurrent(bool current) {}
 
 	//DRAWING
 

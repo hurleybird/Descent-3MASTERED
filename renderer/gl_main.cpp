@@ -3775,7 +3775,13 @@ void GL4Renderer::UpdateFramebuffer(void)
 			glBindFramebuffer(GL_FRAMEBUFFER,framebuffers[i].Handle());
 			glFramebufferTexture(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT1,0,0);
 			glFramebufferTexture(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT4,0,0);
-			if (OpenGL_preferred_state.ao_enabled)
+			// Writing velocity/identity for every sample of supersampled or
+			// multisampled color, then resolving them per sample, dominated
+			// high-quality frames. Motion alone now shares occlusion's route.
+			surface_motion_prepass = !OpenGL_preferred_state.ao_enabled &&
+				(supersampling_factor >= 2 || framebuffers[i].Samples() >= 2) &&
+				!(FindArg("-capture-frame") && FindArg("-scene-motion-raster-records-reference"));
+			if (OpenGL_preferred_state.ao_enabled || surface_motion_prepass)
 				surface_records.Update(framebuffer_logical_width,framebuffer_logical_height,0);
 			else {
 				surface_records.Update(target_width, target_height, framebuffers[i].Samples(),supersampling_factor);
@@ -3788,7 +3794,7 @@ void GL4Renderer::UpdateFramebuffer(void)
 		if (framebuffer_state_changed)
 		{
 			framebuffers[i].ClearAll();
-			if (motion_vectors_enabled && !OpenGL_preferred_state.ao_enabled)
+			if (motion_vectors_enabled && !OpenGL_preferred_state.ao_enabled && !surface_motion_prepass)
 			{
 				surface_records.ClearAttached(framebuffers[i].Handle());
 			}

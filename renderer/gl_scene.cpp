@@ -2430,7 +2430,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         owns_world_products && OpenGL_preferred_state.ao_enabled && framebuffer_ok,
         owns_world_products && !target.coverage.width && !FindArg("-scene-native-particles") &&
             SupersamplingFactor() > 1,
-        !(FindArg("-capture-frame") && FindArg("-scene-general-specular-reference"))};
+        !(FindArg("-capture-frame") && FindArg("-scene-general-specular-reference")),
+        owns_world_products && framebuffer_ok && (OpenGL_preferred_state.ao_enabled ||
+            (surface_motion_prepass && SceneSurfaceTargetEnabled()))};
     // Execution is synchronous and observation-free: one renderer-owned plan
     // can be reused by main, auxiliary, image and canvas views without nesting.
     d3scene::buildViewPasses(presentation,visibility,products,scene_view_passes);
@@ -2551,7 +2553,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     bool depth_prepass = false;
     const auto bind_outputs = [&] {
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER,depth_prepass ? surface_records.surface_framebuffer : output.Handle());
-        const bool record_output = writes_motion && (!products.occlusion || depth_prepass);
+        const bool record_output = writes_motion && (!products.surface_prepass || depth_prepass);
         const GLenum targets[5] = {static_cast<GLenum>(depth_prepass ? GL_NONE : GL_COLOR_ATTACHMENT0),
             static_cast<GLenum>(record_output ? GL_COLOR_ATTACHMENT1 : GL_NONE),
             static_cast<GLenum>(!depth_prepass && writes_protection && post_protection_mask.mask_texture ? GL_COLOR_ATTACHMENT2 : GL_NONE),
@@ -2576,7 +2578,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     if (writes_motion) {
         // This product belongs to the main scene, not StartFrame's legacy
         // canvas state. Clear background identity/velocity on every execution.
-        if (products.occlusion) {
+        if (products.surface_prepass) {
             opaque_scene.images.Update(framebuffer_logical_width,framebuffer_logical_height);
             surface_records.PrepareSurfaceTarget(opaque_scene.images.DepthTextureRaw());
         } else surface_records.ClearAttached(output.Handle());
@@ -3183,6 +3185,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         auto ao_preferences = OpenGL_preferred_state;
         if (AutomatedCaptureFrameIndex() >= 0 && FindArg("-scene-ao-debug-probe"))
             ao_preferences.ao_debug_preview = true;
+        // Temporal-noise fixture: expose what the spatial filter alone leaves.
+        if (AutomatedCaptureFrameIndex() >= 0) if (const int probe = FindArg("-scene-ao-temporal-blend-probe"))
+            if (const char* value = GetArg(probe+1)) ao_preferences.ao_temporal_blend = float(atof(value));
         const auto estimate = ao.Evaluate(inputs,ao_preferences);
         if (!estimate.ao_texture) Error("Scheduled occlusion estimate is missing");
         BindSceneTables();
@@ -3239,7 +3244,7 @@ void main() {
       }
       if (pass.kind == d3scene::ViewPassKind::ExportOpaqueScene) {
         GLint viewport[4]; glGetIntegerv(GL_VIEWPORT,viewport);
-        ExportOpaqueScene(products.occlusion);
+        ExportOpaqueScene(products.surface_prepass);
         // Read the actual scene outputs at a few capture boundaries, including
         // the history fixture's cut. This never runs in interactive rendering.
         const int capture_frame = AutomatedCaptureFrameIndex();

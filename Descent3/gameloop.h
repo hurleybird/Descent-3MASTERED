@@ -71,6 +71,8 @@ bool AutomatedCaptureForcesForwardInput();
 bool AutomatedCaptureForcesTricordInput();
 bool AutomatedCaptureForcesUpInput();
 bool AutomatedCaptureForcesHeadingInput();
+// Scale applied to forced capture inputs (-capture-input-scale), 1 by default.
+float AutomatedCaptureInputScale();
 bool AutomatedCaptureForcesPrimaryFireInput();
 
 // Writes an opt-in lifecycle trace when DESCENT3MASTERED_CAPTURE_LOG names a file.

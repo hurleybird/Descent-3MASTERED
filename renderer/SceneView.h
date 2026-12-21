@@ -196,7 +196,10 @@ struct PlanarViewPlan { PreparedView consumer; std::vector<ViewImageRequest> ima
 enum class ViewPassKind { Background, OpaqueWorld, SnapshotOpaqueDepth, ExportOpaqueScene, LateWorld, EvaluateWorldOcclusion, CompositeSurfaces, DepthSurface, SoftVolumes, UnlitWorld };
 // A soft-volume layer is a main-world, pre-reduction consumer. The executor
 // supplies logical-resolution scratch; image and compositing views never own it.
-struct ViewProducts { bool opaque_scene = false, occlusion = false, soft_volume_layer = false, specialize_specular = true; };
+// surface_prepass: single-sample logical-resolution depth/surface records are
+// produced ahead of world color. Occlusion always implies it; motion consumers
+// may request it alone so supersampled/multisampled color carries no records.
+struct ViewProducts { bool opaque_scene = false, occlusion = false, soft_volume_layer = false, specialize_specular = true, surface_prepass = false; };
 struct ViewPass {
     ViewPassKind kind;
     uint32_t begin = 0, end = 0; // half-open range in this view's visible surfaces

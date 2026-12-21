@@ -947,3 +947,14 @@ void GL4Renderer::Close()
 	OpenGL_state.initted = 0;
 }
 
+
+void GL4Renderer::ThreadMakeCurrent(bool current)
+{
+#if defined(SDL3)
+	if (!SDL_GL_MakeCurrent(GLWindow, current ? GLContext : nullptr))
+		Error("GL4Renderer::ThreadMakeCurrent failed: %s", SDL_GetError());
+#elif defined(WIN32)
+	if (!wglMakeCurrent(current ? hOpenGLDC : nullptr, current ? ResourceContext : nullptr))
+		Error("GL4Renderer::ThreadMakeCurrent failed: %lu", GetLastError());
+#endif
+}

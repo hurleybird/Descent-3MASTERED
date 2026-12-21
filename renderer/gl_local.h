@@ -784,6 +784,10 @@ private:
 	void DestroyFontBatchResources();
 	bool SceneSurfaceConsumerActive() const;
 	bool SceneSurfaceTargetEnabled() const;
+	// Motion-only surface records come from the logical-resolution prepass
+	// (as with occlusion) when world color is supersampled or multisampled.
+	// Decided with the framebuffer allocation it describes.
+	bool surface_motion_prepass = false;
 	bool PixelMotionVectorModeEnabled() const;
 	bool MotionVectorsFrozen() const;
 	bool MotionVectorWritesEnabled() const;
@@ -990,6 +994,7 @@ public:
 	void ResetCache() override;
 	void RetireScene() override;
 	void PrepareLevelPrograms(bool has_fog) override;
+	void ThreadMakeCurrent(bool current) override;
 
 	//DRAWING
 

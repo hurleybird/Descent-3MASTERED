@@ -405,6 +405,17 @@ bool AutomatedCaptureForcesUpInput()
 		Automated_capture.gameplay_frame >= Automated_capture.up_from_frame;
 }
 
+float AutomatedCaptureInputScale()
+{
+	static const float scale = [] {
+		const int argument = FindArg("-capture-input-scale");
+		const char* value = argument ? GetArg(argument + 1) : nullptr;
+		const float parsed = value ? (float)atof(value) : 1.0f;
+		return parsed > 0.0f && parsed <= 1.0f ? parsed : 1.0f;
+	}();
+	return scale;
+}
+
 bool AutomatedCaptureForcesHeadingInput()
 {
 	return Automated_capture.gameplay_frame_active &&
