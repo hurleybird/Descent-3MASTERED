@@ -701,6 +701,8 @@ static void InitAutomatedCapture()
 		Automated_capture.force_primary_fire ? 1 : 0));
 }
 
+static void CarryAutomatedCaptureTour();
+
 static void BeginAutomatedCaptureFrame()
 {
 	InitAutomatedCapture();
@@ -779,6 +781,7 @@ static void BeginAutomatedCaptureFrame()
 	if (Automated_capture.gameplay_frame == 0 && FindArg("-capture-main-rear") && Player_object)
 		Players[Player_num].flags |= PLAYER_FLAGS_REARVIEW;
 	PlaceAutomatedCaptureScorch();
+	CarryAutomatedCaptureTour();
 	// Use the game's ordinary chase camera for cast-shadow inspection. No
 	// fabricated light or caster; the same flight inputs drive the same ship.
 	if (Automated_capture.gameplay_frame==0 && FindArg("-capture-chase-camera"))
@@ -897,6 +900,114 @@ void CaptureAutomatedFrameIfRequested()
 			save_path);
 	}
 	Automated_capture.exit_pending = final_capture;
+}
+
+// Capture-only (-capture-tour <units a second>): the ship is carried through
+// the level from room to room, along the points the robots find their way by,
+// opening doors as it goes and firing each of its weapons in turn, so that a
+// run meets what a long flight does, and the same at every frame each time.
+static void CarryAutomatedCaptureTour()
+{
+	static const int argument = FindArg("-capture-tour");
+	if (!argument || !Player_object || Player_num < 0 || OBJECT_OUTSIDE(Player_object))
+		return;
+	struct Stop { vector at; int room; };
+	static std::vector<Stop> stops;
+	static size_t next = 0;
+	static int level_room = -1;
+	static vector heading;
+	if (Automated_capture.gameplay_frame == 0)
+	{
+		stops.clear();
+		std::vector<uint8_t> seen(Highest_room_index + 1, 0);
+		struct Visit { int room, portal; };
+		std::vector<Visit> visits;
+		const auto usable = [](int room) { return room >= 0 && room <= Highest_room_index && Rooms[room].used && !(Rooms[room].flags & RF_EXTERNAL); };
+		visits.push_back({Player_object->roomnum, 0});
+		seen[Player_object->roomnum] = 1;
+		stops.push_back({Rooms[Player_object->roomnum].path_pnt, Player_object->roomnum});
+		while (!visits.empty())
+		{
+			const int number = visits.back().room;
+			const room& here = Rooms[number];
+			if (visits.back().portal >= here.num_portals)
+			{
+				visits.pop_back();
+				if (!visits.empty())
+				{
+					// Back the way it came, by the portal it came through.
+					const room& there = Rooms[visits.back().room];
+					stops.push_back({there.portals[visits.back().portal - 1].path_pnt, visits.back().room});
+					stops.push_back({there.path_pnt, visits.back().room});
+				}
+				continue;
+			}
+			const portal& through = here.portals[visits.back().portal++];
+			if (!usable(through.croom) || seen[through.croom])
+				continue;
+			seen[through.croom] = 1;
+			stops.push_back({through.path_pnt, number});
+			stops.push_back({Rooms[through.croom].path_pnt, through.croom});
+			visits.push_back({through.croom, 0});
+		}
+		next = 0;
+		heading = Player_object->orient.fvec;
+		AutomatedCaptureLog("capture tour stops=%d", (int)stops.size());
+	}
+	static const float speed = [] { const char* value = GetArg(argument + 1); const float parsed = value ? (float)atof(value) : 0.0f; return parsed > 0.0f ? parsed : 60.0f; }();
+	MakePlayerInvulnerable(Player_num, 1.0e6f, false);
+	Players[Player_num].energy = INITIAL_ENERGY;
+	vector at = Player_object->pos;
+	int number = Player_object->roomnum;
+	float left = speed * (Automated_capture.realtime ? Frametime : Automated_capture.fixed_delta);
+	// -capture-tour-from <frames> goes over that much of the way at once, to look at one place without the flight there.
+	static const int from = FindArg("-capture-tour-from") ? atoi(GameArgs[FindArg("-capture-tour-from") + 1]) : 0;
+	if (Automated_capture.gameplay_frame == 1 && from > 0)
+		left *= (float)from;
+	while (left > 0.0f && next < stops.size())
+	{
+		vector way = stops[next].at - at;
+		const float apart = vm_GetMagnitude(&way);
+		if (apart > left)
+		{
+			at += way * (left / apart);
+			number = stops[next].room;
+			heading = heading * 0.92f + way * (0.08f / apart);
+			break;
+		}
+		left -= apart;
+		at = stops[next].at;
+		number = stops[next].room;
+		next++;
+		if (next < stops.size())
+			for (const int ahead : {number, stops[next].room})
+				if ((Rooms[ahead].flags & RF_DOOR) && Rooms[ahead].doorway_data)
+					for (int thing = Rooms[ahead].objects; thing != -1; thing = Objects[thing].next)
+						if (Objects[thing].type == OBJ_DOOR)
+							DoorwayActivate(Objects[thing].handle);
+	}
+	matrix orient = Player_object->orient;
+	vector forward = heading;
+	if (vm_NormalizeVector(&forward) > 0.01f && fabs(forward.y) < 0.98f)
+		vm_VectorToMatrix(&orient, &forward, nullptr, nullptr);
+	Player_object->mtype.phys_info.velocity = Zero_vector;
+	Player_object->mtype.phys_info.rotvel = Zero_vector;
+	ObjSetPos(Player_object, &at, number, &orient, true);
+	if (number != level_room)
+	{
+		level_room = number;
+		AutomatedCaptureLog("capture tour frame=%d stop=%d of %d room=%d at %.1f,%.1f,%.1f", Automated_capture.gameplay_frame,
+			(int)next, (int)stops.size(), number, at.x, at.y, at.z);
+	}
+	if (Automated_capture.force_primary_fire && Automated_capture.gameplay_frame % 150 == 20)
+	{
+		const int slot = (Automated_capture.gameplay_frame / 150) % MAX_PRIMARY_WEAPONS;
+		Players[Player_num].weapon_flags |= HAS_FLAG(slot);
+		Players[Player_num].weapon_ammo[slot] = 500;
+		SelectWeapon(slot);
+	}
+	if (Automated_capture.gameplay_frame % 400 == 200)
+		FireFlareFromPlayer(Player_object);
 }
 
 static void EndAutomatedCaptureFrame()

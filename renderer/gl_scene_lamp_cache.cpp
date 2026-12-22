@@ -100,7 +100,7 @@ void GL4Renderer::DestroySceneLampCache() {
     scene_lamp_cache_texture = scene_lamp_faces_texture = scene_lamp_faces_buffer = scene_lamp_lights_texture = 0;
     scene_lamp_lights_buffer = scene_lamp_draw_buffer = scene_lamp_map_texture = scene_lamp_stencil = 0;
     scene_lamp_framebuffers[0] = scene_lamp_framebuffers[1] = 0;
-    scene_lamp_cache_rooms.clear(); scene_lamp_cache_lamps.clear(); scene_lamp_cache_scenery.clear();
+    scene_lamp_cache_rooms.clear(); scene_lamp_cache_lamps.clear(); scene_lamp_cache_scenery.clear(); scene_lamp_cache_departed.clear();
     scene_lamp_cache_lifetime = 0; scene_lamp_cache_sequence = UINT64_MAX; scene_lamp_cache_state = 0;
     scene_lamp_cache_layers = scene_lamp_cache_side = scene_lamp_map_side = 0;
     scene_lamp_cache_ready = false;
@@ -282,20 +282,12 @@ void GL4Renderer::PrepareSceneLampBakeProgram() {
         "#define SCENE_LAMP_TURNS "+std::to_string(turns)+"\n");
     fragment += R"GLSL(
 uniform int lamp_record;    // the lamp's place in the table handed over with it
-uniform int lamp_marking;   // 1 while the faces' own texels are marked, before any lamp; 2 while a lamp's surroundings are set apart
+uniform int lamp_marking;   // 1 while the faces' own texels are marked, before any lamp
 uniform float lamp_scale;   // what the lamp's light is multiplied by: less than nothing takes it out again
 in vec3 lamp_world, lamp_normal, lamp_shading;
 layout(location=0) out vec4 lamp_light;
 void main() {
     if (lamp_marking == 1) { lamp_light = vec4(0.0,0.0,0.0,1.0); return; }
-    if (lamp_marking == 2) {
-        // Everything the lamp can reach: emptied and set apart, or given back its mark.
-        vec4 reach = texelFetch(scene_lights,lamp_record);
-        vec3 from = lamp_world-reach.xyz;
-        if (dot(from,from) > reach.w*reach.w) discard;
-        lamp_light = vec4(0.0,0.0,0.0,lamp_scale);
-        return;
-    }
     scene_shadow_normal = lamp_normal*inversesqrt(max(dot(lamp_normal,lamp_normal),1.e-30));
     float carried = dot(lamp_shading,lamp_shading);
     scene_shading_normal = carried > 1.e-12 && scene_light_faceted == 0.0 ? lamp_shading*inversesqrt(carried) : scene_shadow_normal;
@@ -379,10 +371,13 @@ void main() {
 }
 
 // Once a frame, before the first view that reads the kept light. Lays the
-// patches out when the level is new; adds the light of every lamp that has
-// come within reach since; takes out again the light of a lamp that has gone
-// out; and where a piece of the level's fixed furnishing has come, gone or
-// been moved, works out anew what the lamps about it give.
+// patches out when the level is new, with the light of every lamp in reach;
+// adds the light of those that come within reach later, the nearest first and
+// a few a frame; takes out again the light of a lamp that has gone out; and
+// where a piece of the level's fixed furnishing has come, gone or been moved,
+// takes the light of each lamp about it out as it was and puts it back as it
+// now falls. That too is a few lamps a frame, each of them wholly in one, so
+// that no surface is ever seen without a lamp's light or with it twice over.
 void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
     const auto& data = frame.data();
     if (scene_lamp_cache_sequence == data.sequence && scene_lamp_cache_frame_lifetime == data.scene_lifetime) return;
@@ -422,8 +417,12 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         scene_lamp_cache_lifetime = data.scene_lifetime;
         fresh = true;
     }
+    // For a check: at a stated frame of a capture, all of it anew. The image must be what adding and taking out had come to.
+    static const int anew = int(CacheSetting("-lamp-cache-anew-at",0,0,100000));
+    if (anew && AutomatedCaptureFrameIndex() == anew) scene_lamp_cache_state = 0;
     if (fresh || state != scene_lamp_cache_state) {
-        scene_lamp_cache_state = state; scene_lamp_cache_lamps.clear(); scene_lamp_cache_scenery.clear(); fresh = true;
+        scene_lamp_cache_state = state; scene_lamp_cache_lamps.clear(); scene_lamp_cache_scenery.clear(); scene_lamp_cache_departed.clear(); fresh = true;
+        for (auto& room : scene_lamp_cache_rooms) { room.solids.clear(); room.changes = 0; }
     }
     auto& lamps = scene_lamp_cache_lamps;
 
@@ -456,22 +455,38 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         if (rest.instance == UINT32_MAX || rest.poses.empty()) continue;
         scenery.push_back({rest.identity,rest.sum,rest.bounds,rest.instance,int32_t(d)});
     }
-    std::sort(scenery.begin(),scenery.end(),[](const Piece& a,const Piece& b) { return a.identity < b.identity; });
-    if (!fresh) {
-        const auto& held = scene_lamp_cache_scenery;
-        size_t a = 0, b = 0;
-        while (a < held.size() || b < scenery.size()) {
-            if (b == scenery.size() || (a < held.size() && held[a].identity < scenery[b].identity)) changed.push_back(held[a++].bounds);
-            else if (a == held.size() || scenery[b].identity < held[a].identity) changed.push_back(scenery[b++].bounds);
-            else {
-                if (held[a].sum != scenery[b].sum) { changed.push_back(held[a].bounds); changed.push_back(scenery[b].bounds); }
-                ++a; ++b;
-            }
+    const auto before = [](uint64_t a,bool a_rest,uint64_t b,bool b_rest) { return a < b || (a == b && a_rest < b_rest); };
+    std::sort(scenery.begin(),scenery.end(),[&](const Piece& a,const Piece& b) { return before(a.identity,a.rest >= 0,b.identity,b.rest >= 0); });
+    // held and scenery then name the same pieces in the same order.
+    auto& held = scene_lamp_cache_scenery;
+    auto& departed = scene_lamp_cache_departed;
+    auto& version = scene_lamp_cache_version;
+    bool same = !fresh && held.size() == scenery.size();
+    for (size_t i = 0; same && i < held.size(); ++i)
+        same = held[i].identity == scenery[i].identity && held[i].sum == scenery[i].sum && held[i].rest == (scenery[i].rest >= 0);
+    if (!same) {
+        ++version;
+        static thread_local std::vector<SceneLampCacheScenery> now;
+        now.clear();
+        size_t a = 0;
+        const auto leave = [&](SceneLampCacheScenery& piece) {
+            changed.push_back(piece.bounds); piece.died = version;
+            // One that never came to throw a shadow is in no lamp's light.
+            if (piece.read) departed.push_back(std::move(piece));
+        };
+        for (const auto& piece : scenery) {
+            while (a < held.size() && before(held[a].identity,held[a].rest,piece.identity,piece.rest >= 0)) leave(held[a++]);
+            const bool known = a < held.size() && held[a].identity == piece.identity && held[a].rest == (piece.rest >= 0);
+            if (known && held[a].sum == piece.sum) { now.push_back(std::move(held[a++])); continue; }
+            if (known) leave(held[a++]);
+            SceneLampCacheScenery come;
+            come.identity = piece.identity; come.sum = piece.sum; come.bounds = piece.bounds; come.rest = piece.rest >= 0; come.born = version;
+            changed.push_back(piece.bounds);
+            now.push_back(std::move(come));
         }
-    }
-    if (fresh || !changed.empty()) {
-        scene_lamp_cache_scenery.clear();
-        for (const auto& piece : scenery) scene_lamp_cache_scenery.push_back({piece.identity,piece.sum,piece.bounds});
+        while (a < held.size()) leave(held[a++]);
+        held.swap(now);
+        if (fresh) { changed.clear(); departed.clear(); }
     }
     const auto touches = [](const d3scene::Light& light,const d3scene::Bounds& b) {
         const float at[3] = {light.position.x,light.position.y,light.position.z};
@@ -484,21 +499,67 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         return apart < light.radius*light.radius;
     };
 
-    // The lamps not yet added, and the rooms each of them reaches, out of the rooms' own lists.
-    static thread_local std::vector<uint32_t> pending;
-    pending.clear();
+    for (const auto& bounds : changed)
+        for (auto& lamp : lamps) if (lamp.state == 1 && !lamp.stale && touches(lamp.light,bounds)) lamp.stale = true;
+
+    // What is to be put in or taken out, and by which of the level's versions the shadows fall.
+    struct Work { uint32_t lamp; float scale; uint32_t version; };
+    static thread_local std::vector<Work> work;
+    work.clear();
+    unsigned taken = 0, again = 0, waiting = 0;
+    // A lamp gone out is taken out as it was put in.
+    for (const uint32_t k : data.lamps_out)
+        if (k < lamps.size() && lamps[k].state == 1) {
+            work.push_back({k,-1.f,lamps[k].baked}); ++taken;
+            lamps[k].state = 2; lamps[k].stale = false;
+        }
+    // The lamps not yet added and those to be worked out again, the nearest first. A lamp comes within reach long before
+    // its light does, and what has changed about one is a shadow somewhere: neither is missed for some frames.
+    struct Wanted { float apart; uint32_t lamp; int32_t light; };
+    static thread_local std::vector<Wanted> wanted;
+    wanted.clear();
+    const auto apart = [&](const d3scene::Vec3& p) {
+        const float x = p.x-data.shadow_focus.x, y = p.y-data.shadow_focus.y, z = p.z-data.shadow_focus.z;
+        return x*x+y*y+z*z;
+    };
+    size_t bakes = 0;
     for (size_t i = first_lamp; i < data.lights.size(); ++i) {
         const auto& light = data.lights[i];
         if (light.id.source != d3scene::LightSource::Fixture) continue;
-        if (light.id.owner < lamps.size() && lamps[size_t(light.id.owner)].state) continue;
-        if (lamps.size() <= size_t(light.id.owner)) lamps.resize(size_t(light.id.owner)+1);
-        lamps[size_t(light.id.owner)].light = light; lamps[size_t(light.id.owner)].rooms.clear();
-        pending.push_back(uint32_t(i));
+        const auto k = size_t(light.id.owner);
+        if (k < lamps.size() && lamps[k].state) continue;
+        if (lamps.size() <= k) lamps.resize(k+1);
+        wanted.push_back({apart(light.position),uint32_t(k),int32_t(i)}); ++bakes;
+    }
+    for (size_t k = 0; k < lamps.size(); ++k)
+        if (lamps[k].stale) { wanted.push_back({apart(lamps[k].light.position),uint32_t(k),-1}); bakes += 2; }
+    static thread_local std::vector<uint32_t> pending;
+    pending.clear();
+    if (!wanted.empty()) {
+        // As many a frame as a sixteenth of what there is, so that a great many, as when the ship is put down somewhere
+        // new, are most of them in within a quarter of a second.
+        static const int least = int(CacheSetting("-lamp-cache-a-frame",4,1,100000));
+        size_t share = fresh ? bakes : std::max(size_t(least),(bakes+15)/16);
+        if (!fresh) std::sort(wanted.begin(),wanted.end(),[](const Wanted& a,const Wanted& b) { return a.apart < b.apart || (a.apart == b.apart && a.lamp < b.lamp); });
+        for (const auto& each : wanted) {
+            if (!share) { ++waiting; continue; }
+            if (each.light >= 0) { pending.push_back(uint32_t(each.light)); --share; continue; }
+            work.push_back({each.lamp,-1.f,lamps[each.lamp].baked}); work.push_back({each.lamp,1.f,version}); ++again;
+            lamps[each.lamp].stale = false; lamps[each.lamp].baked = version;
+            share -= std::min(share,size_t(2));
+        }
     }
     if (!pending.empty()) {
+        // The rooms each of them reaches, out of the rooms' own lists.
         static thread_local std::vector<int> lamp_of;
         lamp_of.assign(data.lights.size(),-1);
-        for (const uint32_t index : pending) lamp_of[index] = int(data.lights[index].id.owner);
+        for (const uint32_t index : pending) {
+            const auto& light = data.lights[index];
+            auto& lamp = lamps[size_t(light.id.owner)];
+            lamp.light = light; lamp.rooms.clear(); lamp.state = 1; lamp.stale = false; lamp.baked = version;
+            lamp_of[index] = int(light.id.owner);
+            work.push_back({uint32_t(light.id.owner),1.f,version});
+        }
         for (size_t r = 0; r < data.rooms.size(); ++r) {
             const auto& room = data.rooms[r];
             if (!room.asset || room.number < 0 || !room.light_influences_prepared) continue;
@@ -509,39 +570,7 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
                 }
         }
     }
-    // The lamps about whatever furnishing changed: all they reach is emptied and worked out anew.
-    static thread_local std::vector<uint32_t> redone, gone;
-    redone.clear(); gone.clear();
-    if (!changed.empty())
-        for (size_t k = 0; k < lamps.size(); ++k) {
-            if (lamps[k].state != 1) continue;
-            for (const auto& bounds : changed) if (touches(lamps[k].light,bounds)) { redone.push_back(uint32_t(k)); break; }
-        }
-    // What is to be added, and to which part of the sheets.
-    enum { Everywhere, Redone, Elsewhere };
-    struct Work { uint32_t lamp; float scale; int where; };
-    static thread_local std::vector<Work> work;
-    work.clear();
-    unsigned taken = 0, again = 0;
-    // A lamp gone out is taken out again as it was put in; one whose surroundings are being emptied is simply not put back.
-    for (const uint32_t k : data.lamps_out)
-        if (k < lamps.size() && lamps[k].state == 1) {
-            if (std::find(redone.begin(),redone.end(),k) == redone.end()) { work.push_back({k,-1.f,Elsewhere}); ++taken; }
-            gone.push_back(k);
-        }
-    for (const uint32_t k : gone) lamps[k].state = 2;
-    if (!redone.empty())
-        for (size_t k = 0; k < lamps.size(); ++k) {
-            if (lamps[k].state != 1) continue;
-            const auto& a = lamps[k].light;
-            for (const uint32_t other : redone) {
-                const auto& b = lamps[other].light;
-                const float x = a.position.x-b.position.x, y = a.position.y-b.position.y, z = a.position.z-b.position.z, reach = a.radius+b.radius;
-                if (x*x+y*y+z*z < reach*reach) { work.push_back({uint32_t(k),1.f,Redone}); ++again; break; }
-            }
-        }
-    for (const uint32_t index : pending) work.push_back({uint32_t(data.lights[index].id.owner),1.f,Everywhere});
-    if (work.empty() && redone.empty() && !fresh) { scene_lamp_cache_ready = true; return; }
+    if (work.empty() && !fresh) { scene_lamp_cache_ready = true; return; }
     PERF_MARKER_SCOPE("Scene.LampCache");
     PrepareSceneShadowProgram();
     PrepareSceneLampBakeProgram();
@@ -559,12 +588,12 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
     glDisable(GL_CLIP_DISTANCE0); glDisable(GL_MULTISAMPLE); glDisable(GL_SCISSOR_TEST);
 
     // Every room's vertices on the card, and what each draws.
-    struct Run { GLint first; GLsizei count; GLenum front; };
+    using Run = SceneLampRun;
     const auto join = [](std::vector<Run>& runs,GLint first,GLsizei count,GLenum front) {
         if (!runs.empty() && runs.back().front == front && runs.back().first+runs.back().count == first) runs.back().count += count;
         else runs.push_back({first,count,front});
     };
-    struct Drawn { bool read = false; GLuint vao = 0; GLint first = 0; GLsizei count = 0; std::vector<Run> solid; };
+    struct Drawn { bool read = false; GLuint vao = 0; GLint first = 0; GLsizei count = 0; };
     static thread_local std::vector<Drawn> drawn;
     drawn.assign(data.rooms.size(),{});
     const auto room_draw = [&](uint32_t r) -> const Drawn& {
@@ -576,26 +605,46 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         auto& gpu = scene_rooms[size_t(room.number)];
         UploadSceneMesh(gpu,room.asset->id(),room.asset->geometry());
         out.vao = gpu.vao; out.first = GLint(gpu.vertices.offset); out.count = GLsizei(gpu.vertices.count);
+        std::vector<Run> solid;
         for (size_t polygon = 0; polygon < gpu.polygons.size() && polygon < room.surfaces.size(); ++polygon) {
             const auto range = gpu.polygons[polygon];
             if (!range.count || !SceneStopsLight(frame,room.surfaces[polygon])) continue;
-            join(out.solid,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),room.surfaces[polygon].two_sided ? 0 : GL_CCW);
+            join(solid,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),room.surfaces[polygon].two_sided ? 0 : GL_CCW);
+        }
+        auto& known = scene_lamp_cache_rooms[size_t(room.number)];
+        if (known.solids.empty()) known.solids.push_back({0,std::move(solid)});
+        else if (!(known.solids.back().runs == solid) && known.changes < 16) {
+            // The room itself lets light by otherwise than it did. The lamps that reach it are worked out again in frames
+            // to come. A room that goes on changing, as by a picture that moves, is left as it is after some times.
+            ++known.changes; ++version;
+            known.solids.push_back({version,std::move(solid)});
+            for (auto& lamp : lamps)
+                if (lamp.state == 1 && std::find(lamp.rooms.begin(),lamp.rooms.end(),room.number) != lamp.rooms.end()) lamp.stale = true;
         }
         return out;
     };
+    const auto solid_at = [&](uint32_t r,uint32_t at) -> const std::vector<Run>& {
+        const auto& solids = scene_lamp_cache_rooms[size_t(data.rooms[r].number)].solids;
+        size_t i = solids.size()-1;
+        while (i > 0 && solids[i].born > at) --i;
+        return solids[i].runs;
+    };
     // And every piece of furnishing a lamp is near: the parts of it that stay as they are.
-    struct Part { GLuint vao = 0; d3scene::Transform pose; std::vector<Run> runs; };
-    struct Cast { bool read = false; std::vector<Part> parts; };
-    static thread_local std::vector<Cast> cast;
-    cast.assign(scenery.size(),{});
-    const auto scenery_draw = [&](size_t s) -> const Cast& {
-        auto& out = cast[s];
-        if (out.read) return out;
+    const auto piece_draw = [&](size_t s) {
+        auto& out = held[s];
+        if (out.read) {
+            // Its shape is on the card still, unless its place there was given to another.
+            bool there = true;
+            for (const auto& part : out.parts)
+                there = there && part.slot < scene_models.size() && part.part < scene_models[part.slot].size() && scene_models[part.slot][part.part].id == part.asset;
+            if (there) return;
+            out.parts.clear();
+        }
         out.read = true;
         const size_t i = scenery[s].instance;
         const auto& instance = data.model_instances[i];
         const auto& model = frame.resolvedModel(i,instance.lod_models[0]);
-        if (!model.asset || model.modulation.alpha < .999f) return out;
+        if (!model.asset || model.modulation.alpha < .999f) return;
         const auto id = model.asset->id();
         if (scene_models.size() <= id.slot) scene_models.resize(size_t(id.slot)+1);
         if (scene_models[id.slot].size() < model.parts.size()) scene_models[id.slot].resize(model.parts.size());
@@ -608,7 +657,8 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
             const auto& asset = model.asset->geometry().parts[j];
             UploadSceneMesh(scene_models[id.slot][j],id,asset.geometry,&asset);
             const auto& gpu = scene_models[id.slot][j];
-            Part made;
+            SceneLampCastPart made;
+            made.slot = id.slot; made.part = uint32_t(j); made.asset = id;
             made.vao = gpu.vao; made.pose = rest ? rest->poses[j] : d3scene::compose(instance.current,part.current);
             const bool reversed = d3scene::reversesWinding(made.pose);
             for (size_t polygon = 0; polygon < gpu.polygons.size(); ++polygon) {
@@ -620,7 +670,6 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
             }
             if (!made.runs.empty()) out.parts.push_back(std::move(made));
         }
-        return out;
     };
     static thread_local std::vector<uint32_t> rooms;
     const auto rooms_of = [&](uint32_t lamp) {
@@ -704,11 +753,13 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         }
         glUniform1i(scene_lamp_uniforms.marking,0);
     }
-    if (AutomatedCaptureFrameIndex() >= 0 && fresh) glFinish();
+    // Only where that is what is being measured: wait for the card, to say what the work came to.
+    static const bool waits = FindArg("-lamp-cache-timing") != 0;
+    if (waits && fresh) glFinish();
     const auto marked = clock();
 
-    if (!work.empty() || !redone.empty()) {
-        // The lamps' records, as the receiving shader reads them: first those to be added, then those whose reach is emptied.
+    if (!work.empty()) {
+        // The lamps' records, as the receiving shader reads them.
         static thread_local std::vector<float> records;
         records.clear();
         const auto record_of = [&](const d3scene::Light& light) {
@@ -719,7 +770,6 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
             records.insert(records.end(),record,record+16);
         };
         for (const auto& item : work) record_of(lamps[item.lamp].light);
-        for (const uint32_t k : redone) record_of(lamps[k].light);
         if (!scene_lamp_lights_buffer) { glGenBuffers(1,&scene_lamp_lights_buffer); glGenTextures(1,&scene_lamp_lights_texture); }
         glActiveTexture(GL_TEXTURE0+SceneLampCacheUnit+2); glBindSampler(SceneLampCacheUnit+2,0);
         glBindTexture(GL_TEXTURE_BUFFER,scene_lamp_lights_texture);
@@ -747,24 +797,6 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         glActiveTexture(GL_TEXTURE0+SceneLampCacheUnit+4); glBindSampler(SceneLampCacheUnit+4,scene_shadow_depth_sampler);
         glBindTexture(GL_TEXTURE_2D_ARRAY,scene_lamp_map_texture);
 
-        // What is to be worked out anew is first emptied, and its mark taken
-        // away: until the mark is given back, light can be added to it alone,
-        // or to everything but it.
-        const auto set_apart = [&](float mark) {
-            bake_state();
-            glDisable(GL_BLEND);
-            if (mark > 0) glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_TRUE); else glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
-            glUniform1i(scene_lamp_uniforms.marking,2);
-            glUniform1f(scene_lamp_uniforms.scale,mark);
-            for (size_t i = 0; i < redone.size(); ++i) {
-                glUniform1i(scene_lamp_uniforms.record,int(work.size()+i)*4);
-                rooms_of(redone[i]);
-                over_sheets();
-            }
-            glUniform1i(scene_lamp_uniforms.marking,0);
-        };
-        if (!redone.empty()) set_apart(0);
-
         static thread_local std::vector<GLint> firsts;
         static thread_local std::vector<GLsizei> counts;
         const auto cast_runs = [&](const std::vector<Run>& runs) {
@@ -777,21 +809,22 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
                 ++calls;
             }
         };
-        static thread_local std::vector<uint32_t> near_pieces;
+        static thread_local std::vector<const SceneLampCacheScenery*> near_pieces;
         const GLfloat lit = 1;
         for (size_t i = 0; i < work.size(); ++i) {
             const auto& light = lamps[work[i].lamp].light;
             rooms_of(work[i].lamp);
             // The furnishing it could throw a shadow of. One that the lamp sits in the middle of is the lamp's own housing.
             near_pieces.clear();
-            for (size_t s = 0; s < scenery.size(); ++s) {
-                const auto& b = scenery[s].bounds;
-                if (!touches(light,b)) continue;
-                if (std::fabs(light.position.x-(b.minimum.x+b.maximum.x)*.5f) < (b.maximum.x-b.minimum.x)*.25f &&
+            const uint32_t at = work[i].version;
+            const auto casts = [&](const d3scene::Bounds& b) {
+                return touches(light,b) && !(std::fabs(light.position.x-(b.minimum.x+b.maximum.x)*.5f) < (b.maximum.x-b.minimum.x)*.25f &&
                     std::fabs(light.position.y-(b.minimum.y+b.maximum.y)*.5f) < (b.maximum.y-b.minimum.y)*.25f &&
-                    std::fabs(light.position.z-(b.minimum.z+b.maximum.z)*.5f) < (b.maximum.z-b.minimum.z)*.25f) continue;
-                near_pieces.push_back(uint32_t(s));
-            }
+                    std::fabs(light.position.z-(b.minimum.z+b.maximum.z)*.5f) < (b.maximum.z-b.minimum.z)*.25f);
+            };
+            for (size_t s = 0; s < held.size(); ++s) if (held[s].born <= at && casts(held[s].bounds)) { piece_draw(s); near_pieces.push_back(&held[s]); }
+            for (const auto& piece : departed) if (piece.born <= at && at < piece.died && casts(piece.bounds)) near_pieces.push_back(&piece);
+            for (const uint32_t r : rooms) room_draw(r);
             // Its map: the fronts of the mine's solid faces and of its furnishing, set back as any caster is.
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER,scene_lamp_framebuffers[1]);
             glDrawBuffer(GL_NONE);
@@ -809,13 +842,13 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
                 glUniform1i(scene_shadow_face,face);
                 glUniform4fv(scene_shadow_model,4,identity);
                 for (const uint32_t r : rooms) {
-                    const auto& mesh = room_draw(r);
-                    if (mesh.solid.empty()) continue;
-                    glBindVertexArray(mesh.vao);
-                    cast_runs(mesh.solid);
+                    const auto& solid = solid_at(r,at);
+                    if (solid.empty()) continue;
+                    glBindVertexArray(room_draw(r).vao);
+                    cast_runs(solid);
                 }
-                for (const uint32_t s : near_pieces)
-                    for (const auto& part : scenery_draw(s).parts) {
+                for (const auto* piece : near_pieces)
+                    for (const auto& part : piece->parts) {
                         const auto& t = part.pose;
                         const GLfloat matrix[16] = {t.right.x,t.right.y,t.right.z,0,t.up.x,t.up.y,t.up.z,0,
                             t.forward.x,t.forward.y,t.forward.z,0,t.position.x,t.position.y,t.position.z,1};
@@ -828,31 +861,33 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
             // Its light, added to every sheet a room it reaches has faces in.
             bake_state();
             glEnable(GL_BLEND);
-            glBlendFunc(work[i].where == Redone ? GL_ONE_MINUS_DST_ALPHA : work[i].where == Elsewhere ? GL_DST_ALPHA : GL_ONE,GL_ONE);
+            glBlendFunc(GL_ONE,GL_ONE);
             glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_FALSE);
             glUniform1i(scene_lamp_uniforms.record,int(i)*4);
             glUniform1f(scene_lamp_uniforms.scale,work[i].scale);
             over_sheets();
         }
-        if (!redone.empty()) set_apart(1);
     }
-    for (const uint32_t index : pending) lamps[size_t(data.lights[index].id.owner)].state = 1;
+    // Once no lamp's light is of an older version, what is gone need not be known any more.
+    if (std::none_of(lamps.begin(),lamps.end(),[](const SceneLampCacheLamp& lamp) { return lamp.stale; })) {
+        departed.clear();
+        for (auto& lamp : lamps) lamp.baked = version;
+        for (auto& room : scene_lamp_cache_rooms) if (room.solids.size() > 1) room.solids.erase(room.solids.begin(),room.solids.end()-1);
+    }
     // Where the lamps' light has changed, so has what the walls there give one another.
     const auto changed_in = [&](uint32_t lamp) {
         for (const int32_t room : lamps[lamp].rooms)
             if (size_t(room) < scene_lamp_bounce.rooms.size() && scene_lamp_bounce.rooms[size_t(room)].count) scene_lamp_bounce.rooms[size_t(room)].dirty = true;
     };
     for (const auto& item : work) changed_in(item.lamp);
-    for (const uint32_t k : redone) changed_in(k);
     if (fresh) for (auto& room : scene_lamp_bounce.rooms) room.dirty = room.count != 0;
     {
         const auto handed = clock();
-        // Only where it is being measured: wait for the card, to say what the work came to.
-        if (AutomatedCaptureFrameIndex() >= 0) glFinish();
-        AutomatedCaptureLog("lamp cache: lamps added %u, gone out %u (taken out %u), worked out anew %u about %u beside changed furnishing; "
+        if (waits) glFinish();
+        AutomatedCaptureLog("lamp cache: frame=%d lamps added %u, taken out %u, worked out anew %u, left for later %u, beside changed furnishing=%u; "
             "%u in reach, %u pieces of furnishing, laid anew=%d, draws=%u, handed over in %.2f ms, done in %.2f ms (laying out %.2f, marking %.2f, lamps %.2f)",
-            unsigned(pending.size()),unsigned(gone.size()),taken,again,
-            unsigned(redone.size()),unsigned(data.lights.size()-first_lamp),unsigned(scenery.size()),int(fresh),calls,
+            AutomatedCaptureFrameIndex(),unsigned(pending.size()),taken,again,waiting,
+            unsigned(changed.size()),unsigned(data.lights.size()-first_lamp),unsigned(scenery.size()),int(fresh),calls,
             std::chrono::duration<double,std::milli>(handed-started).count(),std::chrono::duration<double,std::milli>(clock()-started).count(),
             std::chrono::duration<double,std::milli>(laid_out-started).count(),std::chrono::duration<double,std::milli>(marked-laid_out).count(),
             std::chrono::duration<double,std::milli>(clock()-marked).count());

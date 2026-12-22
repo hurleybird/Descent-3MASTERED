@@ -160,6 +160,30 @@ void GL4Renderer::UpdateSceneDoorRests(const d3scene::Presentation& frame) {
     rests.erase(std::remove_if(rests.begin(),rests.end(),[](const SceneDoorRest& rest) { return rest.instance == UINT32_MAX; }),rests.end());
 }
 
+void GL4Renderer::PrepareSceneMoverProgram() {
+    if (scene_mover_program.Handle()) return;
+    scene_mover_program.AttachSource(R"GLSL(#version 330 core
+layout(location=0) in vec3 position;
+uniform vec4 model[4];  // right, up, forward, origin
+uniform vec4 emitter;   // the lamp's place, and the farthest the thing comes to it
+uniform vec4 across;    // the frame's own right, and the nearest the thing comes
+uniform vec4 upward;    // the frame's own up, and the tangent of half its width
+uniform vec3 toward;    // the way from the lamp to the thing
+void main() {
+    vec3 world = model[3].xyz+model[0].xyz*position.x+model[1].xyz*position.y+model[2].xyz*position.z;
+    vec3 p = world-emitter.xyz;
+    float along = dot(p,toward), n = across.w, f = emitter.w;
+    gl_Position = vec4(dot(p,across.xyz)/upward.w,dot(p,upward.xyz)/upward.w,((f+n)*along-2.0*f*n)/(f-n),along);
+})GLSL",R"GLSL(#version 330 core
+void main() {}
+)GLSL");
+    scene_mover_uniforms.model = scene_mover_program.FindUniform("model[0]");
+    scene_mover_uniforms.emitter = scene_mover_program.FindUniform("emitter");
+    scene_mover_uniforms.across = scene_mover_program.FindUniform("across");
+    scene_mover_uniforms.upward = scene_mover_program.FindUniform("upward");
+    scene_mover_uniforms.toward = scene_mover_program.FindUniform("toward");
+}
+
 // Once a frame, after the frame's emitters have been given their maps and
 // before the first view that reads them: chooses which thing is to throw a
 // shadow of which lamp, draws each such thing's map, and sets down for every
@@ -533,7 +557,8 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
     // its map as it stood shut, or less than nothing; the lamp's size, how far its own map has faded in, and how many maps the
     // sheet holds to a row; the squares of the frame the thing shows in, two rows of eight to a number.
     // Then the cells' lists, four names to a record, each lamp's shadows together and the lamps in the order of their records,
-    // which is the order a surface's own list of emitters is in. A cell's own record says where its list starts and how many it names.
+    // which is the order a surface's own list of emitters is in; past the point a name carries which quarter of the lamps its lamp
+    // is of, for pixels that share them out. A cell's own record says where its list starts and how many it names.
     static thread_local std::vector<float> table;
     static thread_local std::vector<uint32_t> heads;
     table.clear(); heads.assign(held.size(),0u);
@@ -560,7 +585,7 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
         heads[at] = uint32_t(table.size()/4)<<5 | uint32_t(count);
         for (size_t i = 0; i < count; i += 4) {
             float four[4] = {0,0,0,0};
-            for (size_t k = 0; k < 4 && i+k < count; ++k) four[k] = float(list[i+k]);
+            for (size_t k = 0; k < 4 && i+k < count; ++k) four[k] = float(list[i+k])+.25f*float(lamps[pairs[list[i+k]].lamp].light&3u);
             table.insert(table.end(),four,four+4);
         }
     }
@@ -592,28 +617,7 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
         glSamplerParameteri(scene_mover_depth_sampler,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
         glSamplerParameteri(scene_mover_depth_sampler,GL_TEXTURE_COMPARE_MODE,GL_NONE);
     }
-    if (!scene_mover_program.Handle()) {
-        scene_mover_program.AttachSource(R"GLSL(#version 330 core
-layout(location=0) in vec3 position;
-uniform vec4 model[4];  // right, up, forward, origin
-uniform vec4 emitter;   // the lamp's place, and the farthest the thing comes to it
-uniform vec4 across;    // the frame's own right, and the nearest the thing comes
-uniform vec4 upward;    // the frame's own up, and the tangent of half its width
-uniform vec3 toward;    // the way from the lamp to the thing
-void main() {
-    vec3 world = model[3].xyz+model[0].xyz*position.x+model[1].xyz*position.y+model[2].xyz*position.z;
-    vec3 p = world-emitter.xyz;
-    float along = dot(p,toward), n = across.w, f = emitter.w;
-    gl_Position = vec4(dot(p,across.xyz)/upward.w,dot(p,upward.xyz)/upward.w,((f+n)*along-2.0*f*n)/(f-n),along);
-})GLSL",R"GLSL(#version 330 core
-void main() {}
-)GLSL");
-        scene_mover_uniforms.model = scene_mover_program.FindUniform("model[0]");
-        scene_mover_uniforms.emitter = scene_mover_program.FindUniform("emitter");
-        scene_mover_uniforms.across = scene_mover_program.FindUniform("across");
-        scene_mover_uniforms.upward = scene_mover_program.FindUniform("upward");
-        scene_mover_uniforms.toward = scene_mover_program.FindUniform("toward");
-    }
+    PrepareSceneMoverProgram();
 
     GLint previous_framebuffer = 0, previous_viewport[4]{};
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&previous_framebuffer);

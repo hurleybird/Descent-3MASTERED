@@ -19,12 +19,12 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <set>
 #include <algorithm>
 #include <tuple>
 extern int Last_texel_unit_set;
 
 namespace {
-constexpr size_t SceneUniformLightCapacity = 256;
 constexpr size_t SceneDrawRecordWords = 100;
 bool DisplayFogRequested() {
     static const bool requested=FindArg("-scene-display-fog")!=0;
@@ -34,8 +34,19 @@ bool SceneInlineLightsEnabled() {
     static const bool enabled = !FindArg("-scene-indirect-light-indices-reference");
     return enabled;
 }
-constexpr size_t SceneUniformLightBytes = SceneUniformLightCapacity*16*sizeof(float);
-static_assert(SceneUniformLightBytes <= 16384,"Light block exceeds the portable uniform-block minimum");
+constexpr size_t SceneLightRecordBytes = 16*sizeof(float);
+// How many lights a constant block holds: 256 on any card, and four times that where the card takes the larger block, as
+// nearly all do. Every lamp within reach is a light, so a hall can pass 256; a level that passes what the block holds is
+// lit by other programs, and the change from one set to the other must not come up in the middle of a flight.
+size_t SceneUniformLightCapacity() {
+    static const size_t capacity = [] {
+        GLint bytes = 0; glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE,&bytes);
+        const size_t most = FindArg("-capture-frame") && FindArg("-scene-small-light-block-reference") ? 256 : 1024;
+        return std::max(size_t(256),std::min(size_t(std::max(bytes,0))/SceneLightRecordBytes,most));
+    }();
+    return capacity;
+}
+size_t SceneUniformLightBytes() { return SceneUniformLightCapacity()*SceneLightRecordBytes; }
 int SceneFogGroupRows() {
     return FindArg("-scene-fog-row-group-reference") ? 1 : SceneFogFieldRows;
 }
@@ -309,8 +320,8 @@ vec3 sceneLampsKept(vec4 origin) {
         scene_bounced = textureLod(scene_lamp_bounce,at*grid.xy+grid.zw,0.0).rgb;
     }
     vec4 kept = texture(scene_lamp_cache,vec3(at,origin.w));
-    // A texel that holds nothing counts for nothing in what is read between texels.
-    return kept.a > 0.0 ? kept.rgb/kept.a : vec3(0.0);
+    // A texel that holds nothing counts for nothing in what is read between texels. Light taken out again can leave a hair less than none.
+    return kept.a > 0.0 ? max(kept.rgb/kept.a,vec3(0.0)) : vec3(0.0);
 }
 #if SCENE_SHADOW_DEBUG
 // Inspection view: red, green and blue are the visibility of the emitters in
@@ -655,6 +666,7 @@ bool sceneInfluenceHolds(ivec2 influences,int light) {
 // to the pass over the emitters but that one sum: whatever that pass must
 // carry, it carries for every emitter of every pixel. A cell names a lamp's
 // shadows together.
+int scene_lamp_part = -1;  // which quarter of the lamps this pixel goes over, where the four of its block share them out
 vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
     vec3 shade = vec3(0.0);
     ivec3 cell = ivec3(floor((scene_shadow_position-scene_mover_grid.xyz)*scene_mover_grid.w));
@@ -674,11 +686,23 @@ vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
     int listed = -1;  // whether the surface's own list holds the lamp: not yet asked, no, yes
     float unseen = sceneLightResponds() ? SCENE_LAMP_UNSEEN : SCENE_SHADOW_UNSEEN;
     vec3 color = vec3(0.0);
-    for (int i = 0; i <= count; ++i) {
-        int shadow = 0;
-        vec4 lamp = vec4(0.0,0.0,0.0,-1.0), cone = vec4(0.0);
+    // Each point goes on by itself to its next shadow whose map must be asked, and then all of them ask together: one with
+    // nothing to ask would otherwise wait for its neighbours at every step.
+    int i = 0, page = -1;
+    for (;;) {
+    int shadow = 0;
+    vec4 cone, more;
+    vec3 p, across, upward;
+    bool found = false, stood = false;
+    for (; i <= count; ++i) {
+        shadow = 0;
+        vec4 lamp = vec4(0.0,0.0,0.0,-1.0); cone = vec4(0.0);
+        // Past the point a name says which quarter of the lamps its lamp is of.
+        for (; i < count; ++i) {
+            if ((i>>2) != page) { page = i>>2; four = texelFetch(scene_mover_table,from+page); }
+            if (scene_lamp_part < 0 || int(fract(four[i&3])*4.0) == scene_lamp_part) break;
+        }
         if (i < count) {
-            if ((i&3) == 0) four = texelFetch(scene_mover_table,from+(i>>2));
             shadow = int(four[i&3])*5;
             lamp = texelFetch(scene_mover_table,shadow); cone = texelFetch(scene_mover_table,shadow+1);
         }
@@ -691,15 +715,15 @@ vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
 #if SCENE_SHADING_DEBUG == 10
         scene_mover_trace.r += 1.0/24.0;  // shadows a point's cell names
 #endif
-        vec3 p = scene_shadow_position-lamp.xyz;
+        p = scene_shadow_position-lamp.xyz;
         float along = dot(p,cone.xyz);
 #if SCENE_MOVER_TRIAL == 1
         if (true) continue;
 #endif
         if (!(along > 0.0)) continue;
         // Where in the thing's frame the point is seen from the lamp, and whether the thing shows in that square of it.
-        vec3 across = normalize(cross(cone.xyz,abs(cone.y) < .9 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0)));
-        vec3 upward = cross(across,cone.xyz);
+        across = normalize(cross(cone.xyz,abs(cone.y) < .9 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0)));
+        upward = cross(across,cone.xyz);
         vec2 aside = vec2(dot(p,across),dot(p,upward))/(along*cone.w);
         if (any(greaterThanEqual(abs(aside),vec2(1.0)))) continue;
         ivec2 square = ivec2(aside*4.0+4.0);
@@ -727,14 +751,19 @@ vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
 #endif
         }
         if (!(weight > unseen)) continue;
-        vec4 more = texelFetch(scene_mover_table,shadow+3);
+        more = texelFetch(scene_mover_table,shadow+3);
         // A door that is kept as shut: its shadow as it stood is in the kept light, and in no other.
-        bool stood = more.x >= 0.0 && light >= kept_from && was > 0.0;
+        stood = more.x >= 0.0 && light >= kept_from && was > 0.0;
         // A lamp whose light is worked out for this surface rather than kept gave it nothing unless the surface's list holds
         // the lamp; and light is put back only where the lamp's light is kept for this surface at all.
         if (listed < 0 && (light < kept_from || stood)) listed = sceneInfluenceHolds(influences,light) ? 1 : 0;
         if (listed == 0) { if (light < kept_from) { weight = 0.0; given = 0.0; } continue; }
         if (lets <= 0.0 && !stood) continue;
+        found = true;
+        break;
+    }
+    if (!found) break;
+    ++i;
         vec4 map = texelFetch(scene_mover_table,shadow+2);
 #if SCENE_SHADING_DEBUG == 10
         scene_mover_trace.b += 1.0/8.0;  // and of those, the ones whose map is asked
@@ -809,6 +838,19 @@ bool scene_highlight_wanted = false;
 vec3 scene_highlight_normal, scene_highlight_view, scene_highlight_sum = vec3(0.0);
 float scene_highlight_power = 1.0;
 #endif
+#if SCENE_LAMPS_SHARED
+// Where the world is drawn at twice its size and then halved, what is seen is
+// the mean of blocks of two pixels by two, and there is no need for each of
+// the four to go over every lamp: each goes over every fourth, and the sums
+// are put together, so that each of them has the whole of it. A lamp is then
+// asked about once in a block, somewhere within it.
+uniform float scene_lamps_shared;
+vec3 sceneBlockSum(vec3 own) {
+    vec2 toward = vec2(1-2*(ivec2(gl_FragCoord.xy)&1));
+    vec3 pair = 2.0*own+toward.x*dFdxFine(own);
+    return 2.0*pair+toward.y*dFdyFine(pair);
+}
+#endif
 vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     vec3 dynamic_color = vec3(0);
     int lamps_from = sceneLampsFrom();
@@ -820,6 +862,14 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     vec3 lamp_color = vec3(0.0);
     bool responds = sceneLightResponds();
     int lamps_apart = scene_mover_lamps > 0.0 ? int(scene_mover_lamps)-1 : responds ? int(abs(scene_light_response))-1 : 2147483647;
+    int stride = 1;
+#if SCENE_LAMPS_SHARED
+    // A pixel cut out of a texture has no part in its block: there each goes over them all.
+    bool shared_out = scene_lamps_shared > 0.0 && (use_texture_alpha == 0 || alpha_cutoff <= 0.0) && raster_stripe.x <= 0.0;
+    vec3 lamp_own = vec3(0.0);  // the lamps' light found by this pixel, and what they show in a shine and give back
+    vec3 lamp_shine = vec3(0.0), lamp_back = vec3(0.0);
+    if (shared_out) scene_lamp_part = (int(gl_FragCoord.x)&1)+2*(int(gl_FragCoord.y)&1);
+#endif
     if (scene_lamps_kept > 0.0 && scene_lamp_face >= 0 && int(scene_lamps_kept)-1 < lamps_from) {
         // A face with no patch of its own is lit lamp by lamp, as every face is where nothing is kept.
         vec4 origin = texelFetch(scene_lamp_faces,scene_lamp_face);
@@ -844,10 +894,24 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     if (scene_mover_lamps > 0.0 && floor(draw_params[21].w) != 0.0) mover_shade = sceneMoverShadows(world_position,influences,kept_from);
 #endif
 #endif
+#if SCENE_SHADOW_RECEIVER
+    for (int index = 0; index < influences.y; index += stride) {
+#else
     for (int index = 0; index < influences.y; ++index) {
+#endif
         int light = sceneInfluenceLight(influences,index);
         if (light >= lamps_from) break;
 #if SCENE_SHADOW_RECEIVER
+#if SCENE_LAMPS_SHARED
+        if (shared_out && stride == 1 && light >= lamps_apart) {
+            // The first of the lamps: from here on this pixel takes its own quarter.
+            stride = 4;
+            index += scene_lamp_part;
+            if (index >= influences.y) break;
+            light = sceneInfluenceLight(influences,index);
+            if (light >= lamps_from) break;
+        }
+#endif
         // A lamp whose light is kept is asked for nothing more but its highlight.
         bool kept = light >= kept_from;
 #if SCENE_HIGHLIGHTS
@@ -859,6 +923,32 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         vec3 incident;
         vec4 position_radius, color_falloff, traits;
         float attenuation = sceneEmitterAttenuation(light,world_position,incident,position_radius,color_falloff,traits);
+#if SCENE_LAMPS_SHARED && !SCENE_HIGHLIGHTS && !SCENE_SHADOW_DEBUG
+        // The pixels of a block each have another lamp before them, and one that has none worth asking of its map waits for
+        // one that has. So each goes on by itself to its next lamp that must be asked, and then all of them ask together.
+        float faced = -1.0;
+        if (stride > 1) {
+            bool found = false;
+            for (;;) {
+                if (attenuation != 0.0) {
+                    faced = sceneEmitterFacing(position_radius,traits);
+                    float gives = abs(attenuation*faced)*max(abs(color_falloff.r),max(abs(color_falloff.g),abs(color_falloff.b)));
+                    found = gives > SCENE_LAMP_UNSEEN;
+#if SCENE_BOUNCE
+                    found = found || (traits.w >= 1.0 && traits.w < float(SCENE_BOUNCE_SLOTS)+1.0);
+#endif
+                    if (found) break;
+                    lamp_own += color_falloff.rgb*(attenuation*faced);
+                }
+                index += stride;
+                if (index >= influences.y) break;
+                light = sceneInfluenceLight(influences,index);
+                if (light >= lamps_from || light >= kept_from) break;
+                attenuation = sceneEmitterAttenuation(light,world_position,incident,position_radius,color_falloff,traits);
+            }
+            if (!found) break;
+        }
+#endif
         // Out of reach, or shining the other way: nothing is asked of its angle, its map or its bounce.
         if (attenuation == 0.0) continue;
 #if SCENE_HIGHLIGHTS
@@ -870,7 +960,11 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         float asked = attenuation;
         attenuation *= kept ? 0.0 : sceneEmitterFacing(position_radius,traits);
 #else
+#if SCENE_LAMPS_SHARED && !SCENE_HIGHLIGHTS && !SCENE_SHADOW_DEBUG
+        attenuation *= kept ? 0.0 : faced >= 0.0 ? faced : sceneEmitterFacing(position_radius,traits);
+#else
         attenuation *= kept ? 0.0 : sceneEmitterFacing(position_radius,traits);
+#endif
         float asked = attenuation;
 #endif
 #if SCENE_SHADING_DEBUG == 4
@@ -895,13 +989,20 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         attenuation *= visible;
 #if SCENE_BOUNCE
         float back = kept ? 0.0 : sceneEmitterBounce(position_radius,traits);
-        dynamic_color += color_falloff.rgb*(responds ? back*abs(back)*abs(color_falloff.rgb) : vec3(back));
+        vec3 given_back = color_falloff.rgb*(responds ? back*abs(back)*abs(color_falloff.rgb) : vec3(back));
+#if SCENE_LAMPS_SHARED
+        if (stride > 1) lamp_back += given_back; else
+#endif
+        dynamic_color += given_back;
 #if SCENE_BOUNCE_DEBUG
         scene_bounce_trace += color_falloff.rgb*back;
 #endif
 #endif
 #endif
 #if SCENE_SHADOW_RECEIVER
+#if SCENE_LAMPS_SHARED
+        if (stride > 1) lamp_own += color_falloff.rgb*attenuation; else
+#endif
         if (light >= lamps_apart) lamp_color += color_falloff.rgb*attenuation;
         else dynamic_color += color_falloff.rgb*attenuation*(responds ? abs(color_falloff.rgb*attenuation) : vec3(1.0));
 #else
@@ -924,6 +1025,9 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
             unturned *= visible;
             vec3 shine = color_falloff.rgb*(unturned*response*strength);
             if (responds) shine *= light >= lamps_apart ? vec3(SCENE_LAMP_HIGHLIGHT) : abs(shine);
+#if SCENE_LAMPS_SHARED
+            if (stride > 1) lamp_shine += shine; else
+#endif
             scene_highlight_sum += shine;
 #else
             scene_highlight_sum += color_falloff.rgb*unturned*response*strength;
@@ -931,6 +1035,18 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         }
 #endif
     }
+#if SCENE_LAMPS_SHARED
+    if (shared_out) {
+        lamp_color += sceneBlockSum(lamp_own);
+        mover_shade = sceneBlockSum(mover_shade);
+#if SCENE_HIGHLIGHTS
+        scene_highlight_sum += sceneBlockSum(lamp_shine);
+#endif
+#if SCENE_BOUNCE
+        dynamic_color += sceneBlockSum(lamp_back);
+#endif
+    }
+#endif
 #if SCENE_SHADOW_RECEIVER
 #if SCENE_SHADING_DEBUG == 9
     // Inspection view: the lamps' light before what moves shadows it, what those shadows take, and what is taken past what was there.
@@ -1920,12 +2036,15 @@ void GL4Renderer::DestroySceneResources() {
     scene_fog_tile_buffer=0; scene_fog_tile_capacity=0;
     scene_fog_tile_words=scene_fog_tile_max_stride=0;
     scene_view_fog = {}; scene_view_fog_volumes.clear();
+    scene_lights_overflowed = false;
     for (auto& depth : scene_depth_snapshots) depth.second.Destroy();
     scene_depth_snapshots.clear();
     if (scene_light_buffer) glDeleteBuffers(1,&scene_light_buffer);
     if (scene_influence_buffer) glDeleteBuffers(1,&scene_influence_buffer);
     if (scene_light_texture) glDeleteTextures(1,&scene_light_texture);
     if (scene_influence_texture) glDeleteTextures(1,&scene_influence_texture);
+    if (scene_nowhere_buffer) glDeleteBuffers(1,&scene_nowhere_buffer);
+    scene_nowhere_buffer = 0;
     if (scene_uv_buffer) glDeleteBuffers(1,&scene_uv_buffer);
     if (scene_uv_texture) glDeleteTextures(1,&scene_uv_texture);
     scene_uv_buffer = scene_uv_texture = 0;
@@ -1956,6 +2075,7 @@ void GL4Renderer::DestroyScenePrograms() {
     // to an individual level, save, image target or published scene.
     scene_sample_resolve_verified = false;
     prepared_fog_samples = -1;
+    prepared_level_family = -1;
     for (auto& program : scene_programs) program.shader.Destroy();
     display_fog_program.Destroy();
     for (auto& program : scene_fog_field_programs) program.shader.Destroy();
@@ -2493,8 +2613,8 @@ void GL4Renderer::PrepareSceneViewTables(const d3scene::PreparedView& prepared) 
             glBindBuffer(GL_TEXTURE_BUFFER,scene_light_buffer);
             // One store serves both access paths. Small tables fit the portable
             // constant block; larger tables retain the unbounded texture view.
-            if (lights.size()*sizeof(float)<SceneUniformLightBytes) {
-                glBufferData(GL_TEXTURE_BUFFER,SceneUniformLightBytes,nullptr,GL_STREAM_DRAW);
+            if (lights.size()*sizeof(float)<SceneUniformLightBytes()) {
+                glBufferData(GL_TEXTURE_BUFFER,SceneUniformLightBytes(),nullptr,GL_STREAM_DRAW);
                 glBufferSubData(GL_TEXTURE_BUFFER,0,lights.size()*sizeof(float),lights.data());
             } else glBufferData(GL_TEXTURE_BUFFER,lights.size()*sizeof(float),lights.data(),GL_STREAM_DRAW);
         }
@@ -2721,12 +2841,15 @@ void GL4Renderer::EnsureSceneLifetime(const d3scene::Presentation& presentation)
         scene_asset_lifetime = presentation.data().scene_lifetime;
     }
 }
+size_t GL4Renderer::SceneProgramIndex(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse,int shadows,bool cockpit) {
+    return (uniform_lights ? 16 : 0)+fog_mode*4+(unlit ? 1 : 0)+(layer ? 2 : 0)+(diffuse ? 32 : 0)+size_t(cockpit ? 192 : shadows > 0 ? shadows > 1 ? 128 : 64 : 0);
+}
 GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass,int shadow_level,bool cockpit) {
     // Bounced light is a program of its own, like shadows: either can be
     // switched in the menu while the world is up, and neither costs a thing
     // in the programs that go without.
     const bool shadows = shadow_level > 0, bounce = shadow_level > 1;
-    const size_t index = (uniform_lights ? 16 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 32 : 0)+size_t(cockpit ? 192 : shadows ? bounce ? 128 : 64 : 0);
+    const size_t index = SceneProgramIndex(fog_mode,uniform_lights,unlit_pass,layer_interface,diffuse_pass,shadow_level,cockpit);
     const bool cached=DisplayFogRequested() && fog_mode==2 && !unlit_pass && !layer_interface;
     auto& program = scene_programs[index];
     if (program.shader.Handle()) return program;
@@ -2741,6 +2864,9 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
         glGetIntegerv(GL_MAX_FRAGMENT_INPUT_COMPONENTS,&fragment);
         AutomatedCaptureLog("scene shader device=%s varying_components=%d vertex_outputs=%d fragment_inputs=%d",
             reinterpret_cast<const char*>(glGetString(GL_RENDERER)),varying,vertex,fragment);
+        // A pause in the middle of play: every program a level can ask for should have been made as it loaded.
+        AutomatedCaptureLog("scene program made in flight frame=%d fog=%d uniform_lights=%d unlit=%d layer=%d diffuse=%d shadows=%d cockpit=%d",
+            AutomatedCaptureFrameIndex(),int(fog_mode),int(uniform_lights),int(unlit_pass),int(layer_interface),int(diffuse_pass),shadow_level,int(cockpit));
     }
     auto fragment = SceneFragmentShader;
     if (shadows) {
@@ -2833,11 +2959,21 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     }
     if (uniform_lights) {
         const std::string definitions = "#define SCENE_UNIFORM_LIGHT_STORAGE 1\n#define SCENE_UNIFORM_LIGHT_RECORDS "+
-            std::to_string(SceneUniformLightCapacity*4)+"\n";
+            std::to_string(SceneUniformLightCapacity()*4)+"\n";
         vertex.insert(vertex.find('\n')+1,definitions);
         fragment.insert(fragment.find('\n')+1,definitions);
     }
     if (unlit_pass) vertex.insert(vertex.find('\n')+1,"#define SCENE_UNLIT_PASS 1\n");
+    static const bool fine = [] {
+        GLint count = 0; glGetIntegerv(GL_NUM_EXTENSIONS,&count);
+        for (GLint i = 0; i < count; ++i) {
+            const char* name = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS,GLuint(i)));
+            if (name && !std::strcmp(name,"GL_ARB_derivative_control")) return true;
+        }
+        return false;
+    }();
+    if (shadows && !unlit_pass && !cockpit && fine)
+        fragment.insert(fragment.find('\n')+1,"#extension GL_ARB_derivative_control : require\n#define SCENE_LAMPS_SHARED 1\n");
     scene_shader.AttachSource(vertex.c_str(), fragment.c_str());
     if (uniform_lights) {
         const auto block=glGetUniformBlockIndex(scene_shader.Handle(),"SceneLightBlock");
@@ -2868,6 +3004,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_light_response = scene_shader.FindUniform("scene_light_response");
     scene_uniforms.scene_lamps_kept = scene_shader.FindUniform("scene_lamps_kept");
     scene_uniforms.scene_lamp_bounced = scene_shader.FindUniform("scene_lamp_bounced");
+    scene_uniforms.scene_lamps_shared = scene_shader.FindUniform("scene_lamps_shared");
     scene_uniforms.scene_mover_lamps = scene_shader.FindUniform("scene_mover_lamps");
     scene_uniforms.scene_mover_grid = scene_shader.FindUniform("scene_mover_grid");
     if (cockpit) {
@@ -2934,6 +3071,8 @@ GL4Renderer::FogFieldProgram& GL4Renderer::FogProgram(bool scalar_field,bool hal
     auto& scene_fog_field_shader = target.shader;
     if (scene_fog_field_shader.Handle()) return target;
     PERF_MARKER_SCOPE("Scene.FirstUse.FogProgram");
+    if (AutomatedCaptureFrameIndex() >= 0) AutomatedCaptureLog("fog program made in flight frame=%d scalar=%d half=%d kernel=%d",
+        AutomatedCaptureFrameIndex(),int(scalar_field),int(half_field),int(kernel));
     const int field_rows = SceneFogGroupRows();
     std::string source = SceneLightingShader;
     source.replace(0,source.find('\n'),"#version 430 core");
@@ -3048,7 +3187,68 @@ void GL4Renderer::PrepareFogExecution() {
     RetireScene();
     prepared_fog_samples=samples;
 }
-void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
+GL4Renderer::SceneGpuTimer::SceneGpuTimer(GL4Renderer& renderer,const char* name) {
+    static const int asked = FindArg("-capture-frame") ? FindArg("-scene-gpu-steps") : 0;
+    if (!asked || AutomatedCaptureFrameIndex() < 0) return;
+    static const double least = std::atof(GameArgs[asked+1]);
+    auto& steps = renderer.scene_gpu_steps;
+    for (auto& read = renderer.scene_gpu_steps_read; read < steps.size(); ++read) {
+        auto& step = steps[read];
+        GLint done = 0;
+        if (step.end) glGetQueryObjectiv(step.end,GL_QUERY_RESULT_AVAILABLE,&done);
+        if (!done) break;
+        GLuint64 a = 0, b = 0;
+        glGetQueryObjectui64v(step.begin,GL_QUERY_RESULT,&a); glGetQueryObjectui64v(step.end,GL_QUERY_RESULT,&b);
+        if (double(b-a)*1.e-6 > least) AutomatedCaptureLog("gpu step frame=%d %s ms=%.2f",step.frame,step.name,double(b-a)*1.e-6);
+        glDeleteQueries(1,&step.begin); glDeleteQueries(1,&step.end);
+    }
+    owner = &renderer; number = steps.size();
+    SceneGpuStep step{name,AutomatedCaptureFrameIndex(),0,0};
+    glGenQueries(1,&step.begin); glQueryCounter(step.begin,GL_TIMESTAMP);
+    steps.push_back(step);
+}
+GL4Renderer::SceneGpuTimer::~SceneGpuTimer() {
+    if (!owner) return;
+    auto& step = owner->scene_gpu_steps[number];
+    glGenQueries(1,&step.end); glQueryCounter(step.end,GL_TIMESTAMP);
+}
+void GL4Renderer::PrepareVolumeComposite() {
+    if (scene_volume_composite.Handle()) return;
+    extern const char* blitVertexSrc;
+    const std::string composite = std::string(R"GLSL(#version 330 core
+uniform sampler2D particles;
+uniform sampler2D opaque_depth;
+uniform ivec2 depth_snapshot_origin;
+uniform vec4 rectangle;
+uniform vec4 layer_extent; // active pixels, reciprocal storage extent
+out vec4 color;
+)GLSL") + ParticleEdgeShader + R"GLSL(
+void main() {
+    if (volume_edge_only != 0 && particleDepthEdge(gl_FragCoord.xy)) discard;
+    vec2 pixel = (gl_FragCoord.xy-rectangle.xy)/rectangle.zw*layer_extent.xy;
+    color = texture(particles,clamp(pixel,vec2(0.5),layer_extent.xy-0.5)*layer_extent.zw);
+}
+)GLSL";
+    scene_volume_composite.AttachSource(blitVertexSrc,composite.c_str());
+    scene_volume_composite.Use();
+    glUniform1i(scene_volume_composite.FindUniform("particles"),14);
+    glUniform1i(scene_volume_composite.FindUniform("opaque_depth"),7);
+    scene_volume_rectangle = scene_volume_composite.FindUniform("rectangle");
+    scene_volume_extent = scene_volume_composite.FindUniform("layer_extent");
+    scene_volume_mapping = scene_volume_composite.FindUniform("volume_mapping");
+    scene_volume_edge = scene_volume_composite.FindUniform("volume_edge_only");
+    scene_volume_depth_origin = scene_volume_composite.FindUniform("depth_snapshot_origin");
+    glGenSamplers(1,&scene_volume_sampler);
+    glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+}
+int GL4Renderer::LevelProgramFamily() const {
+    return (SceneShadowsRequested() ? SceneBounceRequested() ? 2 : 1 : 0)+(SupersamplingFactor() > 1 ? 4 : 0)+
+        (SceneShadowsRequested() && OpenGL_preferred_state.lamp_lighting ? 8+(SceneLampCacheRequested() ? 16 : 0)+(SceneLampBounceRequested() ? 32 : 0) : 0);
+}
+void GL4Renderer::LinkLevelPrograms(bool has_fog) {
     // Link the regular world / cockpit / HUD families while the level loads.
     // Don't multiply this by every diagnostic, high-emitter or AA permutation;
     // uncommon combinations still resolve through the same cache on first use.
@@ -3075,6 +3275,32 @@ void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
         prepare(field ? 2 : 1);
         if(field && !DisplayFogRequested()) prepare(3);
         if (field) {
+            // Which of these a view takes turns on how many fogs it looks through and of how many colors.
+            PrepareFogTileProgram();
+            FogProgram(true,true,FogKernel::CompactBins); FogProgram(true,true,FogKernel::Repair);
+            if (!DisplayFogRequested()) FogProgram(true,true,FogKernel::Intervals);
+        }
+    }
+    // And what works the light out: the shadow maps, the lamps' kept light, and what the walls give one another of it.
+    if (SceneShadowsRequested()) {
+        PrepareSceneShadowProgram();
+        if (OpenGL_preferred_state.lamp_lighting) {
+            if (SceneMoverShadowsRequested()) PrepareSceneMoverProgram();
+            if (SceneLampCacheRequested()) PrepareSceneLampBakeProgram();
+            if (SceneLampCacheRequested() && SceneLampBounceRequested())
+                while (scene_lamp_bounce.programs_made < SceneLampBouncePrograms) ReadySceneLampBouncePrograms();
+        }
+    }
+    if (SupersamplingFactor() > 1) PrepareVolumeComposite();
+    framebuffers[framebuffer_current_draw].PrepareDepthResolve();
+    prepared_level_family = LevelProgramFamily(); prepared_level_fog = has_fog; level_programs_drawn = 0;
+    if (previous) previous->Use(); else ShaderProgram::ClearBinding();
+}
+void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
+    LinkLevelPrograms(has_fog);
+    auto* previous = ShaderProgram::Current();
+    if (has_fog) {
+        if (SceneFogFieldEnabled(d3scene::Camera{})) {
             // Single-color fog in half storage is the usual field. The view
             // still chooses the precision it actually needs; never downshift
             // a dense field just because a cheaper program is already linked.
@@ -3194,6 +3420,8 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     // Once per published frame, before its emitter table is uploaded: the
     // table records which emitters own a shadow map.
     PrepareSceneShadows(presentation);
+    // A lighting choice changed in the menu asks for other programs: all of them now, in one pause, not one by one in flight.
+    if (owns_world_products && prepared_level_family >= 0 && prepared_level_family != LevelProgramFamily()) LinkLevelPrograms(prepared_level_fog);
     PrepareSceneViewTables(prepared);
     check_scene_error("frame upload");
     const bool field_fog = scene_view_fog.count && SceneFogFieldEnabled(visibility.camera);
@@ -3206,7 +3434,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         !DisplayFogRequested() && !FindArg("-scene-fog-depth-field") &&
         !(AutomatedCaptureFrameIndex()>=0 && (FindArg("-scene-fog-full-bins-reference") || FindArg("-scene-fog-compact-single-probe")));
     const size_t fog_mode = scene_view_fog.count == 0 ? 0 : (ray_field ? 3 : field_fog ? 2 : 1);
-    const bool uniform_lights = presentation.data().lights.size() <= SceneUniformLightCapacity &&
+    // Once a level has shown more lights than the block holds, it stays with the programs that take any number.
+    if (presentation.data().lights.size() > SceneUniformLightCapacity()) scene_lights_overflowed = true;
+    const bool uniform_lights = !scene_lights_overflowed &&
         !(AutomatedCaptureFrameIndex() >= 0 && (FindArg("-scene-texture-lights-reference") ||
             (FindArg("-scene-light-storage-switch-probe") && (AutomatedCaptureFrameIndex()/10)%2 != 0)));
     const bool particle_shader = std::any_of(passes.begin(),passes.end(),[](const d3scene::ViewPass& pass) {
@@ -3240,8 +3470,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     bool cockpit = view.cockpit && presentation.data().cockpit.present && SceneShadowsRequested() && scene_shadow_texture &&
         presentation.data().has_shadow_focus && presentation.data().lighting_quality == d3scene::LightingQuality::Pixel;
     if (cockpit) {
-        DrawSceneShadows(presentation);
-        if (OpenGL_preferred_state.lamp_lighting && SceneMoverShadowsRequested()) UpdateSceneMoverShadows(presentation);
+        { SceneGpuTimer timed(*this,"shadow maps"); DrawSceneShadows(presentation); }
+        if (OpenGL_preferred_state.lamp_lighting && SceneMoverShadowsRequested()) { SceneGpuTimer timed(*this,"moving shadows"); UpdateSceneMoverShadows(presentation); }
+        SceneGpuTimer timed(*this,"cockpit light");
         UpdateSceneCockpit(presentation);
         check_scene_error("cockpit light");
         cockpit = scene_cockpit_ready;
@@ -3261,17 +3492,21 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     auto& diffuse_program = specialize_diffuse && !primary_diffuse ?
         SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,true,shadows,cockpit) : view_program;
     if (shadows) {
+        SceneGpuTimer timed(*this,"shadow maps");
         DrawSceneShadows(presentation);
         check_scene_error("shadow maps");
     }
     // Where the lamps light, their light on the mine's own surfaces is read
     // from where it is kept, once it has been worked out.
+    static const bool lamps_whole = FindArg("-capture-frame") && FindArg("-scene-lamps-unshared-reference");
+    const float lamps_shared = target.role == SceneOutputRole::MainWorld && SupersamplingFactor() >= 2 && !lamps_whole ? 1.f : 0.f;
     float lamps_kept = 0, lamp_bounced = 0;
     if (lamps_shown && SceneLampCacheRequested()) {
-        UpdateSceneLampCache(presentation);
+        { SceneGpuTimer timed(*this,"kept lamp light"); UpdateSceneLampCache(presentation); }
         check_scene_error("kept lamp light");
         if (scene_lamp_cache_ready) { BindSceneLampCache(); lamps_kept = float(scene_lamps_from+1); }
         if (lamps_kept > 0) {
+            SceneGpuTimer timed(*this,"bounced light");
             UpdateSceneLampBounce(presentation);
             check_scene_error("bounced light");
             if (scene_lamp_bounce.ready) { BindSceneLampBounce(); lamp_bounced = 1; }
@@ -3280,6 +3515,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     // What moves is then left out of the lamps' own maps, and throws its shadows of their light by maps of its own.
     float mover_lamps = 0;
     if (lamps_shown && SceneMoverShadowsRequested()) {
+        SceneGpuTimer timed(*this,"moving shadows");
         UpdateSceneMoverShadows(presentation);
         check_scene_error("moving shadows");
         if (scene_mover_ready) { BindSceneMoverShadows(); mover_lamps = float(scene_lamps_from+1); }
@@ -3669,6 +3905,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     if (scene_uniforms.scene_light_response >= 0) glUniform1f(scene_uniforms.scene_light_response,light_response);
     glUniform1f(scene_uniforms.scene_lamps_kept,lamps_kept);
     glUniform1f(scene_uniforms.scene_lamp_bounced,lamp_bounced);
+    glUniform1f(scene_uniforms.scene_lamps_shared,lamps_shared);
     glUniform1f(scene_uniforms.scene_mover_lamps,mover_lamps);
     glUniform4fv(scene_uniforms.scene_mover_grid,1,scene_mover_grid);
     glUniform1f(scene_uniforms.scene_shadow_softness,SceneShadowSoftness());
@@ -3688,6 +3925,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         if (program->uniforms.scene_light_response >= 0) glUniform1f(program->uniforms.scene_light_response,light_response);
         glUniform1f(program->uniforms.scene_lamps_kept,lamps_kept);
         glUniform1f(program->uniforms.scene_lamp_bounced,lamp_bounced);
+        glUniform1f(program->uniforms.scene_lamps_shared,lamps_shared);
         glUniform1f(program->uniforms.scene_mover_lamps,mover_lamps);
         glUniform4fv(program->uniforms.scene_mover_grid,1,scene_mover_grid);
         glUniform1f(program->uniforms.scene_shadow_softness,SceneShadowSoftness());
@@ -3972,7 +4210,82 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     }
     GLint visible_color_restore[4]{};
     if (visible_color.width) glGetIntegerv(GL_SCISSOR_BOX,visible_color_restore);
+    // Capture-only: waits for the card about the first draw of every program in every state it is drawn in, and says how
+    // long that took. A driver may finish making a program only when it is first drawn in some new state.
+    static const bool first_draws = FindArg("-capture-frame") && FindArg("-scene-first-draws");
+    static std::set<std::array<int,16>> drawn_so_far;
+    if (owns_world_products && level_programs_drawn != SIZE_MAX && prepared_level_family >= 0 && !packets.empty()) {
+        // Linking a program is not the whole of making it: a driver may finish it only when it is first drawn, and again for
+        // new ways it is blended or masked, a few milliseconds each and many at once where a flight first comes on fog. So
+        // a level's first frames each draw triangles of no size with one of its programs in one of those ways. All of them
+        // in one frame would be done sooner, but whatever next asks something of the driver then waits, for seconds, for all.
+        enum Way { DepthAlone, LitAfterDepth, Solid, Alpha, Multiply, Behind };
+        ShaderProgram* const previous_program = ShaderProgram::Current();
+        size_t at = 0;
+        bool drawn_one = false;
+        const auto draw = [&](SceneProgram& program,Way way) {
+            if (!program.shader.Handle() || at++ != level_programs_drawn || drawn_one) return;
+            drawn_one = true;
+            PERF_MARKER_SCOPE("Scene.DrawLevelProgram");
+            if (!scene_nowhere_buffer) {
+                const uint32_t nowhere[3] = {0,0,0};
+                glGenBuffers(1,&scene_nowhere_buffer);
+                glBindBuffer(GL_COPY_WRITE_BUFFER,scene_nowhere_buffer);
+                glBufferData(GL_COPY_WRITE_BUFFER,sizeof(nowhere),nowhere,GL_STATIC_DRAW);
+                glBindBuffer(GL_COPY_WRITE_BUFFER,0);
+            }
+            bind_outputs();
+            if (output.Samples() >= 2 && !depth_prepass) glEnable(GL_MULTISAMPLE); else glDisable(GL_MULTISAMPLE);
+            glBindVertexArray(packets.front().vao);
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,scene_nowhere_buffer);
+            glBindBufferRange(GL_UNIFORM_BUFFER,7,scene_draw_buffer,0,SceneDrawRecordWords*sizeof(float));
+            program.shader.Use();
+            const bool blended = way == Alpha || way == Multiply;
+            if (blended) {
+                glEnablei(GL_BLEND,0);
+                if (way == Multiply) glBlendFuncSeparatei(0,GL_DST_COLOR,GL_ZERO,GL_ZERO,GL_ONE);
+                else glBlendFuncSeparatei(0,GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+            } else glDisablei(GL_BLEND,0);
+            const GLboolean shown = way != DepthAlone, solid = way == LitAfterDepth || way == Solid, motion = solid && writes_motion;
+            glColorMaski(0,shown,shown,shown,shown); glColorMaski(2,solid,solid,solid,solid);
+            glColorMaski(1,motion,motion,motion,motion); glColorMaski(4,motion,motion,motion,motion);
+            glDepthMask(way == DepthAlone || way == Solid);
+            if (way == Behind) glDisable(GL_DEPTH_TEST);
+            for (const GLenum front : {GLenum(0),GLenum(GL_CW),GLenum(GL_CCW)}) {
+                if (front) { glEnable(GL_CULL_FACE); glFrontFace(front); glCullFace(GL_BACK); } else glDisable(GL_CULL_FACE);
+                glDrawElements(GL_TRIANGLES,3,GL_UNSIGNED_INT,nullptr);
+            }
+            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,0); glBindVertexArray(0);
+            glDisablei(GL_BLEND,0); glDisable(GL_CULL_FACE); glFrontFace(GL_CCW); glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+            glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+        };
+        for (size_t mode = 0; mode < 4; ++mode) {
+            for (const bool diffuse : {true,false}) {
+                auto& lit = scene_programs[SceneProgramIndex(mode,uniform_lights,false,false,diffuse,shadows,false)];
+                if (shadows) { draw(lit,DepthAlone); draw(lit,LitAfterDepth); } else draw(lit,Solid);
+                draw(lit,Alpha); draw(lit,Behind);
+                if (products.surface_prepass) { depth_prepass = true; draw(lit,Solid); depth_prepass = false; }
+            }
+            auto& plain = scene_programs[SceneProgramIndex(mode,uniform_lights,true,false,false,0,false)];
+            draw(plain,Solid); draw(plain,Alpha); draw(plain,Multiply);
+            draw(scene_programs[SceneProgramIndex(mode,uniform_lights,true,true,false,0,false)],Alpha);
+        }
+        level_programs_drawn = drawn_one ? level_programs_drawn+1 : SIZE_MAX;
+        if (drawn_one) {
+            bind_outputs();
+            if (output.Samples() >= 2) glEnable(GL_MULTISAMPLE); else glDisable(GL_MULTISAMPLE);
+            if (previous_program) previous_program->Use(); else ShaderProgram::ClearBinding();
+            check_scene_error("the level's programs drawn");
+        } else AutomatedCaptureLog("the level's programs drawn frame=%d ways=%u",AutomatedCaptureFrameIndex(),unsigned(at));
+    }
+    static const char* const pass_names[] = {"pass 0","pass 1","pass 2","pass 3","pass 4","pass 5","pass 6","pass 7","pass 8","pass 9","pass 10","pass 11","pass more"};
+    // Capture-only: every draw of one frame timed alone, and the dearest told with what they are.
+    static const int costly_frame = FindArg("-capture-frame") && FindArg("-scene-costly-draws") ? std::atoi(GameArgs[FindArg("-scene-costly-draws")+1]) : -1;
+    static GLuint costly_queries[2]{};
+    struct CostlyDraw { double ms; uint32_t item; int pass, program, phase, joined; };
+    std::vector<CostlyDraw> costly_draws;
     for (const auto& pass : passes) {
+      SceneGpuTimer pass_timed(*this,pass_names[std::min(int(pass.kind),12)]);
       if (visible_color.width) glDisable(GL_SCISSOR_TEST); // every pass states its own clip
       if (measure_passes) glQueryCounter(pass_queries[pass_query_index++],GL_TIMESTAMP);
       if (count_fragments) {
@@ -4085,7 +4398,7 @@ void main() {
             ((capture_frame >= 20 && capture_frame <= 22) || AutomatedCapturePending());
         const bool reload_probe = FindArg("-capture-reloadgame") && AutomatedCapturePending();
         if (writes_motion &&
-            (capture_frame == 0 || capture_frame == 30 || capture_frame == 31 || capture_frame == 59 ||
+            (((capture_frame == 0 || capture_frame == 30 || capture_frame == 31 || capture_frame == 59) && !FindArg("-capture-tour")) ||
                 export_history_probe || deformation_probe || retirement_probe || reload_probe ||
                 (FindArg("-scene-resource-probe") && capture_frame >= 10 && capture_frame <= 51 && capture_frame % 10 <= 1))) {
             if (export_history_probe && !history.previous_valid)
@@ -4524,6 +4837,20 @@ void main() {
             if (detailed_statistics) attribution = d3scene::mergeDrawAttribution(attribution,packets[end].attribution);
             ++end;
         }
+        std::array<int,16> drawn{};
+        bool first_draw = false;
+        std::chrono::steady_clock::time_point first_draw_begun;
+        const bool draw_timed = AutomatedCaptureFrameIndex() == costly_frame && costly_frame >= 0;
+        if (draw_timed) {
+            if (!costly_queries[0]) glGenQueries(2,costly_queries);
+            glFinish(); glQueryCounter(costly_queries[0],GL_TIMESTAMP);
+        }
+        if (first_draws) {
+            drawn = {int(view.kind),int(target.role),int(pass.kind),int(&raster_program-scene_programs.data()),int(output.Samples()),
+                int(policy.blend),int(policy.layer),int(policy.depth),int(cull),int(clockwise),depth_phase,int(depth_first),int(view.has_clip_plane),particle_phase,int(depth_prepass),0};
+            first_draw = drawn_so_far.insert(drawn).second;
+            if (first_draw) { glFinish(); first_draw_begun = std::chrono::steady_clock::now(); }
+        }
         if (packet.index_buffer) {
             glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,packet.index_buffer);
             glDrawElementsBaseVertex(GL_TRIANGLES,packet.indices.count,GL_UNSIGNED_INT,
@@ -4540,6 +4867,18 @@ void main() {
             }
             glMultiDrawArrays(GL_TRIANGLES,draw_starts.data(),draw_counts.data(),GLsizei(draw_starts.size()));
             item_index = end-1;
+        }
+        if (draw_timed) {
+            glQueryCounter(costly_queries[1],GL_TIMESTAMP);
+            GLuint64 began = 0, ended = 0;
+            glGetQueryObjectui64v(costly_queries[0],GL_QUERY_RESULT,&began); glGetQueryObjectui64v(costly_queries[1],GL_QUERY_RESULT,&ended);
+            costly_draws.push_back({double(ended-began)*1.e-6,item_index,int(pass.kind),int(&raster_program-scene_programs.data()),depth_phase,int(end-item_index)});
+        }
+        if (first_draw) {
+            glFinish();
+            AutomatedCaptureLog("first draw frame=%d view=%d target=%d pass=%d program=%d samples=%d blend=%d layer=%d depth=%d cull=%d clockwise=%d depth_phase=%d of %d clip=%d particle_phase=%d prepass=%d ms=%.1f",
+                AutomatedCaptureFrameIndex(),drawn[0],drawn[1],drawn[2],drawn[3],drawn[4],drawn[5],drawn[6],drawn[7],drawn[8],drawn[9],drawn[10],drawn[11],drawn[12],drawn[13],drawn[14],
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-first_draw_begun).count());
         }
         // One count per native submission, even when MultiDraw joins several
         // sources. Attribution never splits a batch or mutates compatibility state.
@@ -4569,37 +4908,7 @@ void main() {
       glDisable(GL_CLIP_DISTANCE0);
       if (volume_layer && !particle_phase) {
           if (particle_query) glQueryCounter(particle_query[1],GL_TIMESTAMP);
-          if (!scene_volume_composite.Handle()) {
-              extern const char* blitVertexSrc;
-              const std::string composite = std::string(R"GLSL(#version 330 core
-uniform sampler2D particles;
-uniform sampler2D opaque_depth;
-uniform ivec2 depth_snapshot_origin;
-uniform vec4 rectangle;
-uniform vec4 layer_extent; // active pixels, reciprocal storage extent
-out vec4 color;
-)GLSL") + ParticleEdgeShader + R"GLSL(
-void main() {
-    if (volume_edge_only != 0 && particleDepthEdge(gl_FragCoord.xy)) discard;
-    vec2 pixel = (gl_FragCoord.xy-rectangle.xy)/rectangle.zw*layer_extent.xy;
-    color = texture(particles,clamp(pixel,vec2(0.5),layer_extent.xy-0.5)*layer_extent.zw);
-}
-)GLSL";
-              scene_volume_composite.AttachSource(blitVertexSrc,composite.c_str());
-              scene_volume_composite.Use();
-              glUniform1i(scene_volume_composite.FindUniform("particles"),14);
-              glUniform1i(scene_volume_composite.FindUniform("opaque_depth"),7);
-              scene_volume_rectangle = scene_volume_composite.FindUniform("rectangle");
-              scene_volume_extent = scene_volume_composite.FindUniform("layer_extent");
-              scene_volume_mapping = scene_volume_composite.FindUniform("volume_mapping");
-              scene_volume_edge = scene_volume_composite.FindUniform("volume_edge_only");
-              scene_volume_depth_origin = scene_volume_composite.FindUniform("depth_snapshot_origin");
-              glGenSamplers(1,&scene_volume_sampler);
-              glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-              glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-              glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
-              glSamplerParameteri(scene_volume_sampler,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-          }
+          PrepareVolumeComposite();
           glBindFramebuffer(GL_DRAW_FRAMEBUFFER,output.Handle()); glDrawBuffer(GL_COLOR_ATTACHMENT0);
           glViewport(raster.x,raster.y,raster.width,raster.height);
           glEnable(GL_SCISSOR_TEST);
@@ -4640,6 +4949,23 @@ void main() {
           glDisable(GL_SCISSOR_TEST);
           glScissor(inherited_scissor_box[0],inherited_scissor_box[1],inherited_scissor_box[2],inherited_scissor_box[3]);
       }
+    }
+    if (!costly_draws.empty()) {
+        std::sort(costly_draws.begin(),costly_draws.end(),[](const CostlyDraw& a,const CostlyDraw& b) { return a.ms > b.ms; });
+        double whole = 0; for (const auto& each : costly_draws) whole += each.ms;
+        AutomatedCaptureLog("costly draws frame=%d view=%d target=%d draws=%u together ms=%.2f",AutomatedCaptureFrameIndex(),int(view.kind),int(target.role),unsigned(costly_draws.size()),whole);
+        for (size_t i = 0; i < costly_draws.size() && i < 24; ++i) {
+            const auto& each = costly_draws[i];
+            const auto& item = visibility.surfaces[each.item];
+            const auto& surface = *packets[each.item].binding;
+            const float* record = records.data()+size_t(each.item)*(record_bytes/sizeof(float));
+            const bool in_room = !item.model && !item.mesh && !item.terrain;
+            const auto* room = in_room ? &presentation.data().rooms[item.room_index] : nullptr;
+            AutomatedCaptureLog("costly draw ms=%.2f pass=%d program=%d phase=%d joined=%d %s room=%d polygon=%u corners=%u two_sided=%d kept=%.0f lights=%.0f specular=%.2f blend=%d alpha=%.2f cutoff=%.4f texture_alpha=%.0f corners_table=%u",
+                each.ms,each.pass,each.program,each.phase,each.joined,item.model ? "model" : item.mesh ? "mesh" : item.terrain ? "terrain" : "room",
+                room ? room->number : -1,unsigned(item.polygon_index),room ? unsigned(room->asset->geometry().polygons[item.polygon_index].corners.size()) : 0u,
+                int(surface.two_sided),record[86],record[63],record[52],int(packets[each.item].policy.blend),surface.alpha,record[76],record[75],reinterpret_cast<const uint32_t*>(record)[94]);
+        }
     }
     if (view.motion_composition == d3scene::View::MotionComposition::Stationary &&
         target.role == SceneOutputRole::SceneLayer && SceneSurfaceTargetEnabled()) {

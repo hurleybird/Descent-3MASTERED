@@ -23,6 +23,7 @@
 #include "renderer.h"
 #include "gl_local.h"
 #include "gameloop.h"
+#include "args.h"
 
 constexpr int TERRAIN_FOG_COUNTER_MAX = 100;
 
@@ -708,8 +709,26 @@ static GLuint CompileShaderFromFile(GLenum type, const char* filename)
 
 static GLuint CompileShader(GLenum type, int numstrs, const char** src, GLint* lengths)
 {
+	if (AutomatedCaptureFrameIndex() >= 0)
+		AutomatedCaptureLog("shader made in flight frame=%d type=%x size=%d", AutomatedCaptureFrameIndex(), type, lengths ? lengths[0] : 0);
 	GLuint name = glCreateShader(type);
-	glShaderSource(name, numstrs, src, lengths);
+	// Capture-only: a text no driver has seen before, so that nothing it kept from an earlier run is used again.
+	static const int salted = FindArg("-capture-frame") && FindArg("-shader-salt") ? atoi(GameArgs[FindArg("-shader-salt") + 1]) : 0;
+	std::string salted_text;
+	if (salted && numstrs == 1)
+	{
+		salted_text.assign(src[0], lengths ? size_t(lengths[0]) : strlen(src[0]));
+		const size_t main_at = salted_text.rfind("void main(");
+		const size_t body = main_at == std::string::npos ? main_at : salted_text.find('{', main_at);
+		if (body != std::string::npos)
+			salted_text.insert(body + 1, type == GL_FRAGMENT_SHADER ? "if (gl_FragCoord.x == -" + std::to_string(salted) + ".5) discard;" :
+				type == GL_VERTEX_SHADER ? "gl_PointSize = " + std::to_string(salted) + ".5;" : std::string());
+		salted_text += "\n// " + std::to_string(salted) + "\n";
+		const char* text = salted_text.c_str();
+		glShaderSource(name, 1, &text, nullptr);
+	}
+	else
+		glShaderSource(name, numstrs, src, lengths);
 	glCompileShader(name);
 	GLint status;
 	glGetShaderiv(name, GL_COMPILE_STATUS, &status);

@@ -651,8 +651,8 @@ struct SampleResolveScope {
 };
 }
 
-void Framebuffer::ResolveDepth() {
-    SampleResolveScope scope;
+void Framebuffer::PrepareDepthResolve() {
+    if (m_samples < 2) return;
     auto& m_depth_resolve_shader = m_depth_resolve_shaders[m_samples == 8 ? 2 : m_samples == 4 ? 1 : 0];
     if (!m_depth_resolve_shader.Handle()) {
         extern const char* blitVertexSrc;
@@ -668,6 +668,12 @@ void main() {
 )GLSL";
         m_depth_resolve_shader.AttachSource(blitVertexSrc,fragment.c_str());
     }
+}
+
+void Framebuffer::ResolveDepth() {
+    SampleResolveScope scope;
+    PrepareDepthResolve();
+    auto& m_depth_resolve_shader = m_depth_resolve_shaders[m_samples == 8 ? 2 : m_samples == 4 ? 1 : 0];
     m_depth_resolve_shader.Use();
     glUniform1i(m_depth_resolve_shader.FindUniform("source_depth"),0);
     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D_MULTISAMPLE,m_depthname);

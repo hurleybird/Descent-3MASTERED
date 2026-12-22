@@ -177,7 +177,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
-		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_lamp_bounced = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_lamp_bounced = -1, scene_lamps_shared = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
 		GLint scene_cockpit_low = -1, scene_cockpit_scale = -1, scene_cockpit_turn = -1, scene_cockpit_ambient = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
@@ -194,6 +194,7 @@ class GL4Renderer : public IRenderer
 	};
 	struct SceneProgram { ShaderProgram shader; SceneUniformLocations uniforms; };
 	// shadows: 0 receives none, 1 receives shadows, 2 shadows and bounced light.
+	static size_t SceneProgramIndex(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse,int shadows,bool cockpit);
 	SceneProgram& SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse = false,int shadows = 0,bool cockpit = false);
 	void DestroyScenePrograms();
 	// Light storage x fog mode x layer interface x lighting contract x shadow
@@ -323,12 +324,20 @@ class GL4Renderer : public IRenderer
 	void BindSceneShadows();
 	void DestroySceneShadows();
 	void PrepareSceneShadowProgram();
+	void PrepareSceneMoverProgram();
+	void PrepareVolumeComposite();
+	static constexpr int SceneLampBouncePrograms = 5;
 	// The level's lamps' light, worked out once and kept on the mine's own
 	// surfaces (gl_scene_lamp_cache.cpp): sheets of patches, one to a face,
 	// and a table that says where each face's patch lies.
 	static constexpr int SceneLampCacheUnit = 20;   // the sheets; then the table; and three more while light is being added
 	static constexpr int SceneLampDrawBinding = 11;
-	struct SceneLampCacheRoom { d3scene::AssetId asset; uint32_t first = 0, count = 0; int layer_low = 0, layer_high = -1; bool laid = false; };
+	struct SceneLampRun { GLint first; GLsizei count; GLenum front;
+		bool operator==(const SceneLampRun& o) const { return first == o.first && count == o.count && front == o.front; } };
+	// What of a room stops light, and since when: a wall blown out of it does so no more.
+	struct SceneLampSolid { uint32_t born = 0; std::vector<SceneLampRun> runs; };
+	struct SceneLampCacheRoom { d3scene::AssetId asset; uint32_t first = 0, count = 0; int layer_low = 0, layer_high = -1; bool laid = false;
+		std::vector<SceneLampSolid> solids; unsigned changes = 0; };
 	std::vector<SceneLampCacheRoom> scene_lamp_cache_rooms;  // by a room's number
 	// A face's patch: its texels across and up with the spare all round, a corner of the face with the two
 	// ways along its plane, how far the face lies along each, and texels to a unit.
@@ -340,11 +349,17 @@ class GL4Renderer : public IRenderer
 	std::vector<float> scene_lamp_face_records;
 	// By a lamp's own number: the lamp as it was when its light was added, the rooms it reached, and
 	// whether its light is in the sheets (1) or has been taken out again because it went out (2).
-	struct SceneLampCacheLamp { d3scene::Light light; std::vector<int32_t> rooms; uint8_t state = 0; };
+	// stale: the level about it has changed since its light was worked out, as of the version it was baked at.
+	struct SceneLampCacheLamp { d3scene::Light light; std::vector<int32_t> rooms; uint8_t state = 0; bool stale = false; uint32_t baked = 0; };
 	std::vector<SceneLampCacheLamp> scene_lamp_cache_lamps;
 	// The level's fixed furnishing as the kept light last saw it, in order of identity.
-	struct SceneLampCacheScenery { uint64_t identity = 0, sum = 0; d3scene::Bounds bounds; };
-	std::vector<SceneLampCacheScenery> scene_lamp_cache_scenery;
+	// Each piece holds what it throws its shadow with, so that light it once stood in can be taken out as it was put in,
+	// when the piece is gone: those that are gone wait in a list of their own until no lamp's light knows of them.
+	struct SceneLampCastPart { GLuint vao = 0; uint32_t slot = 0, part = 0; d3scene::AssetId asset; d3scene::Transform pose; std::vector<SceneLampRun> runs; };
+	struct SceneLampCacheScenery { uint64_t identity = 0, sum = 0; d3scene::Bounds bounds; bool rest = false; uint32_t born = 0, died = UINT32_MAX;
+		bool read = false; std::vector<SceneLampCastPart> parts; };
+	std::vector<SceneLampCacheScenery> scene_lamp_cache_scenery, scene_lamp_cache_departed;
+	uint32_t scene_lamp_cache_version = 0;
 	GLuint scene_lamp_cache_texture = 0, scene_lamp_faces_texture = 0, scene_lamp_faces_buffer = 0;
 	GLuint scene_lamp_lights_texture = 0, scene_lamp_lights_buffer = 0, scene_lamp_draw_buffer = 0;
 	GLuint scene_lamp_map_texture = 0, scene_lamp_stencil = 0, scene_lamp_framebuffers[2] = {0,0};
@@ -508,6 +523,23 @@ class GL4Renderer : public IRenderer
 	void BuildDisplayFog(GLuint depth_texture,const d3scene::Rect&,float near_z,float field_range,bool diagnostic);
 	void RenderViewImage(const d3scene::PreparedViewImage&,GLint color_format);
 	int prepared_fog_samples = -1;
+	// Capture-only (-scene-gpu-steps <ms>): what each step of a scene takes on the card, read once it is known, never waited for.
+	struct SceneGpuStep { const char* name; int frame; GLuint begin, end; };
+	std::vector<SceneGpuStep> scene_gpu_steps;
+	size_t scene_gpu_steps_read = 0;
+	struct SceneGpuTimer {
+		GL4Renderer* owner = nullptr; size_t number = 0;
+		SceneGpuTimer(GL4Renderer& renderer,const char* name);
+		~SceneGpuTimer();
+	};
+	// What the level's programs were last made for (LevelProgramFamily), and whether the level has fog.
+	int prepared_level_family = -1;
+	bool prepared_level_fog = false;
+	size_t level_programs_drawn = 0;  // how many of the ways they are drawn in have been gone through; SIZE_MAX once all have
+	GLuint scene_nowhere_buffer = 0;
+	bool scene_lights_overflowed = false;
+	int LevelProgramFamily() const;
+	void LinkLevelPrograms(bool has_fog);
 	std::array<FogFieldProgram,16> scene_fog_field_programs;
 	GLuint scene_fog_field_texture = 0;
 	GLuint scene_fog_intervals = 0;

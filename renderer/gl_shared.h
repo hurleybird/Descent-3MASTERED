@@ -178,6 +178,8 @@ class Framebuffer
 	void ResolveDepth();
 public:
 	Framebuffer();
+	// Makes the program that depth is resolved with, ahead of its first use.
+	void PrepareDepthResolve();
 	// Transfer complete framebuffer storage between compositor roles without
 	// copying pixels. Resolve shaders are context-owned and storage-independent.
 	void SwapStorage(Framebuffer& other);

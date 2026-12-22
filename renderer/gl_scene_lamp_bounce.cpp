@@ -945,7 +945,7 @@ int GL4Renderer::SceneLampBounceBodyRays() const {
 bool GL4Renderer::ReadySceneLampBouncePrograms() {
     auto& b = scene_lamp_bounce;
     // One that could not be made is not tried again: there is then no bounced light.
-    if (b.programs_made >= 5) return b.link.Handle() && b.direct.Handle() && b.gather.Handle() && b.bodies.Handle() && b.emit.Handle();
+    if (b.programs_made >= SceneLampBouncePrograms) return b.link.Handle() && b.direct.Handle() && b.gather.Handle() && b.bodies.Handle() && b.emit.Handle();
     ShaderProgram* const previous = ShaderProgram::Current();
     const std::string head = "#version 430 core\n#define SEED "+std::to_string(int(BounceSetting("-bounce-seed",7,0,1.e6f)))+"\n#define DOORS "+std::to_string(SceneLampBounceDoors/4)+"\n#define LINKS "+std::to_string(SceneLampBounceLinks())+"\n#define NEAR "+std::to_string(SceneLampBounceNear)+
         "\n#define NEAR_ONE "+std::to_string(BounceSetting("-bounce-near",.8f,0,8))+"\n#define NEAR_TWO "+std::to_string(BounceSetting("-bounce-near-two",1.4f,0,8))+"\n#define BODIES "+
@@ -1025,7 +1025,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
         }
     }
     static const bool at_once = FindArg("-bounce-at-once") != 0;  // for a still picture: all that is spread over frames, in the first
-    while (at_once && b.programs_made < 5) ReadySceneLampBouncePrograms();
+    while (at_once && b.programs_made < SceneLampBouncePrograms) ReadySceneLampBouncePrograms();
     if (!ReadySceneLampBouncePrograms() || !TakeUpSceneLampBounce(frame)) return;
     PERF_MARKER_SCOPE("Scene.LampBounce");
     ShaderProgram* const previous_program = ShaderProgram::Current();
@@ -1081,6 +1081,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
     };
 
     // What the lamps give, wherever it has changed.
+    std::unique_ptr<SceneGpuTimer> step(new SceneGpuTimer(*this,"bounced: lamps read"));
     unsigned rooms_read = 0;
     for (size_t r = 0; r < b.rooms.size(); ++r) if (b.rooms[r].dirty) {
         if (!rooms_read++) {
@@ -1098,6 +1099,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
         rank();
     }
 
+    step.reset(); step.reset(new SceneGpuTimer(*this,"bounced: emitters"));
     // What moving emitters give, in every room whose list names one; and nothing, where the last has gone.
     static const bool still = FindArg("-bounce-lamps-only") != 0;
     unsigned emitters_seen = 0;
@@ -1173,6 +1175,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
     }
     lap(0);
 
+    step.reset(); step.reset(new SceneGpuTimer(*this,"bounced: links"));
     // Links: the nearest rooms that want them, so many points a frame.
     int64_t left = at_once ? INT64_MAX : ray_share;
     unsigned followed = 0;
@@ -1199,6 +1202,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
     }
     lap(1);
 
+    step.reset(); step.reset(new SceneGpuTimer(*this,"bounced: gathering"));
     // The gathering: where light moves, now; elsewhere in turn, until it has gone as far as it goes.
     unsigned gathered = 0;
     bool wanted = false;
@@ -1242,6 +1246,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
     (void)doors_moved;
     lap(2);
 
+    step.reset(); step.reset(new SceneGpuTimer(*this,"bounced: bodies"));
     // What moves, and what stands about: the nearest, as many as there is room for.
     static const bool no_bodies = FindArg("-bounce-no-bodies") != 0;
     b.body_of_instance.assign(data.model_instances.size(),-1);
@@ -1311,6 +1316,7 @@ void GL4Renderer::UpdateSceneLampBounce(const d3scene::Presentation& frame) {
         send();
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
     }
+    step.reset();
     for (auto& slot : b.body_slots) if (!slot.seen) slot = {};
     lap(3);
     if (timed || b.fresh)
