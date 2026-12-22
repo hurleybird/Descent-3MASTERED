@@ -842,6 +842,8 @@ void ReadImage(Image* image,VkImageAspectFlags aspect,uint32_t level,uint32_t la
     const FormatInfo* format = FormatOf(image->format);
     const size_t bytes = size_t(size.width)*size.height*size.depth*layers*(aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? 4 : format->bytes);
     Backing* back = Take(StoreReadback,bytes);
+    // Another copy may have gone here before. It was waited for, but only the processor was told that it is to be seen.
+    MemoryBarrierNow(VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT);
     Use(image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     const VkCommandBuffer commands = Main();
     VkBufferImageCopy region = {}; region.imageSubresource = {aspect,level,layer,layers}; region.imageOffset = at; region.imageExtent = size;
