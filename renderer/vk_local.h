@@ -103,6 +103,9 @@ struct Image {
     VkAccessFlags2 write_access = 0;
     VkPipelineStageFlags2 read_stages = 0;
     uint64_t used = 0,used_in_main = 0;
+    bool targeted = false;        // the framebuffer that is drawn into holds it
+    std::vector<uint32_t> drawn;  // the levels and layers drawn into since the barrier that made it a target
+    uint64_t stored = 0;          // the renderer's memory barrier after which shaders last wrote to it
     struct View { VkImageViewType type; VkImageAspectFlags aspects; uint32_t level,levels,layer,layers; VkFormat format; VkImageView view; uint64_t id; };
     std::vector<View> views;
 };
@@ -159,9 +162,7 @@ struct Device {
     VkExtent2D swapchain_extent = {};
     std::vector<VkImage> swapchain_images;
     std::vector<VkSemaphore> present_ready;       // one for each image: signalled when it may be shown
-    std::vector<VkSemaphore> acquire_free;
     int swap_interval = 0;
-    bool swapchain_stale = true;
     uint32_t presented = 0;
 };
 extern Device dev;
@@ -174,11 +175,21 @@ uint64_t CurrentSerial();
 void Poll();                                      // learn how far the card has come
 void WaitFor(uint64_t serial);
 bool WaitFor(uint64_t serial,uint64_t nanoseconds);
-void Submit(VkSemaphore wait = VK_NULL_HANDLE,VkSemaphore signal = VK_NULL_HANDLE,bool finish_after = false);
+void Submit();
 VkCommandBuffer Main();                           // outside any pass: ends the one that is open
 VkCommandBuffer MainInPass();
 VkCommandBuffer Uploads();                        // runs before everything recorded in Main
 void AfterCurrent(std::function<void()> work);
+
+// The thread that calls the driver: see vk_record.cpp.
+void StartRecording();
+void StopRecording();
+void InOrder(std::function<void()> work);         // done there, once all that was recorded before it has been
+void SendRecording();                             // what was recorded so far need not wait for more
+void FinishRecording();                           // waits until all of it is done
+bool AwaitRecording(const std::function<bool()>& there,double milliseconds);
+void NoteProgress();
+extern PFN_vkCmdPipelineBarrier2 DirectBarrier; extern PFN_vkCmdBlitImage DirectBlit;   // for work given to InOrder
 
 Backing* TakeBacking(VkDeviceSize size,bool mapped,bool readback = false);
 void ReleaseBacking(Backing*& backing);
@@ -195,6 +206,9 @@ ViewRef ViewOf(Image* image,VkImageViewType type,VkImageAspectFlags aspects,uint
 // Notes that an image is about to be used so, and puts the barrier it needs with the ones to be recorded next.
 void Use(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccessFlags2 access,bool discard = false);
 bool ReadyFor(const Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages);
+void UseTarget(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccessFlags2 access,int level,int layer);
+void UseStorage(Image* image,VkPipelineStageFlags2 stages,bool written);
+extern uint64_t ordered;                          // how many memory barriers the renderer has asked for
 void FlushBarriers();                             // records the gathered barriers into Main
 void MemoryBarrierNow(VkPipelineStageFlags2 from,VkAccessFlags2 from_access,VkPipelineStageFlags2 to,VkAccessFlags2 to_access);
 bool BarriersWaiting();
@@ -229,6 +243,7 @@ struct Buffer {
     bool stale = false;                           // the shadow holds what the backing does not
     bool immutable = false;                       // persistently mapped: its backing may not be exchanged
     uint64_t version = 1;                         // of the shadow
+    enum { AsVertices = 1,AsUniforms = 2,InSets = 4 }; int read_as = 0;   // what it has been read as: who must know when its contents move
     void* map = nullptr;
     GLintptr map_offset = 0; GLsizeiptr map_length = 0; bool map_temporary = false;
 };
@@ -255,7 +270,9 @@ struct Texture {
     bool full_chain = false;                      // generated levels were asked for
     // A buffer's contents seen as a texture.
     Buffer* buffer = nullptr; VkFormat buffer_format = VK_FORMAT_UNDEFINED;
-    uint64_t version = 0;                         // changes with whatever a descriptor of it is made from
+    uint64_t version = 1;                         // changes with whatever a descriptor of it is made from
+    // The view that shaders read it by, found once for each version.
+    uint64_t seen_version = 0; ViewRef seen; bool seen_depth = false,seen_whole = false;
 };
 
 struct Renderbuffer { GLuint name = 0; const FormatInfo* format = nullptr; uint32_t width = 0,height = 0,samples = 1; Image* image = nullptr; };
@@ -304,7 +321,7 @@ struct Resource {                                 // one binding of a program
     std::string name;
     Kind kind = Kind::Sampler;
     uint32_t set = 0,binding = 0;
-    VkShaderStageFlags stages = 0;
+    VkShaderStageFlags stages = 0; VkPipelineStageFlags2 waits = 0;
     GLenum target = 0;                            // which of a unit's textures it reads
     VkImageViewType view = VK_IMAGE_VIEW_TYPE_2D;
     bool shadow = false,integer = false,written = false;
@@ -325,7 +342,10 @@ struct LooseUniform {
 
 struct Shader { GLuint name = 0; GLenum type = 0; std::string source; bool compiled = false; bool ok = false; std::string log; bool doomed = false; int uses = 0; };
 
-struct Layouts { VkDescriptorSetLayout sets[2] = {}; VkPipelineLayout pipeline = VK_NULL_HANDLE; uint64_t id = 0; };
+// Descriptors stand in three sets, by how often they change: uniform blocks, whose places each draw may give anew; buffers and
+// images that are written, whose memory changes with the frame; and textures, which change with what is drawn.
+enum { SetUniforms,SetBuffers,SetTextures,SetCount };
+struct Layouts { VkDescriptorSetLayout sets[SetCount] = {}; VkPipelineLayout pipeline = VK_NULL_HANDLE; uint64_t id = 0; };
 
 struct Program {
     GLuint name = 0;
@@ -338,7 +358,9 @@ struct Program {
     std::string log;
     std::shared_ptr<void> pending;                // the work of another thread, until it is asked after
     std::vector<Resource> resources;
-    std::vector<uint32_t> uniforms_set,textures_set; // resources by the set they are in, in order of binding
+    std::vector<uint32_t> members[SetCount];      // resources by the set they are in, in order of binding
+    // The descriptor sets it was last drawn with, and how things stood when they were found.
+    struct Found { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t hash = 0,moment = 0,layouts = 0,serial = 0; } found[SetCount];
     std::vector<LooseUniform> uniforms;
     std::unordered_map<std::string,GLint> locations;
     std::vector<std::pair<int,int>> by_location;  // uniform and element
@@ -347,14 +369,11 @@ struct Program {
     uint32_t inputs = 0;                          // vertex attributes it reads
     char input_base[MaxAttributes] = {};
     uint32_t outputs = 0;                         // colours it writes
-    uint64_t units = 0;                           // texture units it reads
+    uint64_t units[SetCount] = {};                // texture units it reads by way of each set
     bool stores = false;                          // writes images or storage buffers
     Layouts layouts;
     uint64_t hash = 0;                            // of its code: what pipelines kept on disk know it by
-    // Its last descriptor sets, and what they were found for.
-    uint64_t set_state = 0; VkDescriptorSet textures = VK_NULL_HANDLE;
     std::unordered_map<uint64_t,std::shared_future<VkPipeline>> pipelines; // by a hash of their state; made by other threads or here
-    VkDescriptorSet uniform_set = VK_NULL_HANDLE; std::vector<uint64_t> uniform_key;
 };
 
 void ShaderSource(Shader& shader);                // checks and keeps
@@ -370,7 +389,7 @@ void CloseCaches();
 struct BlendState { bool enabled = false; GLenum source = GL_ONE,target = GL_ZERO,source_alpha = GL_ONE,target_alpha = GL_ZERO,equation = GL_FUNC_ADD,equation_alpha = GL_FUNC_ADD; };
 
 struct Range { Buffer* buffer = nullptr; GLintptr offset = 0; GLsizeiptr size = 0; // 0: all of it
-    uint64_t pushed_version = 0,pushed_serial = 0; VkDeviceSize pushed_offset = 0; Backing* pushed = nullptr; };
+    uint64_t pushed_version = 0,pushed_serial = 0; VkDeviceSize pushed_offset = 0; Backing* pushed = nullptr; bool in_sets = false; };
 
 struct Unit { Texture* tex_2d = nullptr,*tex_array = nullptr,*tex_3d = nullptr,*tex_ms = nullptr,*tex_buffer = nullptr; struct SamplerObject* sampler = nullptr; };
 struct SamplerObject { GLuint name = 0; SamplerState state; };
@@ -380,7 +399,6 @@ struct State {
     // Names bound.
     int active = 0;
     Unit units[MaxUnits];
-    uint64_t dirty_units = ~0ull;
     ImageUnit images[MaxImageUnits];
     Range uniforms[MaxUniformBindings],storage[MaxStorageBindings];
     Buffer* array = nullptr,*copy_write = nullptr,*uniform = nullptr,*shader_storage = nullptr,*texel = nullptr,*pack = nullptr;
@@ -418,9 +436,17 @@ extern Names<Program> programs;
 extern Names<Shader> shaders;
 
 // What a draw must look at again. Set by the calls, cleared by the draw.
-enum Dirty : uint32_t { DirtyTarget = 1,DirtyPipeline = 2,DirtyVertex = 4,DirtyUniforms = 8,DirtyTextures = 16,DirtyViewport = 32,DirtyScissor = 64,
+enum Dirty : uint32_t { DirtyTarget = 1,DirtyPipeline = 2,DirtyVertex = 4,DirtyUniforms = 8,DirtyViewport = 32,DirtyScissor = 64,
     DirtyDepth = 128,DirtyRaster = 256,DirtyBlendColor = 512,DirtyAll = 0xffffffffu };
 extern uint32_t dirty;
+
+// When each thing that a descriptor set is made from last changed, on one count that goes up with every change.
+struct Moments { uint64_t now = 1,textures = 1,buffers = 1,layouts = 1,units[MaxUnits] = {}; };
+extern Moments moments;
+inline void UnitMoved(int unit) { moments.units[unit] = ++moments.now; }
+inline void TexturesMoved() { moments.textures = ++moments.now; }
+inline void BuffersMoved() { moments.buffers = ++moments.now; }
+inline void LayoutsMoved() { ++moments.layouts; }
 
 // ---- between the files -------------------------------------------------------------------------------------------------
 
@@ -441,7 +467,9 @@ void FitWindowBuffer();
 void ReadImage(Image* image,VkImageAspectFlags aspect,uint32_t level,uint32_t layer,uint32_t layers,VkOffset3D at,VkExtent3D size,std::vector<uint8_t>& into);
 void InitDraw(); void CloseDraw(); void InitObjects(); void CloseObjects(); void ClosePrograms();
 void PreparePipelines(Program& program); void ForgetPipelines(Program& program);
-extern uint64_t layout_epoch;                     // goes up whenever an image changes its layout
+void TidySets();
+// With -vulkan-passes <frame>: what each pass, copy and gathering of barriers of that frame took on the card, in the log.
+bool Stamping(); void Stamp(const char* format,...);
 VkCompareOp CompareOf(GLenum func);
 void CompileText(GLenum type,const std::string& source,bool points,std::vector<uint32_t>& code,std::string& log);
 // What is kept on disk of the pipelines a program was drawn with, so that the next run can make them before they are needed.

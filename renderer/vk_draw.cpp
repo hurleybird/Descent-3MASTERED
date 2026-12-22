@@ -16,6 +16,7 @@
 namespace vkd {
 
 State gl;
+Moments moments;
 uint32_t dirty = DirtyAll;
 static GLenum error = GL_NO_ERROR;
 void RaiseError(GLenum raised) { if (error == GL_NO_ERROR) error = raised; }
@@ -27,7 +28,7 @@ constexpr VkPipelineStageFlags2 ReadingStages = VK_PIPELINE_STAGE_2_VERTEX_SHADE
 
 struct Target {
     uint32_t count = 0,width = 0,height = 0; VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    Image* colors[MaxColors] = {}; ViewRef views[MaxColors]; Image* depth = nullptr; ViewRef depth_view; bool stencil = false;
+    int levels[MaxColors+1] = {},layers[MaxColors+1] = {}; Image* colors[MaxColors] = {}; ViewRef views[MaxColors]; Image* depth = nullptr; ViewRef depth_view; bool stencil = false;
     bool same(const Target& other) const {
         if (count != other.count || width != other.width || height != other.height || depth_view.id != other.depth_view.id || stencil != other.stencil) return false;
         for (uint32_t i = 0; i < count; ++i) if (views[i].id != other.views[i].id) return false;
@@ -41,12 +42,13 @@ struct Clears { uint32_t colors = 0; VkClearColorValue values[MaxColors]; bool d
 static Clears clears;
 
 struct Bound {                                    // what the command buffer has been told
-    VkPipeline pipeline = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet sets[2] = {}; uint32_t offsets[MaxDynamicUniforms] = {}; uint32_t offset_count = 0;
+    VkPipeline pipeline = VK_NULL_HANDLE; VkPipelineLayout layout = VK_NULL_HANDLE; VkDescriptorSet sets[SetCount] = {}; uint32_t offsets[MaxDynamicUniforms] = {}; uint32_t offset_count = 0;
     VkBuffer vertices[MaxAttributes] = {}; VkDeviceSize vertex_offsets[MaxAttributes] = {}; VkBuffer elements = VK_NULL_HANDLE; VkIndexType element_type = VK_INDEX_TYPE_UINT32;
     int topology = -1;
 };
 static Bound bound;
-void ForgetPass() { bound = Bound(); pass_open = false; dirty = DirtyAll; gl.dirty_units = ~0ull; }
+static uint64_t pass_draws = 0;
+void ForgetPass() { bound = Bound(); pass_open = false; dirty = DirtyAll; }
 bool InPass() { return pass_open; }
 
 void EndPass() {
@@ -54,6 +56,10 @@ void EndPass() {
     EndQueriesInPass();
     vkCmdEndRendering(MainInPass());
     pass_open = false;
+    if (Stamping()) {
+        std::string formats; for (uint32_t i = 0; i < target.count; ++i) formats += target.colors[i] ? " "+std::to_string(int(target.colors[i]->format))+(target.colors[i]->usage & VK_IMAGE_USAGE_STORAGE_BIT ? "s" : "") : std::string(" -");
+        Stamp("PASS %ux%u x%u colours%s depth %d draws %u last program %u",target.width,target.height,unsigned(target.samples),formats.c_str(),target.depth ? int(target.depth->format) : 0,unsigned(counts.draws-pass_draws),gl.program ? gl.program->name : 0);
+    }
 }
 
 static VkImageLayout ReadOnlyDepth(const Image* image) {
@@ -66,7 +72,7 @@ static void OpenPass() {
     for (uint32_t i = 0; i < target.count; ++i) {
         colors[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}; Image* const image = target.colors[i]; if (!image) continue;
         const bool cleared = (clears.colors>>i & 1u) != 0,empty = image->layout == VK_IMAGE_LAYOUT_UNDEFINED;
-        Use(image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        UseTarget(image,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,target.levels[i],target.layers[i]);
         colors[i].imageView = target.views[i].view; colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         colors[i].loadOp = cleared ? VK_ATTACHMENT_LOAD_OP_CLEAR : empty ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD; colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (cleared) colors[i].clearValue.color = clears.values[i];
@@ -77,7 +83,7 @@ static void OpenPass() {
         const VkImageLayout layout = depth_read_only ? ReadOnlyDepth(target.depth) : target.depth->aspects & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         if (depth_read_only) Use(target.depth,layout,DepthStages|ReadingStages,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_SHADER_SAMPLED_READ_BIT|
             (target.stencil ? VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0));
-        else Use(target.depth,layout,DepthStages,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        else UseTarget(target.depth,layout,DepthStages,VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,target.levels[MaxColors],target.layers[MaxColors]);
         depth.imageView = target.depth_view.view; depth.imageLayout = layout; depth.storeOp = depth_read_only ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
         depth.loadOp = clears.depth ? VK_ATTACHMENT_LOAD_OP_CLEAR : empty ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD; depth.clearValue.depthStencil.depth = clears.depth_value;
         stencil = depth; stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE; stencil.loadOp = clears.stencil ? VK_ATTACHMENT_LOAD_OP_CLEAR : empty ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD; stencil.clearValue.depthStencil.stencil = clears.stencil_value;
@@ -87,7 +93,7 @@ static void OpenPass() {
     info.colorAttachmentCount = target.count; info.pColorAttachments = colors;
     if (target.depth) { info.pDepthAttachment = &depth; if (target.depth->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) info.pStencilAttachment = &stencil; }
     vkCmdBeginRendering(MainInPass(),&info);
-    pass_open = true; ++counts.passes; clears = Clears();
+    pass_open = true; ++counts.passes; clears = Clears(); pass_draws = counts.draws;
     BeginQueriesInPass();
 }
 
@@ -103,18 +109,18 @@ static bool ResolveTarget() {
         const GLenum named = framebuffer.draw_buffers[i]; if (named == GL_NONE) continue;
         const uint32_t from = window ? 0 : named-GL_COLOR_ATTACHMENT0; if (from >= MaxColors) { Unsupported("draw buffer %x",named); continue; }
         const Attachment& attachment = framebuffer.colors[from]; Image* const image = ImageOf(attachment,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT); if (!image) continue;
-        now.colors[i] = image; now.count = i+1; fit(image,attachment.level);
+        now.colors[i] = image; now.levels[i] = attachment.level; now.layers[i] = attachment.layer; now.count = i+1; fit(image,attachment.level);
         now.views[i] = ViewOf(image,VK_IMAGE_VIEW_TYPE_2D,VK_IMAGE_ASPECT_COLOR_BIT,uint32_t(attachment.level),1,uint32_t(attachment.layer),1);
     }
     if (Image* const image = ImageOf(framebuffer.depth,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-        now.depth = image; fit(image,framebuffer.depth.level); now.depth_view = ViewOf(image,VK_IMAGE_VIEW_TYPE_2D,image->aspects,uint32_t(framebuffer.depth.level),1,uint32_t(framebuffer.depth.layer),1);
+        now.depth = image; now.levels[MaxColors] = framebuffer.depth.level; now.layers[MaxColors] = framebuffer.depth.layer; fit(image,framebuffer.depth.level); now.depth_view = ViewOf(image,VK_IMAGE_VIEW_TYPE_2D,image->aspects,uint32_t(framebuffer.depth.level),1,uint32_t(framebuffer.depth.layer),1);
         now.stencil = (image->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) && (window || framebuffer.stencil.texture || framebuffer.stencil.renderbuffer);
     }
-    dirty &= ~DirtyTarget;
+    dirty &= ~uint32_t(DirtyTarget);
     if (!now.same(target)) {
         FlushClears(); EndPass();
-        const bool formats = true; (void)formats;
-        target = now; depth_read_only = false; dirty |= DirtyPipeline|DirtyViewport|DirtyScissor|DirtyDepth;
+        const auto mark = [](bool held) { for (uint32_t i = 0; i < target.count; ++i) if (target.colors[i]) target.colors[i]->targeted = held; if (target.depth) target.depth->targeted = held; };
+        mark(false); target = now; mark(true); LayoutsMoved(); depth_read_only = false; dirty |= DirtyPipeline|DirtyViewport|DirtyScissor|DirtyDepth;
     }
     return target.any();
 }
@@ -122,7 +128,10 @@ static bool ResolveTarget() {
 void ImageGoing(const Image* image) {
     bool named = target.depth == image; for (uint32_t i = 0; i < target.count; ++i) named = named || target.colors[i] == image;
     if (!named) return;
-    FlushClears(); EndPass(); target = Target(); dirty |= DirtyTarget;
+    FlushClears(); EndPass();
+    for (uint32_t i = 0; i < target.count; ++i) if (target.colors[i]) target.colors[i]->targeted = false;
+    if (target.depth) target.depth->targeted = false;
+    target = Target(); dirty |= DirtyTarget;
 }
 
 // ---- clearing ----------------------------------------------------------------------------------------------------------
@@ -218,7 +227,20 @@ static VkFormat AttributeFormat(const Attribute& attribute) {
     return VK_FORMAT_UNDEFINED;
 }
 
-struct PipelineParts { VkShaderModule vertex,fragment,compute; VkPipelineLayout layout; };
+struct PipelineParts { VkShaderModule vertex,fragment,compute; VkPipelineLayout layout; GLuint program; };
+
+static void TellShader(VkPipeline pipeline,GLuint program,int samples) {   // -vulkan-shader-info: what the driver made of it
+    for (VkShaderStageFlagBits stage : {VK_SHADER_STAGE_FRAGMENT_BIT,VK_SHADER_STAGE_COMPUTE_BIT}) {
+        VkShaderStatisticsInfoAMD info = {}; size_t bytes = sizeof(info);
+        if (vkGetShaderInfoAMD(dev.device,pipeline,stage,VK_SHADER_INFO_TYPE_STATISTICS_AMD,&bytes,&info) != VK_SUCCESS) continue;
+        Log("program %u x%d stage %x: vector registers %u scalar %u, scratch %u",program,samples,stage,info.resourceUsage.numUsedVgprs,info.resourceUsage.numUsedSgprs,unsigned(info.resourceUsage.scratchMemUsageInBytes));
+        static const int wanted = atoi(GameArgs[FindArg("-vulkan-shader-info")+1]);
+        if (int(program) != wanted) continue;
+        vkGetShaderInfoAMD(dev.device,pipeline,stage,VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD,&bytes,nullptr); std::vector<char> text(bytes);
+        vkGetShaderInfoAMD(dev.device,pipeline,stage,VK_SHADER_INFO_TYPE_DISASSEMBLY_AMD,&bytes,text.data());
+        if (FILE* file = std::fopen(("shader-"+std::to_string(program)+".txt").c_str(),"wb")) { std::fwrite(text.data(),1,bytes,file); std::fclose(file); }
+    }
+}
 
 static VkPipeline MakePipeline(const PipelineParts& parts,const PipelineKey& key) {
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -270,6 +292,7 @@ static VkPipeline MakePipeline(const PipelineParts& parts,const PipelineKey& key
     info.pVertexInputState = &vertex; info.pInputAssemblyState = &assembly; info.pViewportState = &viewport; info.pRasterizationState = &raster; info.pMultisampleState = &samples; info.pDepthStencilState = &depth; info.pColorBlendState = &blend; info.pDynamicState = &dynamic;
     const VkResult result = vkCreateGraphicsPipelines(dev.device,DriverCache(),1,&info,nullptr,&pipeline);
     if (result < 0) { Log("ERROR a pipeline could not be made (%d)",int(result)); return VK_NULL_HANDLE; }
+    if (vkGetShaderInfoAMD) TellShader(pipeline,parts.program,key.samples);
     return pipeline;
 }
 
@@ -287,12 +310,12 @@ static std::shared_future<VkPipeline> StartPipeline(const PipelineParts& parts,c
 }
 // The pipelines this program was drawn with on earlier runs are made now, by other threads, before anything asks for them.
 void PreparePipelines(Program& program) {
-    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline},PipelineKey{}); return; }
+    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name},PipelineKey{}); return; }
     for (const auto& held : RememberedPipelines(program.hash)) {
         PipelineKey key; if (held.size() != sizeof(key)) continue;
         std::memcpy(&key,held.data(),sizeof(key));
         if (key.kind == 0) continue;
-        program.pipelines[HashOf(&key,sizeof(key))] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline},key);
+        program.pipelines[HashOf(&key,sizeof(key))] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name},key);
     }
 }
 void ForgetPipelines(Program& program) {
@@ -311,7 +334,7 @@ static VkPipeline PipelineOf(Program& program,const PipelineKey& key) {
     }
     const double from = Milliseconds();
     std::promise<VkPipeline> made;
-    made.set_value(MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline},key));
+    made.set_value(MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name},key));
     const VkPipeline pipeline = (program.pipelines[hash] = made.get_future().share()).get();
     const double took = Milliseconds()-from; counts.pipeline_ms += took; ++counts.pipelines;
     if (took > 5) AutomatedCaptureLog("vulkan: a pipeline took %.1f ms to make, frame=%d program %u",took,AutomatedCaptureFrameIndex(),program.name);
@@ -321,42 +344,57 @@ static VkPipeline PipelineOf(Program& program,const PipelineKey& key) {
 
 // ---- descriptor sets ---------------------------------------------------------------------------------------------------
 
-struct HeldSet { std::vector<uint64_t> key; VkDescriptorSet set; VkDescriptorPool pool; uint64_t used; };
+struct SetPool { VkDescriptorPool pool; uint32_t live; };
+static std::vector<SetPool> set_pools;
+struct HeldSet { std::vector<uint64_t> key; VkDescriptorSet set; size_t pool; uint64_t used; };
 static std::unordered_map<uint64_t,HeldSet> held_sets;
 static std::unordered_multimap<uint64_t,uint64_t> sets_naming;    // from what a set names to the set
-static std::vector<VkDescriptorPool> set_pools;
+constexpr uint32_t SetsInPool = 1024;
 
-static VkDescriptorSet NewSet(VkDescriptorSetLayout layout,VkDescriptorPool& pool) {
+static VkDescriptorSet NewSet(VkDescriptorSetLayout layout,size_t& pool) {
     VkDescriptorSetAllocateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; info.descriptorSetCount = 1; info.pSetLayouts = &layout;
-    VkDescriptorSet set = VK_NULL_HANDLE;
-    for (size_t p = set_pools.size(); p-- > 0;) { info.descriptorPool = pool = set_pools[p]; if (vkAllocateDescriptorSets(dev.device,&info,&set) == VK_SUCCESS) return set; if (p+3 < set_pools.size()) break; }
-    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2048},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,256},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1024},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,8192},
+    VkDescriptorSet set = VK_NULL_HANDLE; static size_t last = 0;
+    for (size_t tried = 0; tried < set_pools.size(); ++tried) {
+        pool = (last+tried)%set_pools.size(); if (set_pools[pool].live >= SetsInPool) continue;
+        info.descriptorPool = set_pools[pool].pool;
+        if (vkAllocateDescriptorSets(dev.device,&info,&set) == VK_SUCCESS) { last = pool; ++set_pools[pool].live; return set; }
+    }
+    const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,2048},{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,256},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1024},{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,12288},
         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,4096},{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,512}};
-    VkDescriptorPoolCreateInfo create = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; create.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; create.maxSets = 1024; create.poolSizeCount = 6; create.pPoolSizes = sizes;
-    Check(vkCreateDescriptorPool(dev.device,&create,nullptr,&pool),"making a descriptor pool"); set_pools.push_back(pool); info.descriptorPool = pool;
+    VkDescriptorPoolCreateInfo create = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO}; create.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; create.maxSets = SetsInPool; create.poolSizeCount = 6; create.pPoolSizes = sizes;
+    SetPool made = {VK_NULL_HANDLE,1}; Check(vkCreateDescriptorPool(dev.device,&create,nullptr,&made.pool),"making a descriptor pool"); info.descriptorPool = made.pool;
     Check(vkAllocateDescriptorSets(dev.device,&info,&set),"making a descriptor set");
+    pool = last = set_pools.size(); set_pools.push_back(made);
     return set;
 }
-static void FreeSet(const HeldSet& held) { const VkDescriptorSet set = held.set; const VkDescriptorPool pool = held.pool; AfterCurrent([set,pool] { vkFreeDescriptorSets(dev.device,pool,1,&set); }); }
+static void FreeSet(const HeldSet& held) {
+    const VkDescriptorSet set = held.set; const size_t pool = held.pool;
+    AfterCurrent([set,pool] { if (pool < set_pools.size()) { vkFreeDescriptorSets(dev.device,set_pools[pool].pool,1,&set); --set_pools[pool].live; } });
+}
 void ForgetSets(uint64_t id) {
     const auto range = sets_naming.equal_range(id); if (range.first == range.second) return;
     for (auto one = range.first; one != range.second; ++one) { const auto held = held_sets.find(one->second); if (held != held_sets.end()) { FreeSet(held->second); held_sets.erase(held); } }
     sets_naming.erase(range.first,range.second);
-    dirty |= DirtyTextures|DirtyUniforms; gl.dirty_units = ~0ull;
+    dirty |= DirtyUniforms; TexturesMoved(); BuffersMoved();
 }
-static void TidySets() {   // those not used for some thousands of frames' work
-    static uint64_t last = 0; if (CurrentSerial() < last+512 || held_sets.size() < 4096) return;
+void TidySets() {   // those not used for a thousand frames or so, when there are many
+    static uint64_t last = 0; if (CurrentSerial() < last+256 || held_sets.size() < 8192) return;
     last = CurrentSerial();
-    for (auto one = held_sets.begin(); one != held_sets.end();) if (one->second.used+2048 < last) { FreeSet(one->second); one = held_sets.erase(one); } else ++one;
+    for (auto one = held_sets.begin(); one != held_sets.end();) if (one->second.used+1024 < last) { FreeSet(one->second); one = held_sets.erase(one); } else ++one;
+    for (auto one = sets_naming.begin(); one != sets_naming.end();) if (!held_sets.count(one->second)) one = sets_naming.erase(one); else ++one;
+    TexturesMoved(); BuffersMoved(); dirty |= DirtyUniforms;
+    for (auto& program : programs.held) if (program) for (auto& found : program->found) found = Program::Found();
 }
 
 struct SetWrite { VkDescriptorType type; VkDescriptorImageInfo image; VkDescriptorBufferInfo buffer; VkBufferView view; };
 
 // The set that names just this, kept from before or made now.
-static VkDescriptorSet SetFor(const std::vector<uint64_t>& key,VkDescriptorSetLayout layout,const std::vector<SetWrite>& writes,const std::vector<uint32_t>& bindings) {
-    uint64_t hash = HashOf(key.data(),key.size()*8);
-    for (;; ++hash) {
-        const auto known = held_sets.find(hash); if (known == held_sets.end()) break;
+static uint64_t PartOf(size_t place,uint64_t value) { value = (value^place*0x9e3779b97f4a7c15ull)*0x9fb21c651e98df25ull; value ^= value>>32; return value*0xd6e8feb86659fd93ull; }
+static uint64_t KeyHash(const std::vector<uint64_t>& key) { uint64_t hash = 0; for (size_t i = 0; i < key.size(); ++i) hash += PartOf(i,key[i]); return hash; }   // a part changed is a part taken off and one put on
+static VkDescriptorSet SetFor(const std::vector<uint64_t>& key,uint64_t& hash,VkDescriptorSetLayout layout,const std::vector<SetWrite>& writes,const std::vector<uint32_t>& bindings) {
+    hash = KeyHash(key); uint64_t made_at = hash;
+    for (uint64_t at = hash;; ++at) {
+        const auto known = held_sets.find(at); if (known == held_sets.end()) { made_at = at; break; }
         if (known->second.key == key) { known->second.used = CurrentSerial(); return known->second.set; }
     }
     HeldSet held; held.key = key; held.used = CurrentSerial(); held.set = NewSet(layout,held.pool); ++counts.sets;
@@ -366,8 +404,8 @@ static VkDescriptorSet SetFor(const std::vector<uint64_t>& key,VkDescriptorSetLa
         descriptors[i].pImageInfo = &writes[i].image; descriptors[i].pBufferInfo = &writes[i].buffer; descriptors[i].pTexelBufferView = &writes[i].view;
     }
     vkUpdateDescriptorSets(dev.device,uint32_t(descriptors.size()),descriptors.data(),0,nullptr);
-    for (size_t i = 1; i < key.size(); ++i) if (key[i] && !(key[i]>>63)) sets_naming.emplace(key[i],hash);
-    const VkDescriptorSet set = held.set; held_sets.emplace(hash,std::move(held));
+    for (size_t i = 1; i < key.size(); ++i) if (key[i] && !(key[i]>>63)) sets_naming.emplace(key[i],made_at);
+    const VkDescriptorSet set = held.set; held_sets.emplace(made_at,std::move(held));
     return set;
 }
 constexpr uint64_t Plain = 1ull<<63;              // marks the parts of a key that are not names
@@ -391,89 +429,134 @@ static Image* StandIn(const Resource& resource) {
     return image;
 }
 
-static VkPipelineStageFlags2 StagesOf(const Program& program) { return program.compute ? VkPipelineStageFlags2(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) : ReadingStages; }
 
-// Looks up what the program's textures, images and storage buffers are now, asks for the barriers they need, and finds the set
-// that names them. Images are looked at again whenever any has changed its layout.
+// Finds the sets that name what the program's textures, images and buffers are now, and asks for the barriers they need. The
+// work is done again only when something they are made from has changed, or a new submission has begun.
 static std::vector<uint64_t> scratch_key; static std::vector<SetWrite> scratch_writes; static std::vector<uint32_t> scratch_bindings;
 
-static void ResolveTextures(Program& program) {
-    if (program.textures_set.empty()) { program.textures = VK_NULL_HANDLE; return; }
+static Texture* TextureAt(const Unit& unit,GLenum target) { return target == GL_TEXTURE_2D ? unit.tex_2d : target == GL_TEXTURE_2D_ARRAY ? unit.tex_array : target == GL_TEXTURE_3D ? unit.tex_3d : unit.tex_ms; }
+
+static void Keep(Program& program,int which) {
+    auto& found = program.found[which];
+    if (!found.set || found.key != scratch_key) { found.set = SetFor(scratch_key,found.hash,program.layouts.sets[which],scratch_writes,scratch_bindings); found.key = scratch_key; }
+    found.moment = moments.now; found.layouts = moments.layouts; found.serial = CurrentSerial();
+}
+static bool Stands(const Program& program,int which,uint64_t changed) {
+    const auto& found = program.found[which];
+    if (!found.set || found.serial != CurrentSerial() || changed > found.moment) return false;
+    for (uint64_t units = program.units[which]; units; units &= units-1) { unsigned long unit; _BitScanForward64(&unit,units); if (moments.units[unit] > found.moment) return false; }
+    return true;
+}
+
+static void See(Texture& texture,Image* image) {
+    const uint32_t base = std::min(uint32_t(std::max(0,texture.base_level)),image->levels-1),levels = uint32_t(std::max(1,std::min(texture.max_level,int(image->levels)-1)-int(base)+1));
+    const VkImageViewType view = texture.target == GL_TEXTURE_3D ? VK_IMAGE_VIEW_TYPE_3D : texture.target == GL_TEXTURE_2D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+    texture.seen_depth = (image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0; const char kind = FormatOf(image->format)->kind; texture.seen_whole = kind == 'U' || kind == 'i';
+    texture.seen = ViewOf(image,view,texture.seen_depth ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT),base,levels,0,view == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? image->layers : 1);
+    texture.seen_version = texture.version;
+}
+
+// From one draw to the next most often one or two textures are bound anew, and all the rest stands: then only those are looked at.
+static bool StepTextures(Program& program) {
+    auto& found = program.found[SetTextures]; const uint64_t serial = CurrentSerial();
+    if (!found.set || found.serial != serial || found.layouts != moments.layouts || moments.textures > found.moment) return false;
+    const auto& members = program.members[SetTextures]; auto& key = scratch_key; key = found.key; uint64_t hash = found.hash;
+    for (size_t i = 0; i < members.size(); ++i) {
+        const Resource& resource = program.resources[members[i]]; if (moments.units[resource.unit] <= found.moment) continue;
+        const Unit& unit = gl.units[resource.unit]; Texture* const texture = TextureAt(unit,resource.target); if (!texture || resource.shadow || resource.integer) return false;
+        Image* const image = texture->image; if (!image || texture->seen_version != texture->version || image->targeted || texture->seen_whole || !ReadyFor(image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,resource.waits)) return false;
+        uint64_t sampler = 0; SamplerOf(unit.sampler ? unit.sampler->state : texture->sampler,sampler); image->used = image->used_in_main = serial;
+        const uint64_t parts[2] = {texture->seen.id,sampler|uint64_t(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)<<32|Plain};
+        for (size_t p = 0; p < 2; ++p) if (key[1+2*i+p] != parts[p]) { hash += PartOf(1+2*i+p,parts[p])-PartOf(1+2*i+p,key[1+2*i+p]); key[1+2*i+p] = parts[p]; }
+    }
+    if (hash != found.hash) {
+        const auto known = held_sets.find(hash); if (known == held_sets.end() || known->second.key != key) return false;
+        known->second.used = serial; found.set = known->second.set; found.key.swap(key); found.hash = hash;
+    }
+    found.moment = moments.now;
+    return true;
+}
+
+static void FindTextures(Program& program) {
+    const auto& members = program.members[SetTextures]; if (members.empty()) return;
+    if (program.found[SetTextures].layouts == moments.layouts && Stands(program,SetTextures,moments.textures)) return;
+    if (StepTextures(program)) return;
     auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
-    key.push_back(program.layouts.id|Plain); bool wants_read_only = false;
-    for (const uint32_t r : program.textures_set) {
-        const Resource& resource = program.resources[r]; SetWrite write = {}; bindings.push_back(resource.binding);
-        switch (resource.kind) {
-        case Kind::Sampler: {
-            Unit& unit = gl.units[resource.unit];
-            Texture* const texture = resource.target == GL_TEXTURE_2D ? unit.tex_2d : resource.target == GL_TEXTURE_2D_ARRAY ? unit.tex_array : resource.target == GL_TEXTURE_3D ? unit.tex_3d : unit.tex_ms;
-            Image* image = texture ? ImageOf(*texture,VK_IMAGE_USAGE_SAMPLED_BIT) : nullptr;
-            const bool whole = image && (FormatOf(image->format)->kind == 'U' || FormatOf(image->format)->kind == 'i');
-            if (image && (whole != resource.integer || (resource.shadow && !(image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT)))) image = nullptr;
-            uint32_t base = 0,levels = 1;
-            static SamplerState plain; SamplerState* sampler = unit.sampler ? &unit.sampler->state : texture && image ? &texture->sampler : &plain;
-            if (image) { base = std::min(uint32_t(std::max(0,texture->base_level)),image->levels-1); levels = std::max(1,std::min(texture->max_level,int(image->levels)-1)-int(base)+1); }
-            else image = StandIn(resource);
-            if (resource.shadow && sampler->compare_mode != GL_COMPARE_REF_TO_TEXTURE) { static SamplerState compares; compares.compare_mode = GL_COMPARE_REF_TO_TEXTURE; compares.min_filter = compares.mag_filter = GL_NEAREST; sampler = &compares; }
-            if (resource.integer && (sampler->mag_filter == GL_LINEAR || sampler->min_filter != GL_NEAREST)) { static SamplerState nearest; nearest.min_filter = nearest.mag_filter = GL_NEAREST; sampler = &nearest; }
-            const VkImageAspectFlags aspect = image->aspects & VK_IMAGE_ASPECT_DEPTH_BIT ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT);
-            const ViewRef view = ViewOf(image,resource.view,aspect,base,levels,0,resource.view == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? image->layers : 1);
-            VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            if (!program.compute && image == target.depth) {
+    key.push_back(program.layouts.id<<2|SetTextures|Plain); const uint64_t serial = CurrentSerial();
+    static SamplerState plain,compares,nearest; compares.compare_mode = GL_COMPARE_REF_TO_TEXTURE; compares.min_filter = compares.mag_filter = nearest.min_filter = nearest.mag_filter = GL_NEAREST;
+    for (const uint32_t r : members) {
+        const Resource& resource = program.resources[r]; bindings.push_back(resource.binding);
+        Unit& unit = gl.units[resource.unit]; ViewRef view; VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Texture* const texture = TextureAt(unit,resource.target);
+        Image* image = texture ? texture->image : nullptr;
+        if (texture && (!image || texture->seen_version != texture->version)) { image = ImageOf(*texture,VK_IMAGE_USAGE_SAMPLED_BIT); if (image) See(*texture,image); }
+        if (image && (texture->seen_whole != resource.integer || (resource.shadow && !texture->seen_depth))) image = nullptr;
+        SamplerState* sampler = unit.sampler ? &unit.sampler->state : image ? &texture->sampler : &plain;
+        if (image) view = texture->seen;
+        else {
+            image = StandIn(resource);
+            view = ViewOf(image,resource.view,image->aspects,0,1,0,1);
+        }
+        if (resource.shadow && sampler->compare_mode != GL_COMPARE_REF_TO_TEXTURE) sampler = &compares;
+        if (resource.integer && (sampler->mag_filter == GL_LINEAR || sampler->min_filter != GL_NEAREST)) sampler = &nearest;
+        if (image->targeted && !program.compute) {
+            if (image == target.depth) {
                 // Read while it is drawn against: the pass must hold it so that both may be done.
-                wants_read_only = true; layout = ReadOnlyDepth(image);
-                if (!depth_read_only) { EndPass(); depth_read_only = true; }
+                layout = ReadOnlyDepth(image);
+                if (!depth_read_only) { FlushClears(); EndPass(); depth_read_only = true; }
                 if (gl.depth_test && gl.depth_mask) Unsupported("reading a depth image while it is written");
-            } else {
-                for (uint32_t c = 0; !program.compute && c < target.count; ++c) if (target.colors[c] == image) Unsupported("reading an image while it is drawn into (%ux%u, \"%s\")",image->width,image->height,resource.name.c_str());
-                Use(image,layout,StagesOf(program),VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-            }
-            image->used = image->used_in_main = CurrentSerial();
-            uint64_t sampler_id = 0;
-            write.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.image = {SamplerOf(*sampler,sampler_id),view.view,layout};
-            key.push_back(view.id); key.push_back(sampler_id|uint64_t(layout)<<32|Plain);
-            break; }
-        case Kind::Texel: {
+            } else { Unsupported("reading an image while it is drawn into (%ux%u, \"%s\")",image->width,image->height,resource.name.c_str()); Use(image,layout,resource.waits,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT); }
+        } else if (!ReadyFor(image,layout,resource.waits)) Use(image,layout,resource.waits,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        image->used = image->used_in_main = serial;
+        SetWrite write = {}; uint64_t sampler_id = 0; write.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.image = {SamplerOf(*sampler,sampler_id),view.view,layout}; writes.push_back(write);
+        key.push_back(view.id); key.push_back(sampler_id|uint64_t(layout)<<32|Plain);
+    }
+    Keep(program,SetTextures);
+}
+
+static void FindBuffers(Program& program) {
+    const auto& members = program.members[SetBuffers]; if (members.empty()) return;
+    if (!program.compute && !program.stores && Stands(program,SetBuffers,moments.buffers)) return;
+    auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
+    key.push_back(program.layouts.id<<2|SetBuffers|Plain);
+    for (const uint32_t r : members) {
+        const Resource& resource = program.resources[r]; SetWrite write = {};
+        if (resource.kind == Kind::Texel) {
             Texture* const texture = gl.units[resource.unit].tex_buffer; Buffer* const buffer = texture ? texture->buffer : nullptr; uint64_t id = 0;
-            Backing* backing = buffer && buffer->size ? BackingOf(*buffer) : zeros;
-            const FormatInfo* format = FormatOf(texture ? texture->buffer_format : VK_FORMAT_UNDEFINED); VkFormat as = texture ? texture->buffer_format : VK_FORMAT_UNDEFINED;
+            if (buffer) buffer->read_as |= Buffer::InSets; Backing* backing = buffer && buffer->size ? BackingOf(*buffer) : zeros; VkFormat as = texture ? texture->buffer_format : VK_FORMAT_UNDEFINED;
             if (backing == zeros || as == VK_FORMAT_UNDEFINED) as = resource.integer ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
-            const VkDeviceSize texel = as == VK_FORMAT_R32G32B32_SFLOAT ? 12 : FormatOf(as) ? FormatOf(as)->bytes : 16; (void)format;
-            const VkDeviceSize range = backing == zeros ? 256 : std::min<VkDeviceSize>(VkDeviceSize(buffer->size)/texel,dev.properties.limits.maxTexelBufferElements)*texel;
+            const VkDeviceSize texel = as == VK_FORMAT_R32G32B32_SFLOAT ? 12 : FormatOf(as) ? FormatOf(as)->bytes : 16;
+            // All of the memory, whatever part of it holds something now: the view serves again when the length has changed.
+            const VkDeviceSize range = std::min<VkDeviceSize>(backing->size/texel,dev.properties.limits.maxTexelBufferElements)*texel;
             TouchBacking(backing,true);
-            write.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; write.view = TexelView(backing,as,0,std::max(range,texel),id);
+            write.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; write.view = TexelView(backing,as,0,range,id);
             key.push_back(id);
-            break; }
-        case Kind::Image: {
+        } else if (resource.kind == Kind::Image) {
             const ImageUnit& unit = gl.images[resource.unit < int(MaxImageUnits) ? resource.unit : 0];
             Image* const image = unit.texture ? ImageOf(*unit.texture,VK_IMAGE_USAGE_STORAGE_BIT) : nullptr;
-            if (!image) { Unsupported("no image at unit %d for \"%s\"",resource.unit,resource.name.c_str()); key.push_back(Plain); write.type = VK_DESCRIPTOR_TYPE_MAX_ENUM; break; }
+            if (!image) { Unsupported("no image at unit %d for \"%s\"",resource.unit,resource.name.c_str()); key.push_back(Plain); continue; }
             const ViewRef view = ViewOf(image,resource.view,VK_IMAGE_ASPECT_COLOR_BIT,uint32_t(unit.level),1,unit.layered || image->type == VK_IMAGE_TYPE_3D ? 0 : uint32_t(unit.layer),resource.view == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? image->layers : 1);
-            Use(image,VK_IMAGE_LAYOUT_GENERAL,StagesOf(program),VK_ACCESS_2_SHADER_STORAGE_READ_BIT|(resource.written ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0));
+            UseStorage(image,resource.waits,resource.written);
             write.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; write.image = {VK_NULL_HANDLE,view.view,VK_IMAGE_LAYOUT_GENERAL};
             key.push_back(view.id);
-            break; }
-        case Kind::Storage: case Kind::Uniform: {
+        } else {
             const bool storage = resource.kind == Kind::Storage;
-            const Range& range = storage ? gl.storage[resource.unit < int(MaxStorageBindings) ? resource.unit : 0] : gl.uniforms[resource.unit];
+            Range& range = storage ? gl.storage[resource.unit < int(MaxStorageBindings) ? resource.unit : 0] : gl.uniforms[resource.unit];
+            range.in_sets = true; if (range.buffer) range.buffer->read_as |= Buffer::InSets;
             Backing* const backing = range.buffer ? BackingOf(*range.buffer) : zeros; TouchBacking(backing,true); if (storage && resource.written) backing->written_by_card = true;
             const VkDeviceSize size = !range.buffer ? zeros->size : range.size ? VkDeviceSize(range.size) : VkDeviceSize(std::max<GLsizeiptr>(range.buffer->size-range.offset,16));
             write.type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.buffer = {backing->buffer,VkDeviceSize(range.offset),(size+3)/4*4};
             key.push_back(backing->id); key.push_back((uint64_t(range.offset)<<32^uint64_t(size))|Plain);
-            break; }
         }
-        writes.push_back(write);
+        writes.push_back(write); bindings.push_back(resource.binding);
     }
-    if (!program.compute && depth_read_only && !wants_read_only && gl.depth_test && gl.depth_mask) { EndPass(); depth_read_only = false; }
-    for (size_t i = 0; i < writes.size();) if (writes[i].type == VK_DESCRIPTOR_TYPE_MAX_ENUM) { writes.erase(writes.begin()+i); bindings.erase(bindings.begin()+i); } else ++i;
-    program.textures = SetFor(key,program.layouts.sets[1],writes,bindings);
-    program.set_state = layout_epoch;
+    Keep(program,SetBuffers);
 }
 
-static void ResolveUniforms(Program& program,uint32_t* offsets) {
-    if (program.uniforms_set.empty()) return;
+static void FindUniforms(Program& program,uint32_t* offsets) {
+    const auto& members = program.members[SetUniforms]; if (members.empty()) return;
     Backing* backings[MaxDynamicUniforms]; VkDeviceSize ranges[MaxDynamicUniforms]; size_t n = 0;
-    for (const uint32_t r : program.uniforms_set) {
+    for (const uint32_t r : members) {
         const Resource& resource = program.resources[r]; Backing* backing; VkDeviceSize offset,bytes = resource.bytes;
         if (resource.loose >= 0) {
             const int s = resource.loose;
@@ -483,7 +566,7 @@ static void ResolveUniforms(Program& program,uint32_t* offsets) {
             }
             backing = program.loose_backing[s]; offset = program.loose_offset[s];
         } else {
-            Range& range = gl.uniforms[resource.unit]; Buffer* const buffer = range.buffer;
+            Range& range = gl.uniforms[resource.unit]; Buffer* const buffer = range.buffer; if (buffer) buffer->read_as |= Buffer::AsUniforms;
             if (!buffer || range.offset >= buffer->size) { backing = zeros; offset = 0; bytes = std::min(bytes,zeros->size); TouchBacking(zeros,true); }
             else if (buffer->shadowed) {
                 if (range.pushed_version != buffer->version || range.pushed_serial != CurrentSerial()) {
@@ -496,30 +579,34 @@ static void ResolveUniforms(Program& program,uint32_t* offsets) {
         }
         backings[n] = backing; ranges[n] = bytes; offsets[n++] = uint32_t(offset);
     }
-    bool same = program.uniform_set && program.uniform_key.size() == 1+2*n;
-    for (size_t i = 0; same && i < n; ++i) same = program.uniform_key[1+2*i] == backings[i]->id && program.uniform_key[2+2*i] == (ranges[i]|Plain);
+    auto& found = program.found[SetUniforms];
+    bool same = found.set && found.key.size() == 1+2*n;
+    for (size_t i = 0; same && i < n; ++i) same = found.key[1+2*i] == backings[i]->id && found.key[2+2*i] == (ranges[i]|Plain);
     if (same) return;
     auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
-    key.push_back((program.layouts.id<<1|1)|Plain);
+    key.push_back(program.layouts.id<<2|SetUniforms|Plain);
     for (size_t i = 0; i < n; ++i) {
-        SetWrite write = {}; write.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; write.buffer = {backings[i]->buffer,0,ranges[i]}; writes.push_back(write); bindings.push_back(program.resources[program.uniforms_set[i]].binding);
+        SetWrite write = {}; write.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; write.buffer = {backings[i]->buffer,0,ranges[i]}; writes.push_back(write); bindings.push_back(program.resources[members[i]].binding);
         key.push_back(backings[i]->id); key.push_back(ranges[i]|Plain);
     }
-    program.uniform_set = SetFor(key,program.layouts.sets[0],writes,bindings); program.uniform_key = key;
+    Keep(program,SetUniforms);
 }
 
 static void BindSets(Program& program,VkPipelineBindPoint point) {
     const VkCommandBuffer commands = MainInPass();
-    uint32_t offsets[MaxDynamicUniforms]; const uint32_t n = uint32_t(program.uniforms_set.size());
+    uint32_t offsets[MaxDynamicUniforms]; const uint32_t n = uint32_t(program.members[SetUniforms].size());
     const bool moved = bound.layout != program.layouts.pipeline;
     if (n && (moved || (dirty & DirtyUniforms))) {
-        ResolveUniforms(program,offsets);
-        if (moved || bound.sets[0] != program.uniform_set || bound.offset_count != n || std::memcmp(bound.offsets,offsets,n*4)) {
-            vkCmdBindDescriptorSets(commands,point,program.layouts.pipeline,0,1,&program.uniform_set,n,offsets);
-            bound.sets[0] = program.uniform_set; bound.offset_count = n; std::memcpy(bound.offsets,offsets,n*4);
+        FindUniforms(program,offsets); const VkDescriptorSet set = program.found[SetUniforms].set;
+        if (moved || bound.sets[0] != set || bound.offset_count != n || std::memcmp(bound.offsets,offsets,n*4)) {
+            vkCmdBindDescriptorSets(commands,point,program.layouts.pipeline,SetUniforms,1,&set,n,offsets);
+            bound.sets[0] = set; bound.offset_count = n; std::memcpy(bound.offsets,offsets,n*4);
         }
     }
-    if (program.textures && (moved || bound.sets[1] != program.textures)) { vkCmdBindDescriptorSets(commands,point,program.layouts.pipeline,1,1,&program.textures,0,nullptr); bound.sets[1] = program.textures; }
+    for (uint32_t s : {SetBuffers,SetTextures}) {
+        const VkDescriptorSet set = program.members[s].empty() ? VkDescriptorSet(VK_NULL_HANDLE) : program.found[s].set;
+        if (set && (moved || bound.sets[s] != set)) { vkCmdBindDescriptorSets(commands,point,program.layouts.pipeline,s,1,&set,0,nullptr); bound.sets[s] = set; }
+    }
     bound.layout = program.layouts.pipeline;
     dirty &= ~DirtyUniforms;
 }
@@ -586,13 +673,10 @@ static bool Ready(GLenum mode) {
     case GL_TRIANGLE_FAN: kind = 2; topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN; break;
     default: Unsupported("drawing of kind %x",mode); return false;
     }
-    if (depth_read_only && gl.depth_test && gl.depth_mask && !(dirty & DirtyTextures) && program == current_program) { dirty |= DirtyTextures; }
-    if ((dirty & DirtyTextures) || program->set_state != layout_epoch || program != current_program) {
-        ResolveTextures(*program);
-        // Barriers asked for by one texture do not disturb another's; but making images may have moved the target itself.
-        if ((dirty & DirtyTarget) && !ResolveTarget()) return false;
-        dirty &= ~DirtyTextures; gl.dirty_units = 0;
-    } else if (depth_read_only && gl.depth_test && gl.depth_mask) { EndPass(); depth_read_only = false; }
+    // Barriers asked for by one texture do not disturb another's; but making images may have moved the target itself.
+    FindBuffers(*program); FindTextures(*program);
+    if ((dirty & DirtyTarget) && !ResolveTarget()) return false;
+    if (depth_read_only && gl.depth_test && gl.depth_mask) { EndPass(); depth_read_only = false; }
     if (BarriersWaiting()) EndPass();
     OpenPass();
     const VkCommandBuffer commands = MainInPass();
@@ -607,6 +691,7 @@ static bool Ready(GLenum mode) {
     if (dirty & DirtyVertex) {
         VkBuffer buffers_now[MaxAttributes]; VkDeviceSize offsets[MaxAttributes]; const uint32_t count = current_key.binding_count;
         for (uint32_t b = 0; b < count; ++b) {
+            if (vertex_sources[b].buffer) vertex_sources[b].buffer->read_as |= Buffer::AsVertices;
             Backing* const backing = vertex_sources[b].buffer ? BackingOf(*vertex_sources[b].buffer) : constants; TouchBacking(backing,true);
             buffers_now[b] = backing->buffer; offsets[b] = VkDeviceSize(vertex_sources[b].buffer ? vertex_sources[b].base : 0);
         }
@@ -663,18 +748,23 @@ static void GLAD_API_PTR DispatchCompute(GLuint x,GLuint y,GLuint z) {
     Program* const program = gl.program; if (!program || !program->linked || !program->compute) { RaiseError(GL_INVALID_OPERATION); return; }
     if (!x || !y || !z) return;
     FlushClears(); EndPass();
-    ResolveTextures(*program); FlushBarriers();
+    FindBuffers(*program); FindTextures(*program); FlushBarriers();
     const VkCommandBuffer commands = Main(); const VkPipeline pipeline = program->pipelines[0].get(); if (!pipeline) return;
     vkCmdBindPipeline(commands,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
-    uint32_t offsets[MaxDynamicUniforms]; const uint32_t n = uint32_t(program->uniforms_set.size());
-    if (n) { ResolveUniforms(*program,offsets); vkCmdBindDescriptorSets(commands,VK_PIPELINE_BIND_POINT_COMPUTE,program->layouts.pipeline,0,1,&program->uniform_set,n,offsets); }
-    if (program->textures) vkCmdBindDescriptorSets(commands,VK_PIPELINE_BIND_POINT_COMPUTE,program->layouts.pipeline,1,1,&program->textures,0,nullptr);
+    uint32_t offsets[MaxDynamicUniforms]; const uint32_t n = uint32_t(program->members[SetUniforms].size());
+    if (n) { FindUniforms(*program,offsets); vkCmdBindDescriptorSets(commands,VK_PIPELINE_BIND_POINT_COMPUTE,program->layouts.pipeline,SetUniforms,1,&program->found[SetUniforms].set,n,offsets); }
+    for (uint32_t s : {SetBuffers,SetTextures}) if (program->found[s].set) vkCmdBindDescriptorSets(commands,VK_PIPELINE_BIND_POINT_COMPUTE,program->layouts.pipeline,s,1,&program->found[s].set,0,nullptr);
     vkCmdDispatch(commands,x,y,z);
-    dirty |= DirtyTextures|DirtyUniforms;
+    Stamp("DISPATCH %ux%ux%u program %u",x,y,z,program->name);
+    dirty |= DirtyUniforms;
 }
 static void GLAD_API_PTR MemoryBarrierBits(GLbitfield bits) {
     if (!bits) return;
-    MemoryBarrierNow(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
+    ++ordered;
+    // What reads by way of an image's layout waits for it there; this is for buffers.
+    const GLbitfield shaders = GL_SHADER_STORAGE_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT|GL_UNIFORM_BARRIER_BIT|GL_SHADER_IMAGE_ACCESS_BARRIER_BIT; const bool only = !(bits & ~shaders);
+    MemoryBarrierNow(ReadingStages,VK_ACCESS_2_SHADER_WRITE_BIT,only ? ReadingStages : VkPipelineStageFlags2(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
+        only ? VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT : VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
 }
 static void GLAD_API_PTR TextureBarrier() {}   // what it promises is kept by the layouts
 
@@ -694,7 +784,7 @@ static void ClearQuad(uint32_t color,const VkClearColorValue& value,uint32_t mas
     gl.depth_test = gl.stencil_test = gl.cull = gl.clip_distance = gl.sample_shading = false; gl.polygon_mode = GL_FILL; gl.viewport[0] = gl.viewport[1] = 0; gl.viewport[2] = GLint(target.width); gl.viewport[3] = GLint(target.height);
     dirty |= DirtyPipeline|DirtyDepth|DirtyRaster|DirtyViewport|DirtyScissor;
     glDrawArrays(GL_TRIANGLES,0,3);
-    glUseProgram(used); Program* const program = gl.program; gl = before; gl.program = program; dirty = DirtyAll & ~uint32_t(DirtyTarget); gl.dirty_units = ~0ull;
+    glUseProgram(used); Program* const program = gl.program; gl = before; gl.program = program; dirty = DirtyAll & ~uint32_t(DirtyTarget); TexturesMoved(); BuffersMoved();
 }
 
 // ---- from one framebuffer to another -----------------------------------------------------------------------------------
@@ -759,8 +849,8 @@ static void GLAD_API_PTR BlitFramebuffer(GLint sx0,GLint sy0,GLint sx1,GLint sy1
         }
     }
     if (mask & GL_DEPTH_BUFFER_BIT) BlitOne(gl.read->depth,gl.draw->depth,source,into,VK_IMAGE_ASPECT_DEPTH_BIT,GL_NEAREST);
+    Stamp("BLIT mask %x %dx%d to %dx%d",mask,sx1-sx0,sy1-sy0,dx1-dx0,dy1-dy0);
     if ((mask & GL_STENCIL_BUFFER_BIT) && (gl.read->stencil.texture || gl.read->stencil.renderbuffer) && (gl.draw->stencil.texture || gl.draw->stencil.renderbuffer)) BlitOne(gl.read->stencil,gl.draw->stencil,source,into,VK_IMAGE_ASPECT_STENCIL_BIT,GL_NEAREST);
-    dirty |= DirtyTextures;
 }
 
 // ---- state -------------------------------------------------------------------------------------------------------------
@@ -927,8 +1017,8 @@ void CloseDraw() {
     for (Image** image : {&nothing[0],&nothing[1],&nothing[2],&nothing_whole,&nothing_deep,&nothing_many}) ReleaseImage(*image);
     ReleaseBacking(zeros); ReleaseBacking(constants);
     held_sets.clear(); sets_naming.clear();
-    for (VkDescriptorPool pool : set_pools) AfterCurrent([pool] { vkDestroyDescriptorPool(dev.device,pool,nullptr); });
-    set_pools.clear(); target = Target(); clears = Clears(); bound = Bound(); pass_open = depth_read_only = false; current_program = nullptr; current_pipeline = VK_NULL_HANDLE; clear_program = 0;
+    AfterCurrent([] { for (const auto& one : set_pools) vkDestroyDescriptorPool(dev.device,one.pool,nullptr); set_pools.clear(); });
+    target = Target(); clears = Clears(); bound = Bound(); pass_open = depth_read_only = false; current_program = nullptr; current_pipeline = VK_NULL_HANDLE; clear_program = 0;
 }
 
 struct ObjectEntry { const char* name; GLADapiproc call; };
@@ -946,7 +1036,6 @@ static const ObjectEntry draw_entries[] = {
 #undef ENTRY
 
 static std::map<std::string,GLADapiproc> table;
-void TidyFrame() { TidySets(); }
 
 }
 

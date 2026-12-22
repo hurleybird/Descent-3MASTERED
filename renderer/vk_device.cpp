@@ -12,6 +12,8 @@
 #include "mono.h"
 #include <algorithm>
 #include <chrono>
+#include <deque>
+#include <mutex>
 #include <cstdarg>
 #include <cstdio>
 #include <set>
@@ -25,8 +27,12 @@ static uint64_t next_id = 1;
 static bool running = false;
 
 uint64_t NewId() { return next_id++; }
-uint64_t layout_epoch = 1;
 uint64_t CurrentSerial() { return dev.submitted+1; }
+static std::atomic<uint64_t> handed{0};           // the last serial the recording thread has given to the queue
+static std::atomic<bool> stale{true};             // the window's images no longer fit it
+static std::atomic<int> trouble{0}; static const char* trouble_with = "";   // what went wrong on that thread
+static void Note(VkResult result,const char* what) { if (result < 0 && !trouble.load()) { trouble_with = what; trouble.store(int(result)); } }
+static void CheckRecording() { if (const int result = trouble.exchange(0)) Check(VkResult(result),trouble_with); }
 
 static double Clock() {
     static const auto start = std::chrono::steady_clock::now();
@@ -35,7 +41,11 @@ static double Clock() {
 
 // ---- reporting ---------------------------------------------------------------------------------------------------------
 
+static const DWORD own_thread = GetCurrentThreadId();
+static std::mutex said_lock; static std::vector<std::string> said_elsewhere;
 static void Say(const char* text) {
+    if (GetCurrentThreadId() != own_thread) { std::lock_guard<std::mutex> hold(said_lock); if (said_elsewhere.size() < 1000) said_elsewhere.push_back(text); return; }
+    if (!said_elsewhere.empty()) { std::vector<std::string> now; { std::lock_guard<std::mutex> hold(said_lock); now.swap(said_elsewhere); } for (const auto& one : now) Say(one.c_str()); }
     AutomatedCaptureLog("vulkan: %s",text);
     mprintf((0,"vulkan: %s\n",text));
     static const bool to_file = FindArg("-vulkan-log") != 0;
@@ -80,6 +90,7 @@ void Check(VkResult result,const char* what) {
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL OnMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity,VkDebugUtilsMessageTypeFlagsEXT,
         const VkDebugUtilsMessengerCallbackDataEXT* data,void*) {
+    static std::mutex one_at_a_time; std::lock_guard<std::mutex> hold(one_at_a_time);
     static std::unordered_map<std::string,unsigned> times;
     const std::string id = data->pMessageIdName ? data->pMessageIdName : "";
     // A colour that a shader writes and no image receives is meant so; and names are given by others' overlays, not here.
@@ -212,7 +223,7 @@ bool CreateDevice(HWND window,std::string& why) {
     want12.uniformBufferStandardLayout = have12.uniformBufferStandardLayout;
     want12.scalarBlockLayout = have12.scalarBlockLayout;
     want12.shaderFloat16 = have12.shaderFloat16;
-    want13.maintenance4 = have13.maintenance4;
+    // maintenance4 stays off: with it AMD's driver (26.12) lays every image out in its smallest tiles without compression, which costs a tenth of a frame.
     want13.shaderDemoteToHelperInvocation = have13.shaderDemoteToHelperInvocation;
     want13.pipelineCreationCacheControl = have13.pipelineCreationCacheControl;
     want13.subgroupSizeControl = have13.subgroupSizeControl;
@@ -228,6 +239,7 @@ bool CreateDevice(HWND window,std::string& why) {
         names.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); chain(lines); dev.features.bresenham = true;
     }
     if (Has(extensions,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { names.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); dev.features.memory_budget = true; }
+    if (FindArg("-vulkan-shader-info") && Has(extensions,VK_AMD_SHADER_INFO_EXTENSION_NAME)) names.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     chain(want12); chain(want13); want.pNext = tail;
     dev.features.wide_lines = want.features.wideLines; dev.features.anisotropy = want.features.samplerAnisotropy; dev.features.sample_shading = true;
 
@@ -246,6 +258,9 @@ bool CreateDevice(HWND window,std::string& why) {
     VkPhysicalDeviceProperties2 properties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2}; properties.pNext = &dev.driver;
     vkGetPhysicalDeviceProperties2(dev.physical,&properties);
     vkGetPhysicalDeviceMemoryProperties(dev.physical,&dev.memory);
+    VkPhysicalDeviceVulkan13Properties properties13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES}; VkPhysicalDeviceVulkan11Properties properties11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
+    properties13.pNext = &properties11; properties.pNext = &properties13; vkGetPhysicalDeviceProperties2(dev.physical,&properties);
+    Log("subgroups of %u, from %u to %u, chosen in stages %x",properties11.subgroupSize,properties13.minSubgroupSize,properties13.maxSubgroupSize,properties13.requiredSubgroupSizeStages);
     VkDeviceSize video = 0,reachable = 0;
     for (uint32_t t = 0; t < dev.memory.memoryTypeCount; ++t) {
         const auto& type = dev.memory.memoryTypes[t]; const VkDeviceSize size = dev.memory.memoryHeaps[type.heapIndex].size;
@@ -285,6 +300,12 @@ bool WaitFor(uint64_t serial,uint64_t nanoseconds) {
     VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wait.semaphoreCount = 1; wait.pSemaphores = &dev.timeline; wait.pValues = &serial;
     const double from = Clock();
+    if (serial > handed.load()) {   // it has yet to be given to the card
+        SendRecording(); const double most = nanoseconds == UINT64_MAX ? 1.e12 : double(nanoseconds)*1.e-6;
+        const bool there = AwaitRecording([serial] { return handed.load() >= serial; },most); CheckRecording();
+        if (!there) { counts.wait_ms += Clock()-from; return false; }
+        if (nanoseconds != UINT64_MAX) nanoseconds -= std::min(nanoseconds,uint64_t((Clock()-from)*1.e6));
+    }
     const VkResult result = vkWaitSemaphores(dev.device,&wait,nanoseconds);
     counts.wait_ms += Clock()-from;
     if (result == VK_TIMEOUT) return false;
@@ -324,10 +345,13 @@ static Submission* Begin() {
         free->uploads = made[0]; free->main = made[1];
     }
     if (!free->after.empty()) RunFinished();
-    Check(vkResetCommandPool(dev.device,free->pool,0),"clearing a command pool");
     free->serial = CurrentSerial(); free->open = true; free->uploads_open = false; free->anything = false;
-    VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    Check(vkBeginCommandBuffer(free->main,&begin),"opening a command buffer");
+    const VkCommandPool pool = free->pool; const VkCommandBuffer main = free->main;
+    InOrder([pool,main] {
+        Note(vkResetCommandPool(dev.device,pool,0),"clearing a command pool");
+        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        Note(vkBeginCommandBuffer(main,&begin),"opening a command buffer");
+    });
     dev.now = free;
     return free;
 }
@@ -339,8 +363,11 @@ VkCommandBuffer MainInPass() { Begin()->anything = true; return dev.now->main; }
 VkCommandBuffer Uploads() {
     Submission* now = Begin();
     if (!now->uploads_open) {
-        VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        Check(vkBeginCommandBuffer(now->uploads,&begin),"opening an upload buffer");
+        const VkCommandBuffer uploads = now->uploads;
+        InOrder([uploads] {
+            VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            Note(vkBeginCommandBuffer(uploads,&begin),"opening an upload buffer");
+        });
         now->uploads_open = true;
     }
     return now->uploads;
@@ -349,13 +376,43 @@ VkCommandBuffer Uploads() {
 static std::vector<VkImageMemoryBarrier2> image_barriers;
 static VkMemoryBarrier2 memory_barrier; static bool memory_waiting = false;
 
+struct Stamped { std::string label; };
+static std::vector<Stamped> stamps; static VkQueryPool stamp_pool = VK_NULL_HANDLE; static uint64_t stamp_serial = 0;
+bool Stamping() {
+    static const int frame = FindArg("-vulkan-passes") ? atoi(GameArgs[FindArg("-vulkan-passes")+1]) : -1;
+    return frame >= 0 && AutomatedCaptureFrameIndex() == frame;
+}
+void Stamp(const char* format,...) {   // names what was recorded since the last one
+    if (!Stamping() || !dev.now) return;
+    if (!stamp_pool) {
+        VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; info.queryType = VK_QUERY_TYPE_TIMESTAMP; info.queryCount = 4096;
+        vkCreateQueryPool(dev.device,&info,nullptr,&stamp_pool); vkResetQueryPool(dev.device,stamp_pool,0,4096);
+    }
+    if (stamps.size() >= 4096) return;
+    char text[512]; va_list list; va_start(list,format); std::vsnprintf(text,sizeof(text),format,list); va_end(list);
+    vkCmdWriteTimestamp2(dev.now->main,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,stamp_pool,uint32_t(stamps.size())); stamps.push_back({text}); stamp_serial = CurrentSerial();
+}
+static void TellStamps() {
+    if (stamps.empty() || Stamping()) return;
+    WaitFor(stamp_serial); std::vector<uint64_t> times(stamps.size());
+    vkGetQueryPoolResults(dev.device,stamp_pool,0,uint32_t(times.size()),times.size()*8,times.data(),8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
+    for (size_t i = 1; i < stamps.size(); ++i) Log("pass %4u %8.3f ms  %s",unsigned(i),double(times[i]-times[i-1])*dev.properties.limits.timestampPeriod*1e-6,stamps[i].label.c_str());
+    stamps.clear();
+}
+
 static void RecordBarriers(VkCommandBuffer commands) {
     if (image_barriers.empty() && !memory_waiting) return;
+    std::string said;
+    if (Stamping()) {
+        Stamp("(before barriers)");
+        for (const auto& one : image_barriers) { char text[96]; std::snprintf(text,sizeof(text)," %d>%d %llx/%llx>%llx/%llx",one.oldLayout,one.newLayout,one.srcStageMask,one.srcAccessMask,one.dstStageMask,one.dstAccessMask); said += text; }
+    }
     VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     info.imageMemoryBarrierCount = uint32_t(image_barriers.size()); info.pImageMemoryBarriers = image_barriers.data();
     if (memory_waiting) { info.memoryBarrierCount = 1; info.pMemoryBarriers = &memory_barrier; }
     vkCmdPipelineBarrier2(commands,&info);
     counts.barriers += image_barriers.size()+(memory_waiting ? 1 : 0);
+    if (Stamping()) Stamp("BARRIERS %u%s:%s",unsigned(image_barriers.size()),memory_waiting ? "+memory" : "",said.c_str());
     image_barriers.clear(); memory_waiting = false;
 }
 
@@ -376,35 +433,86 @@ VkCommandBuffer Main() {
 
 static void ShelveRetired();
 
-void Submit(VkSemaphore wait,VkSemaphore signal,bool) {
-    FlushClears();
-    if (InPass()) EndPass();
-    FlushBarriers();
-    Submission* now = Begin();
-    if (!now->anything && !now->uploads_open && !wait && !signal && now->after.empty()) return;
+// A frame to be shown: what the recording thread needs for it. The window's images are asked for, drawn into and shown there, so
+// that no wait for the screen holds up the next frame's thinking.
+struct Show { VkImage from = VK_NULL_HANDLE; uint32_t width = 0,height = 0; };
+struct Acquire { VkSemaphore semaphore; uint64_t serial; };
+static std::deque<Acquire> acquires;              // that thread's: each is free again when the work that waited for it is done
+
+static void HandOver(VkCommandBuffer uploads,VkCommandBuffer main,uint64_t serial,Show show) {
+    uint32_t index = 0; VkSemaphore acquired = VK_NULL_HANDLE,ready = VK_NULL_HANDLE;
+    if (show.from) {
+        uint64_t reached = 0; vkGetSemaphoreCounterValue(dev.device,dev.timeline,&reached);
+        Acquire one = {VK_NULL_HANDLE,0};
+        if (!acquires.empty() && acquires.front().serial <= reached) { one = acquires.front(); acquires.pop_front(); }
+        else { VkSemaphoreCreateInfo semaphore = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; Note(vkCreateSemaphore(dev.device,&semaphore,nullptr,&one.semaphore),"making a semaphore"); }
+        const VkResult result = vkAcquireNextImageKHR(dev.device,dev.swapchain,UINT64_MAX,one.semaphore,VK_NULL_HANDLE,&index);
+        if (result != VK_SUCCESS) stale = true;
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) { acquired = one.semaphore; ready = dev.present_ready[index]; one.serial = serial; acquires.push_back(one); }
+        else {
+            one.serial = 0; acquires.push_front(one);   // not shown, this one; the window is given new images at the next
+            if (result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR) Note(result,"asking for the window's next image");
+        }
+    }
+    if (acquired) {
+        const VkImage target = dev.swapchain_images[index];
+        VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = target; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+        VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &barrier;
+        DirectBarrier(main,&info);
+        // The renderer's rows go upward, the window's downward.
+        VkImageBlit blit = {}; blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        blit.srcOffsets[0] = {0,int32_t(show.height),0}; blit.srcOffsets[1] = {int32_t(show.width),0,1};
+        blit.dstOffsets[1] = {int32_t(dev.swapchain_extent.width),int32_t(dev.swapchain_extent.height),1};
+        DirectBlit(main,show.from,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,
+            show.width == dev.swapchain_extent.width && show.height == dev.swapchain_extent.height ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; barrier.dstAccessMask = 0;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        DirectBarrier(main,&info);
+    }
     VkCommandBufferSubmitInfo buffers_info[2]; uint32_t count = 0;
-    if (now->uploads_open) {
+    if (uploads) {
         // Whatever was copied is ready for everything that follows.
         VkMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT;
         VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.memoryBarrierCount = 1; info.pMemoryBarriers = &barrier;
-        vkCmdPipelineBarrier2(now->uploads,&info);
-        Check(vkEndCommandBuffer(now->uploads),"closing an upload buffer");
-        buffers_info[count] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; buffers_info[count++].commandBuffer = now->uploads;
+        DirectBarrier(uploads,&info);
+        Note(vkEndCommandBuffer(uploads),"closing an upload buffer");
+        buffers_info[count] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; buffers_info[count++].commandBuffer = uploads;
     }
-    Check(vkEndCommandBuffer(now->main),"closing a command buffer");
-    buffers_info[count] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; buffers_info[count++].commandBuffer = now->main;
+    Note(vkEndCommandBuffer(main),"closing a command buffer");
+    buffers_info[count] = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; buffers_info[count++].commandBuffer = main;
     VkSemaphoreSubmitInfo waits = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO},signals[2];
-    waits.semaphore = wait; waits.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    waits.semaphore = acquired; waits.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     signals[0] = signals[1] = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
-    signals[0].semaphore = dev.timeline; signals[0].value = now->serial; signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    signals[1].semaphore = signal; signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    signals[0].semaphore = dev.timeline; signals[0].value = serial; signals[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    signals[1].semaphore = ready; signals[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     VkSubmitInfo2 submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.commandBufferInfoCount = count; submit.pCommandBufferInfos = buffers_info;
-    submit.waitSemaphoreInfoCount = wait ? 1 : 0; submit.pWaitSemaphoreInfos = &waits;
-    submit.signalSemaphoreInfoCount = signal ? 2 : 1; submit.pSignalSemaphoreInfos = signals;
-    Check(vkQueueSubmit2(dev.queue,1,&submit,VK_NULL_HANDLE),"handing work to the card");
+    submit.waitSemaphoreInfoCount = acquired ? 1 : 0; submit.pWaitSemaphoreInfos = &waits;
+    submit.signalSemaphoreInfoCount = ready ? 2 : 1; submit.pSignalSemaphoreInfos = signals;
+    Note(vkQueueSubmit2(dev.queue,1,&submit,VK_NULL_HANDLE),"handing work to the card");
+    handed = serial; NoteProgress();
+    if (!acquired) return;
+    VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    present.waitSemaphoreCount = 1; present.pWaitSemaphores = &ready; present.swapchainCount = 1; present.pSwapchains = &dev.swapchain; present.pImageIndices = &index;
+    const VkResult result = vkQueuePresentKHR(dev.queue,&present);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_SURFACE_LOST_KHR) stale = true;
+    else Note(result,"showing an image");
+}
+
+static void Submit(const Show& show) {
+    FlushClears();
+    if (InPass()) EndPass();
+    FlushBarriers(); CheckRecording();
+    Submission* now = Begin();
+    if (!now->anything && !now->uploads_open && !show.from && now->after.empty()) return;
+    const VkCommandBuffer uploads = now->uploads_open ? now->uploads : VK_NULL_HANDLE,main = now->main; const uint64_t serial = now->serial;
+    InOrder([uploads,main,serial,show] { HandOver(uploads,main,serial,show); }); SendRecording();
     now->open = false; dev.submitted = now->serial; dev.now = nullptr;
     ++counts.submissions;
     ForgetPass();
@@ -412,6 +520,7 @@ void Submit(VkSemaphore wait,VkSemaphore signal,bool) {
     RunFinished();
     ShelveRetired();
 }
+void Submit() { Submit(Show()); }
 
 // ---- buffers' memory ---------------------------------------------------------------------------------------------------
 
@@ -592,7 +701,7 @@ void Use(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccess
     image->used = image->used_in_main = CurrentSerial();
     const bool writes = (access & WriteAccess) != 0;
     if (!writes && ReadyFor(image,layout,stages)) return;
-    ++layout_epoch;
+    LayoutsMoved();
     VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     barrier.srcStageMask = image->write_stages|(writes || image->layout != layout ? image->read_stages : 0); barrier.srcAccessMask = image->write_access;
     barrier.dstStageMask = stages; barrier.dstAccessMask = access;
@@ -611,6 +720,22 @@ void Use(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccess
     else if (image->layout != layout) { image->write_stages = stages; image->write_access = 0; image->read_stages = stages; }
     else image->read_stages |= stages;
     image->layout = layout;
+}
+
+// Passes that draw into parts of an image no earlier one has drawn into since it became a target need not wait for each other.
+void UseTarget(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccessFlags2 access,int level,int layer) {
+    const uint32_t part = uint32_t(level)<<16|uint32_t(layer);
+    if (image->layout == layout && image->write_access == (access & WriteAccess) && !image->read_stages && !image->drawn.empty()) {
+        if (std::find(image->drawn.begin(),image->drawn.end(),part) == image->drawn.end()) { image->used = image->used_in_main = CurrentSerial(); image->drawn.push_back(part); return; }
+    }
+    Use(image,layout,stages,access); image->drawn.assign(1,part);
+}
+// What shaders write to images they do in no order, one draw or dispatch against another, until the renderer asks for a memory barrier.
+uint64_t ordered = 1;
+void UseStorage(Image* image,VkPipelineStageFlags2 stages,bool written) {
+    if (image->layout == VK_IMAGE_LAYOUT_GENERAL && image->stored == ordered && image->write_stages == stages && written) { image->used = image->used_in_main = CurrentSerial(); return; }
+    Use(image,VK_IMAGE_LAYOUT_GENERAL,stages,VK_ACCESS_2_SHADER_STORAGE_READ_BIT|(written ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT : 0));
+    image->stored = written ? ordered : 0;
 }
 
 void MemoryBarrierNow(VkPipelineStageFlags2 from,VkAccessFlags2 from_access,VkPipelineStageFlags2 to,VkAccessFlags2 to_access) {
@@ -690,7 +815,7 @@ static bool MakeSwapchain() {
     VkSemaphoreCreateInfo semaphore = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     dev.present_ready.resize(count);
     for (auto& one : dev.present_ready) Check(vkCreateSemaphore(dev.device,&semaphore,nullptr,&one),"making a semaphore");
-    dev.swapchain_stale = false;
+    stale = false;
     Log("window images %ux%u, %u of them, format %d, mode %s",can.currentExtent.width,can.currentExtent.height,count,int(format.format),
         mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : mode == VK_PRESENT_MODE_FIFO_KHR ? "fifo" : "fifo relaxed");
     return true;
@@ -702,51 +827,12 @@ static void Present() {
     RECT client = {}; GetClientRect(dev.window,&client);
     const uint32_t width = uint32_t(std::max<LONG>(0,client.right)),height = uint32_t(std::max<LONG>(0,client.bottom));
     if (!width || !height) { Submit(); FitWindowBuffer(); return; }   // minimised
-    if (dev.swapchain && (width != dev.swapchain_extent.width || height != dev.swapchain_extent.height)) dev.swapchain_stale = true;
-    uint32_t index = 0; VkSemaphore acquired = VK_NULL_HANDLE;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if ((dev.swapchain_stale || !dev.swapchain) && !MakeSwapchain()) { Submit(); FitWindowBuffer(); return; }
-        if (!acquired) {
-            if (dev.acquire_free.empty()) { VkSemaphoreCreateInfo semaphore = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; Check(vkCreateSemaphore(dev.device,&semaphore,nullptr,&acquired),"making a semaphore"); }
-            else { acquired = dev.acquire_free.back(); dev.acquire_free.pop_back(); }
-        }
-        const double from = Clock();
-        const VkResult result = vkAcquireNextImageKHR(dev.device,dev.swapchain,UINT64_MAX,acquired,VK_NULL_HANDLE,&index);
-        counts.wait_ms += Clock()-from;
-        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) { if (result == VK_SUBOPTIMAL_KHR) dev.swapchain_stale = true; break; }
-        if (result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_SURFACE_LOST_KHR) Check(result,"asking for the window's next image");
-        dev.swapchain_stale = true;
-        if (attempt == 2) { dev.acquire_free.push_back(acquired); Submit(); FitWindowBuffer(); return; }
-    }
-    Framebuffer* const from = WindowBuffer();
-    Image* const source = from->colors[0].renderbuffer->image;
+    if (dev.swapchain && (width != dev.swapchain_extent.width || height != dev.swapchain_extent.height)) stale = true;
+    if (stale || !dev.swapchain) { FinishRecording(); CheckRecording(); if (!MakeSwapchain()) { Submit(); FitWindowBuffer(); return; } }
+    Image* const source = WindowBuffer()->colors[0].renderbuffer->image;
     Use(source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
-    const VkCommandBuffer commands = Main();
-    const VkImage target = dev.swapchain_images[index];
-    VkImageMemoryBarrier2 barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = target; barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
-    VkDependencyInfo info = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO}; info.imageMemoryBarrierCount = 1; info.pImageMemoryBarriers = &barrier;
-    vkCmdPipelineBarrier2(commands,&info);
-    // The renderer's rows go upward, the window's downward.
-    VkImageBlit blit = {}; blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    blit.srcOffsets[0] = {0,int32_t(source->height),0}; blit.srcOffsets[1] = {int32_t(source->width),0,1};
-    blit.dstOffsets[1] = {int32_t(dev.swapchain_extent.width),int32_t(dev.swapchain_extent.height),1};
-    vkCmdBlitImage(commands,source->image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,
-        source->width == dev.swapchain_extent.width && source->height == dev.swapchain_extent.height ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT; barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT; barrier.dstAccessMask = 0;
-    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    vkCmdPipelineBarrier2(commands,&info);
-    AfterCurrent([acquired] { dev.acquire_free.push_back(acquired); });
-    Submit(acquired,dev.present_ready[index]);
-    VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    present.waitSemaphoreCount = 1; present.pWaitSemaphores = &dev.present_ready[index]; present.swapchainCount = 1; present.pSwapchains = &dev.swapchain; present.pImageIndices = &index;
-    const VkResult result = vkQueuePresentKHR(dev.queue,&present);
-    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_SURFACE_LOST_KHR) dev.swapchain_stale = true;
-    else Check(result,"showing an image");
-    ++dev.presented;
+    Show show; show.from = source->image; show.width = source->width; show.height = source->height; Submit(show);
+    ++dev.presented; TidySets(); TellStamps();
     FitWindowBuffer();
     static const bool telling = FindArg("-vulkan-counts") != 0;
     if (telling && dev.presented%100 == 0) {
@@ -764,12 +850,13 @@ static void Present() {
 void DestroyDevice() {
     if (dev.device) {
         if (dev.now) Submit();
-        vkDeviceWaitIdle(dev.device);
+        StopRecording(); vkDeviceWaitIdle(dev.device);
         dev.finished = dev.submitted;
         RunFinished();
         for (auto& one : dev.submissions) vkDestroyCommandPool(dev.device,one->pool,nullptr);
         dev.submissions.clear(); dev.now = nullptr;
-        image_barriers.clear(); memory_waiting = false;
+        image_barriers.clear(); memory_waiting = false; stamps.clear();
+        if (stamp_pool) { vkDestroyQueryPool(dev.device,stamp_pool,nullptr); stamp_pool = VK_NULL_HANDLE; }
         ReleaseBacking(ring); ReleaseBacking(staging); ring_at = staging_at = 0;
         ShelveRetired();
         for (auto& store : shelves) for (auto& shelf : store) { for (Backing* backing : shelf) DestroyBacking(backing); shelf.clear(); }
@@ -777,7 +864,8 @@ void DestroyDevice() {
         retired.clear(); shelved_bytes = 0;
         if (dev.swapchain) vkDestroySwapchainKHR(dev.device,dev.swapchain,nullptr);
         DropSwapchain();
-        for (VkSemaphore one : dev.acquire_free) vkDestroySemaphore(dev.device,one,nullptr);
+        for (const auto& one : acquires) vkDestroySemaphore(dev.device,one.semaphore,nullptr);
+        acquires.clear(); handed = 0; stale = true; trouble = 0;
         if (dev.timeline) vkDestroySemaphore(dev.device,dev.timeline,nullptr);
         if (dev.allocator) vmaDestroyAllocator(dev.allocator);
         vkDestroyDevice(dev.device,nullptr);
@@ -800,6 +888,7 @@ bool VK_Start(void* window,char* why,size_t why_bytes) {
         DestroyDevice();
         return false;
     }
+    StartRecording();
     OpenCaches(); vkd::InitObjects(); vkd::InitDraw();
     running = true;
     return true;
@@ -809,6 +898,7 @@ void VK_Stop() {
     if (!running) return;
     running = false;
     if (dev.now && !dev.lost) Submit();
+    FinishRecording();
     if (!dev.lost) vkDeviceWaitIdle(dev.device);
     dev.finished = dev.submitted; RunFinished();
     SaveCaches();
@@ -820,7 +910,7 @@ void VK_Stop() {
 bool VK_Active() { return running; }
 void VK_Present() { Present(); }
 int GLAD_API_PTR VK_SetSwapInterval(int interval) {
-    if (interval != dev.swap_interval) { dev.swap_interval = interval; dev.swapchain_stale = true; }
+    if (interval != dev.swap_interval) { dev.swap_interval = interval; stale = true; }
     return 1;
 }
 int GLAD_API_PTR VK_SwapInterval() { return dev.swap_interval; }

@@ -59,6 +59,7 @@ if (D3_VULKAN)
 		renderer/vk_device.h
 		renderer/vk_local.h
 		renderer/vk_device.cpp
+		renderer/vk_record.cpp
 		renderer/vk_objects.cpp
 		renderer/vk_shader.cpp
 		renderer/vk_draw.cpp)

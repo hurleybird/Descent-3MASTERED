@@ -68,7 +68,7 @@ void InBackground(std::function<void()> work) {
 
 // ---- translation -------------------------------------------------------------------------------------------------------
 
-constexpr uint32_t TranslationVersion = 4;   // raise it when what is made of a source changes: the store on disk begins anew
+constexpr uint32_t TranslationVersion = 5;   // raise it when what is made of a source changes: the store on disk begins anew
 
 static void Replace(std::string& text,const char* from,const char* to) {
     const size_t length = std::strlen(from);
@@ -358,21 +358,21 @@ static bool SaysBinding(const std::string& source,const std::string& name) {
 static std::map<std::vector<uint32_t>,Layouts> layouts_made;
 
 static Layouts LayoutsFor(const std::vector<Resource>& resources) {
-    std::vector<VkDescriptorSetLayoutBinding> bindings[2]; std::vector<uint32_t> key;
+    std::vector<VkDescriptorSetLayoutBinding> bindings[SetCount]; std::vector<uint32_t> key;
     for (const auto& one : resources) {
         VkDescriptorSetLayoutBinding binding = {}; binding.binding = one.binding; binding.descriptorCount = 1; binding.stageFlags = one.stages;
-        binding.descriptorType = one.kind == Kind::Uniform ? (one.set == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) : one.kind == Kind::Storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+        binding.descriptorType = one.kind == Kind::Uniform ? (one.set == SetUniforms ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) : one.kind == Kind::Storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
             one.kind == Kind::Image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : one.kind == Kind::Texel ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[one.set].push_back(binding);
         for (uint32_t word : {one.set,one.binding,uint32_t(binding.descriptorType),uint32_t(one.stages)}) key.push_back(word);
     }
     const auto known = layouts_made.find(key); if (known != layouts_made.end()) return known->second;
     Layouts made; made.id = NewId();
-    for (int set = 0; set < 2; ++set) {
+    for (int set = 0; set < SetCount; ++set) {
         VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; info.bindingCount = uint32_t(bindings[set].size()); info.pBindings = bindings[set].data();
         Check(vkCreateDescriptorSetLayout(dev.device,&info,nullptr,&made.sets[set]),"making a descriptor layout");
     }
-    VkPipelineLayoutCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; info.setLayoutCount = 2; info.pSetLayouts = made.sets;
+    VkPipelineLayoutCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; info.setLayoutCount = SetCount; info.pSetLayouts = made.sets;
     Check(vkCreatePipelineLayout(dev.device,&info,nullptr,&made.pipeline),"making a pipeline layout");
     return layouts_made[key] = made;
 }
@@ -493,13 +493,15 @@ void FinishLink(Program& program) {
         read.emplace_back(new Read(program.stages[s].code));
         Bind(program,s,program.compute ? VK_SHADER_STAGE_COMPUTE_BIT : s ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,pending->sources[s],*read.back(),varyings);
     }
-    // Uniform blocks go in the first set, where each draw may say anew where they start; what is over goes with the textures.
-    uint32_t next[2] = {0,0};
+    // More uniform blocks than may have their places given anew by a draw go with the buffers.
+    uint32_t next[SetCount] = {};
     for (size_t r = 0; r < program.resources.size(); ++r) {
         Resource& resource = program.resources[r];
-        resource.set = resource.kind == Kind::Uniform && next[0] < std::min(MaxDynamicUniforms,dev.properties.limits.maxDescriptorSetUniformBuffersDynamic) ? 0u : 1u;
-        resource.binding = next[resource.set]++; (resource.set ? program.textures_set : program.uniforms_set).push_back(uint32_t(r));
-        if (resource.kind == Kind::Sampler || resource.kind == Kind::Texel) program.units |= 1ull<<resource.unit;
+        resource.set = resource.kind == Kind::Uniform && next[SetUniforms] < std::min(MaxDynamicUniforms,dev.properties.limits.maxDescriptorSetUniformBuffersDynamic) ? SetUniforms : resource.kind == Kind::Sampler ? SetTextures : SetBuffers;
+        resource.waits = (resource.stages & VK_SHADER_STAGE_VERTEX_BIT ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : 0)|(resource.stages & VK_SHADER_STAGE_FRAGMENT_BIT ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0)|
+            (resource.stages & VK_SHADER_STAGE_COMPUTE_BIT ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : 0);
+        resource.binding = next[resource.set]++; program.members[resource.set].push_back(uint32_t(r));
+        if (resource.kind == Kind::Sampler || resource.kind == Kind::Texel) program.units[resource.set] |= 1ull<<resource.unit;
         if (resource.loose >= 0) program.loose[resource.loose].assign(resource.bytes,0);
     }
     program.hash = 0x70726f67ull;
@@ -602,7 +604,7 @@ static void GLAD_API_PTR UseProgram(GLuint name) {
     if (name && !program) { RaiseError(GL_INVALID_VALUE); return; }
     if (program == gl.program) return;
     if (program) FinishLink(*program);
-    Program* const before = gl.program; gl.program = program; dirty |= DirtyPipeline|DirtyUniforms|DirtyTextures|DirtyVertex;
+    Program* const before = gl.program; gl.program = program; dirty |= DirtyPipeline|DirtyUniforms|DirtyVertex;
     if (before && before->doomed) { DestroyProgram(*before); programs.drop(before->name); }
 }
 static GLint GLAD_API_PTR GetUniformLocation(GLuint name,const GLchar* called) {
@@ -631,9 +633,9 @@ static void Set(GLint location,GLsizei count,int rows,int columns,char given,con
         Resource& resource = program->resources[size_t(uniform.resource)];
         if (resource.unit != int(source[0])) {
             if (source[0] >= MaxUnits) { Unsupported("texture unit %u",source[0]); return; }
-            resource.unit = int(source[0]); program->units = 0;
-            for (const auto& one : program->resources) if (one.kind == Kind::Sampler || one.kind == Kind::Texel) program->units |= 1ull<<one.unit;
-            program->set_state = 0; dirty |= DirtyTextures;
+            resource.unit = int(source[0]); for (auto& units : program->units) units = 0;
+            for (const auto& one : program->resources) if (one.kind == Kind::Sampler || one.kind == Kind::Texel) program->units[one.set] |= 1ull<<one.unit;
+            for (auto& found : program->found) found.moment = 0;
         }
         return;
     }

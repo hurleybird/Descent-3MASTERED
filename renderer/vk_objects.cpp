@@ -195,7 +195,10 @@ static Buffer* At(GLenum target) {
     if (bound && !*bound) RaiseError(GL_INVALID_OPERATION);
     return bound ? *bound : nullptr;
 }
-static void ContentsMoved() { dirty |= DirtyVertex|DirtyUniforms|DirtyTextures; gl.dirty_units = ~0ull; }
+static void ContentsMoved(const Buffer& buffer) {
+    dirty |= (buffer.read_as & Buffer::AsVertices ? DirtyVertex : 0)|(buffer.read_as & Buffer::AsUniforms ? DirtyUniforms : 0);
+    if (buffer.read_as & Buffer::InSets) BuffersMoved();
+}
 
 // Copies into memory that the card may be reading, or that only it can reach: ahead of the frame's drawing when that has not used it.
 static void CopyInto(Backing* backing,VkDeviceSize offset,const void* data,VkDeviceSize size) {
@@ -232,7 +235,7 @@ static void Fill(Buffer& buffer,const void* data,GLsizeiptr size) {
         buffer.backing = TakeBacking(VkDeviceSize(std::max<GLsizeiptr>(size,16)),!(still && size > 65536));
     }
     if (data && size) { if (buffer.backing->mapped) std::memcpy(buffer.backing->mapped,data,size_t(size)); else CopyInto(buffer.backing,0,data,VkDeviceSize(size)); }
-    ContentsMoved();
+    ContentsMoved(buffer);
 }
 
 Backing* BackingOf(Buffer& buffer) {
@@ -253,9 +256,8 @@ static void GLAD_API_PTR DeleteBuffers(GLsizei n,const GLuint* names) {
             for (auto& attribute : array->attributes) if (attribute.buffer == buffer) { attribute.buffer = nullptr; ++array->version; }
         }
         for (auto& texture : textures.held) if (texture && texture->buffer == buffer) { texture->buffer = nullptr; ++texture->version; }
-        ReleaseBacking(buffer->backing);
+        ReleaseBacking(buffer->backing); ContentsMoved(*buffer);
         buffers.drop(names[i]);
-        ContentsMoved();
     }
 }
 
@@ -270,13 +272,14 @@ static void GLAD_API_PTR BindBuffer(GLenum target,GLuint name) {
 static void GLAD_API_PTR BindBufferRange(GLenum target,GLuint index,GLuint name,GLintptr offset,GLsizeiptr size) {
     Buffer* const buffer = name ? buffers.get(name) : nullptr;
     Range* range = nullptr;
-    if (target == GL_UNIFORM_BUFFER && index < MaxUniformBindings) { range = &gl.uniforms[index]; gl.uniform = buffer; dirty |= DirtyUniforms; }
-    else if (target == GL_SHADER_STORAGE_BUFFER && index < MaxStorageBindings) { range = &gl.storage[index]; gl.shader_storage = buffer; dirty |= DirtyTextures; }
+    const bool uniform = target == GL_UNIFORM_BUFFER;
+    if (uniform && index < MaxUniformBindings) { range = &gl.uniforms[index]; gl.uniform = buffer; }
+    else if (target == GL_SHADER_STORAGE_BUFFER && index < MaxStorageBindings) { range = &gl.storage[index]; gl.shader_storage = buffer; }
     else { Unsupported("indexed buffer target %x at %u",target,index); return; }
     if (range->buffer == buffer && range->offset == offset && range->size == size) return;
-    const bool same = range->buffer == buffer && range->size == size;
-    (void)same;
-    *range = Range(); range->buffer = buffer; range->offset = offset; range->size = size;
+    if (uniform) { dirty |= DirtyUniforms; if (range->in_sets) BuffersMoved(); } else BuffersMoved();
+    const bool in_sets = range->in_sets;
+    *range = Range(); range->buffer = buffer; range->offset = offset; range->size = size; range->in_sets = in_sets;
 }
 static void GLAD_API_PTR BindBufferBase(GLenum target,GLuint index,GLuint name) { BindBufferRange(target,index,name,0,0); }
 
@@ -289,7 +292,7 @@ static void GLAD_API_PTR BufferData(GLenum target,GLsizeiptr size,const void* da
     buffer->shadowed = buffer->stale = little;
     if (little) {
         if (data) buffer->shadow.assign(static_cast<const uint8_t*>(data),static_cast<const uint8_t*>(data)+size); else buffer->shadow.assign(size_t(size),0);
-        ContentsMoved();
+        ContentsMoved(*buffer);
         return;
     }
     buffer->shadow.clear(); buffer->shadow.shrink_to_fit();
@@ -300,7 +303,7 @@ static void GLAD_API_PTR BufferSubData(GLenum target,GLintptr offset,GLsizeiptr 
     Buffer* buffer = At(target); if (!buffer || size <= 0) return;
     if (offset < 0 || offset+size > buffer->size) { RaiseError(GL_INVALID_VALUE); return; }
     ++buffer->version;
-    if (buffer->shadowed) { std::memcpy(buffer->shadow.data()+offset,data,size_t(size)); buffer->stale = true; ContentsMoved(); return; }
+    if (buffer->shadowed) { std::memcpy(buffer->shadow.data()+offset,data,size_t(size)); buffer->stale = true; ContentsMoved(*buffer); return; }
     Backing* backing = BackingOf(*buffer);
     if (backing->mapped && Idle(backing) && !backing->written_by_card) { std::memcpy(backing->mapped+offset,data,size_t(size)); return; }
     if (offset == 0 && size == buffer->size && !buffer->immutable) { Fill(*buffer,data,size); return; }
@@ -313,7 +316,7 @@ static void GLAD_API_PTR BufferStorage(GLenum target,GLsizeiptr size,const void*
     buffer->size = size; buffer->usage = GL_STREAM_DRAW; buffer->shadowed = buffer->stale = false; buffer->shadow.clear(); buffer->immutable = true;
     buffer->backing = TakeBacking(VkDeviceSize(size),true);
     if (data) std::memcpy(buffer->backing->mapped,data,size_t(size));
-    ContentsMoved();
+    ContentsMoved(*buffer);
 }
 
 static void ReadBuffer(Buffer& buffer,GLintptr offset,GLsizeiptr size,void* into) {
@@ -370,7 +373,7 @@ static void GLAD_API_PTR ClearBufferData(GLenum target,GLenum format,GLenum,GLen
     Buffer* buffer = At(target); if (!buffer) return;
     if (format != GL_R32UI || type != GL_UNSIGNED_INT) { Unsupported("clearing a buffer as format %x",format); return; }
     uint32_t value = 0; if (data) std::memcpy(&value,data,4);
-    if (buffer->shadowed) { for (size_t i = 0; i+4 <= buffer->shadow.size(); i += 4) std::memcpy(buffer->shadow.data()+i,&value,4); buffer->stale = true; ++buffer->version; ContentsMoved(); return; }
+    if (buffer->shadowed) { for (size_t i = 0; i+4 <= buffer->shadow.size(); i += 4) std::memcpy(buffer->shadow.data()+i,&value,4); buffer->stale = true; ++buffer->version; ContentsMoved(*buffer); return; }
     ReleaseBacking(buffer->backing);
     buffer->backing = TakeBacking(VkDeviceSize(buffer->size),false);
     const VkCommandBuffer commands = Uploads();
@@ -382,7 +385,7 @@ static void GLAD_API_PTR ClearBufferData(GLenum target,GLenum format,GLenum,GLen
     }
     vkCmdFillBuffer(commands,buffer->backing->buffer,0,VK_WHOLE_SIZE,value);
     TouchBacking(buffer->backing,false);
-    ContentsMoved();
+    ContentsMoved(*buffer);
 }
 static GLboolean GLAD_API_PTR IsBuffer(GLuint name) { return name && buffers.get(name) ? GL_TRUE : GL_FALSE; }
 
@@ -403,7 +406,7 @@ static Texture* TextureAt(GLenum target) {
     if (slot && !*slot) RaiseError(GL_INVALID_OPERATION);
     return slot ? *slot : nullptr;
 }
-static void TextureChanged(Texture& texture) { ++texture.version; gl.dirty_units = ~0ull; dirty |= DirtyTextures; }
+static void TextureChanged(Texture& texture) { ++texture.version; TexturesMoved(); if (texture.target == GL_TEXTURE_BUFFER) BuffersMoved(); }
 
 static void GLAD_API_PTR GenTextures(GLsizei n,GLuint* names) { for (GLsizei i = 0; i < n; ++i) names[i] = textures.add(); }
 static void GLAD_API_PTR DeleteTextures(GLsizei n,const GLuint* names) {
@@ -420,7 +423,7 @@ static void GLAD_API_PTR DeleteTextures(GLsizei n,const GLuint* names) {
         if (attached || (texture->image && texture->image->used_in_main == CurrentSerial())) { FlushClears(); if (InPass()) EndPass(); dirty |= DirtyTarget; }
         ReleaseImage(texture->image);
         textures.drop(names[i]);
-        gl.dirty_units = ~0ull; dirty |= DirtyTextures;
+        TexturesMoved(); BuffersMoved();
     }
 }
 static GLboolean GLAD_API_PTR IsTexture(GLuint name) { const Texture* texture = name ? textures.get(name) : nullptr; return texture && texture->target ? GL_TRUE : GL_FALSE; }
@@ -437,7 +440,7 @@ static void GLAD_API_PTR BindTexture(GLenum target,GLuint name) {
         if (target == GL_TEXTURE_2D_MULTISAMPLE) texture->sampler.min_filter = texture->sampler.mag_filter = GL_NEAREST;
     }
     if (*slot == texture) return;
-    *slot = texture; gl.dirty_units |= 1ull<<gl.active; dirty |= DirtyTextures;
+    *slot = texture; UnitMoved(gl.active);
 }
 
 static VkImageLayout RestingLayout(const Image*) { return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; }
@@ -452,7 +455,7 @@ static void LevelBarrier(VkCommandBuffer commands,Image* image,uint32_t level,ui
     vkCmdPipelineBarrier2(commands,&info);
 }
 static void Settled(Image* image) {   // as Uploads leaves an image: seen by all that follows
-    ++layout_epoch;
+    LayoutsMoved();
     image->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL; image->write_stages = 0; image->write_access = 0; image->read_stages = ReadingStages;
     image->used = CurrentSerial();
 }
@@ -602,7 +605,6 @@ static void SetPart(Texture& texture,GLint level,GLint x,GLint y,GLint z,GLsizei
     const bool volume = texture.target == GL_TEXTURE_3D;
     const Region region = {uint32_t(level),volume ? 0u : uint32_t(z),volume ? 1u : uint32_t(depth),{x,y,volume ? z : 0},{uint32_t(width),uint32_t(height),volume ? uint32_t(depth) : 1u},0};
     CopyToImage(image,place,&region,1,bytes);
-    dirty |= DirtyTextures;
 }
 static void GLAD_API_PTR TexSubImage2D(GLenum target,GLint level,GLint x,GLint y,GLsizei width,GLsizei height,GLenum format,GLenum type,const void* pixels) {
     if (Texture* texture = TextureAt(target)) SetPart(*texture,level,x,y,0,width,height,1,format,type,pixels);
@@ -658,7 +660,7 @@ static void SetSampler(SamplerState& state,GLenum what,float value) {
     case GL_TEXTURE_MAX_LOD: state.max_lod = value; break;
     default: Unsupported("sampler parameter %x",what); return;
     }
-    state.made = VK_NULL_HANDLE; gl.dirty_units = ~0ull; dirty |= DirtyTextures;
+    state.made = VK_NULL_HANDLE; TexturesMoved();
 }
 static float Asked(const SamplerState& state,GLenum what) {
     switch (what) {
@@ -682,14 +684,14 @@ static void GLAD_API_PTR GenSamplers(GLsizei n,GLuint* names) { for (GLsizei i =
 static void GLAD_API_PTR DeleteSamplers(GLsizei n,const GLuint* names) {
     for (GLsizei i = 0; i < n; ++i) if (SamplerObject* sampler = samplers.get(names[i])) {
         for (auto& unit : gl.units) if (unit.sampler == sampler) unit.sampler = nullptr;
-        samplers.drop(names[i]); gl.dirty_units = ~0ull; dirty |= DirtyTextures;
+        samplers.drop(names[i]); TexturesMoved();
     }
 }
 static void GLAD_API_PTR BindSampler(GLuint unit,GLuint name) {
     if (unit >= MaxUnits) { Unsupported("sampler at unit %u",unit); return; }
     SamplerObject* const sampler = name ? samplers.get(name) : nullptr;
     if (gl.units[unit].sampler == sampler) return;
-    gl.units[unit].sampler = sampler; gl.dirty_units |= 1ull<<unit; dirty |= DirtyTextures;
+    gl.units[unit].sampler = sampler; UnitMoved(int(unit));
 }
 static void GLAD_API_PTR SamplerParameterf(GLuint name,GLenum what,GLfloat value) { if (SamplerObject* sampler = samplers.get(name)) if (Asked(sampler->state,what) != value) SetSampler(sampler->state,what,value); }
 static void GLAD_API_PTR SamplerParameteri(GLuint name,GLenum what,GLint value) { SamplerParameterf(name,what,float(value)); }
@@ -761,7 +763,7 @@ static void GLAD_API_PTR BindImageTexture(GLuint unit,GLuint name,GLint level,GL
     ImageUnit& bound = gl.images[unit];
     bound.texture = name ? textures.get(name) : nullptr; bound.level = level; bound.layered = layered != GL_FALSE; bound.layer = layer;
     if (bound.texture) bound.texture->wanted |= VK_IMAGE_USAGE_STORAGE_BIT;
-    dirty |= DirtyTextures; gl.dirty_units = ~0ull;
+    BuffersMoved();
 }
 
 // ---- framebuffers ------------------------------------------------------------------------------------------------------
