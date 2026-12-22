@@ -1,0 +1,687 @@
+/*
+* Descent 3MASTERED
+*
+* The Vulkan device: programs. The renderer's shaders are written in GLSL and put together while it runs; here they are
+* translated, by other threads, read back for what they name, and kept on disk. See vk_local.h.
+*/
+#include "vk_local.h"
+#include "gameloop.h"
+#include "args.h"
+#include "glslang/Public/ShaderLang.h"
+#include "glslang/Public/ResourceLimits.h"
+#include "spirv.hpp"
+#include <algorithm>
+#include <condition_variable>
+#include <cstdio>
+#include <deque>
+#include <future>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+
+// The translator's library was built with a later Visual C++ than some have, whose standard library holds two helpers that an
+// earlier one does not. These serve where the linker finds no others.
+extern "C" void* __stdcall D3StdRemove8(void* first,void* last,uint64_t value) noexcept {
+    uint64_t* out = static_cast<uint64_t*>(first);
+    for (uint64_t* at = out; at != last; ++at) if (*at != value) *out++ = *at;
+    return out;
+}
+extern "C" const void* __stdcall D3StdSearch1(const void* first,const void* last,const void* wanted,size_t count) noexcept {
+    const uint8_t* const end = static_cast<const uint8_t*>(last);
+    for (const uint8_t* at = static_cast<const uint8_t*>(first); size_t(end-at) >= count; ++at) if (!std::memcmp(at,wanted,count)) return at;
+    return last;
+}
+#pragma comment(linker,"/alternatename:__std_remove_8=D3StdRemove8")
+#pragma comment(linker,"/alternatename:__std_search_1=D3StdSearch1")
+
+namespace glslang { struct SpvOptions; void GlslangToSpv(const TIntermediate& intermediate,std::vector<unsigned int>& spirv,SpvOptions* options = nullptr); }
+
+namespace vkd {
+
+Names<Program> programs;
+Names<Shader> shaders;
+
+// ---- other threads -----------------------------------------------------------------------------------------------------
+
+static std::vector<std::thread> workers;
+static std::deque<std::function<void()>> waiting_work;
+static std::mutex work_lock; static std::condition_variable work_there; static bool work_over = false;
+
+static void Worker() {
+    SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        std::function<void()> work;
+        {
+            std::unique_lock<std::mutex> hold(work_lock);
+            work_there.wait(hold,[] { return work_over || !waiting_work.empty(); });
+            if (waiting_work.empty()) return;
+            work = std::move(waiting_work.front()); waiting_work.pop_front();
+        }
+        work();
+    }
+}
+void InBackground(std::function<void()> work) {
+    { std::lock_guard<std::mutex> hold(work_lock); waiting_work.push_back(std::move(work)); }
+    work_there.notify_one();
+}
+
+// ---- translation -------------------------------------------------------------------------------------------------------
+
+constexpr uint32_t TranslationVersion = 4;   // raise it when what is made of a source changes: the store on disk begins anew
+
+static void Replace(std::string& text,const char* from,const char* to) {
+    const size_t length = std::strlen(from);
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from,at+std::strlen(to))) text.replace(at,length,to);
+}
+
+// A vertex shader says how far a point is before the clip plane whether or not there is one, and Vulkan always listens: a
+// constant given with the pipeline takes the plane away. Points take their size from the same place.
+static std::string Prepared(GLenum type,const std::string& source,bool points) {
+    std::string text = source;
+    // The translator gives the functions of an extension only to the version that took them in. What the renderer writes is
+    // good in the later one too.
+    const size_t version = text.find("#version");
+    if (version != std::string::npos) text.replace(version,text.find('\n',version)-version,"#version 450 core");
+    Replace(text,"gl_VertexID","gl_VertexIndex"); Replace(text,"gl_InstanceID","gl_InstanceIndex");
+    if (type != GL_VERTEX_SHADER) return text;
+    const bool clips = text.find("gl_ClipDistance") != std::string::npos;
+    if (!clips && !points && dev.features.depth_clip_control) return text;
+    size_t line = text.find("#version"); line = line == std::string::npos ? 0 : text.find('\n',line);
+    text.insert(line == std::string::npos ? text.size() : line+1,"#define main vk_main_\n");
+    text += "\n#undef main\n";
+    if (clips) text += "layout(constant_id=0) const int vk_clip = 1;\n";
+    if (points) text += "layout(constant_id=1) const float vk_point = 1.0;\n";
+    text += "void main() {\n    vk_main_();\n";
+    if (clips) text += "    if (vk_clip == 0) gl_ClipDistance[0] = 1.0;\n";
+    if (points) text += "    gl_PointSize = vk_point;\n";
+    if (!dev.features.depth_clip_control) text += "    gl_Position.z = (gl_Position.z+gl_Position.w)*0.5;\n";
+    return text+"}\n";
+}
+
+void CompileText(GLenum type,const std::string& source,bool points,std::vector<uint32_t>& code,std::string& log) {
+    const EShLanguage stage = type == GL_VERTEX_SHADER ? EShLangVertex : type == GL_FRAGMENT_SHADER ? EShLangFragment : EShLangCompute;
+    const std::string text = Prepared(type,source,points); const char* string = text.c_str(); const int length = int(text.size());
+    glslang::TShader shader(stage); shader.setStringsWithLengths(&string,&length,1);
+    shader.setEnvInput(glslang::EShSourceGlsl,stage,glslang::EShClientVulkan,100); shader.setEnvInputVulkanRulesRelaxed();
+    shader.setEnvClient(glslang::EShClientVulkan,glslang::EShTargetVulkan_1_2); shader.setEnvTarget(glslang::EShTargetSpv,glslang::EShTargetSpv_1_5);
+    shader.setAutoMapBindings(true); shader.setAutoMapLocations(true); shader.setGlobalUniformBlockName("vk_loose");
+    const EShMessages messages = EShMessages(EShMsgSpvRules|EShMsgVulkanRules);
+    code.clear(); log.clear();
+    if (!shader.parse(GetDefaultResources(),330,ECoreProfile,false,false,messages)) { log = shader.getInfoLog(); return; }
+    glslang::TProgram program; program.addShader(&shader);
+    if (!program.link(messages) || !program.mapIO()) { log = std::string(program.getInfoLog())+shader.getInfoLog(); return; }
+    glslang::GlslangToSpv(*program.getIntermediate(stage),code);
+}
+
+// ---- the store of translated shaders -----------------------------------------------------------------------------------
+
+struct Key { uint64_t a,b; bool operator<(const Key& other) const { return a != other.a ? a < other.a : b < other.b; } };
+static uint64_t Mix(uint64_t hash,const void* data,size_t bytes) {
+    const uint8_t* at = static_cast<const uint8_t*>(data);
+    for (; bytes >= 8; at += 8,bytes -= 8) { uint64_t word; std::memcpy(&word,at,8); hash = (hash^word)*0x9fb21c651e98df25ull; hash ^= hash>>32; }
+    for (; bytes; ++at,--bytes) { hash = (hash^*at)*0x100000001b3ull; hash ^= hash>>29; }
+    return hash;
+}
+static Key KeyOf(GLenum type,const std::string& source,bool points) {
+    const uint32_t kind[4] = {type,points,TranslationVersion,dev.features.depth_clip_control};
+    return {Mix(Mix(0xcbf29ce484222325ull,kind,sizeof(kind)),source.data(),source.size()),Mix(Mix(0x84222325cbf29ce4ull,kind,sizeof(kind)),source.data(),source.size())};
+}
+
+struct Translated { std::vector<uint32_t> code; std::string log; bool ok = false; };
+static std::mutex store_lock;
+static std::map<Key,std::shared_ptr<Translated>> store;               // from the disk, and made since
+static std::map<Key,std::shared_future<std::shared_ptr<Translated>>> under_way;
+static std::map<uint64_t,std::set<std::vector<uint8_t>>> pipelines_known;
+static std::vector<std::pair<uint64_t,std::vector<uint8_t>>> pipelines_new;
+static FILE* store_file = nullptr,*pipelines_file = nullptr;
+static VkPipelineCache driver_cache = VK_NULL_HANDLE; static uint64_t driver_cache_bytes = 0;
+static std::string cache_folder;
+
+VkPipelineCache DriverCache() { return driver_cache; }
+
+constexpr uint32_t PipelineVersion = 2;       // raise it when PipelineKey, or what fills it, changes
+constexpr uint32_t StoreMagic = 0x53443356,PipelinesMagic = 0x50443356;
+struct Record { uint64_t a,b; uint32_t bytes,check; };
+
+// Reads the records of a store, stopping at one that was not written to its end, and leaves the file open to be added to.
+template<typename Take> static FILE* OpenStore(const std::string& path,uint32_t magic,uint32_t version,const Take& take) {
+    long good = 0;
+    if (FILE* file = std::fopen(path.c_str(),"rb")) {
+        uint32_t head[2] = {}; Record record;
+        if (std::fread(head,1,8,file) == 8 && head[0] == magic && head[1] == version) {
+            good = 8;
+            std::vector<uint8_t> data;
+            while (std::fread(&record,1,sizeof(record),file) == sizeof(record) && record.bytes < (64u<<20)) {
+                data.resize(record.bytes);
+                if (std::fread(data.data(),1,data.size(),file) != data.size() || uint32_t(Mix(record.a,data.data(),data.size())) != record.check) break;
+                take(record,data); good = std::ftell(file);
+            }
+        }
+        std::fclose(file);
+    }
+    FILE* file = good ? std::fopen(path.c_str(),"r+b") : std::fopen(path.c_str(),"w+b");
+    if (!file) { Log("%s cannot be written: shaders will be made anew at each start",path.c_str()); return nullptr; }
+    if (good) std::fseek(file,good,SEEK_SET);
+    else { const uint32_t head[2] = {magic,version}; std::fwrite(head,1,8,file); std::fflush(file); }
+    return file;
+}
+static void Append(FILE* file,uint64_t a,uint64_t b,const void* data,size_t bytes) {
+    if (!file) return;
+    const Record record = {a,b,uint32_t(bytes),uint32_t(Mix(a,data,bytes))};
+    std::fwrite(&record,1,sizeof(record),file); std::fwrite(data,1,bytes,file); std::fflush(file);
+}
+
+void OpenCaches() {
+    glslang::InitializeProcess();
+    work_over = false;
+    const unsigned cores = std::max(2u,std::thread::hardware_concurrency());
+    for (unsigned i = 0; i < std::max(2u,std::min(cores-1,10u)); ++i) workers.emplace_back(Worker);
+    cache_folder = "vulkan-cache"; CreateDirectoryA(cache_folder.c_str(),nullptr);
+    if (FindArg("-vulkan-cache-anew")) for (const char* name : {"/shaders.bin","/pipelines.bin","/driver.bin"}) DeleteFileA((cache_folder+name).c_str());
+    store_file = OpenStore(cache_folder+"/shaders.bin",StoreMagic,TranslationVersion,[](const Record& record,const std::vector<uint8_t>& data) {
+        auto one = std::make_shared<Translated>(); one->code.resize(data.size()/4); std::memcpy(one->code.data(),data.data(),one->code.size()*4); one->ok = true;
+        store[{record.a,record.b}] = one;
+    });
+    size_t known = 0;
+    pipelines_file = OpenStore(cache_folder+"/pipelines.bin",PipelinesMagic,TranslationVersion<<16|PipelineVersion,[&known](const Record& record,const std::vector<uint8_t>& data) { known += pipelines_known[record.a].insert(data).second; });
+    std::vector<uint8_t> data;
+    if (FILE* file = std::fopen((cache_folder+"/driver.bin").c_str(),"rb")) {
+        std::fseek(file,0,SEEK_END); data.resize(size_t(std::max(0l,std::ftell(file)))); std::fseek(file,0,SEEK_SET);
+        if (std::fread(data.data(),1,data.size(),file) != data.size()) data.clear();
+        std::fclose(file);
+        VkPipelineCacheHeaderVersionOne head = {};
+        if (data.size() >= sizeof(head)) std::memcpy(&head,data.data(),sizeof(head));
+        // Another card's, or another driver's: of no use here.
+        if (head.vendorID != dev.properties.vendorID || head.deviceID != dev.properties.deviceID || std::memcmp(head.pipelineCacheUUID,dev.properties.pipelineCacheUUID,VK_UUID_SIZE)) data.clear();
+    }
+    VkPipelineCacheCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; info.initialDataSize = data.size(); info.pInitialData = data.data();
+    if (vkCreatePipelineCache(dev.device,&info,nullptr,&driver_cache) < 0) { info.initialDataSize = 0; vkCreatePipelineCache(dev.device,&info,nullptr,&driver_cache); }
+    driver_cache_bytes = data.size();
+    Log("kept from before: %u shaders, %u pipelines, %u KB of the driver's",unsigned(store.size()),unsigned(known),unsigned(data.size()>>10));
+}
+
+void SaveCaches() {
+    if (!driver_cache) return;
+    size_t bytes = 0; vkGetPipelineCacheData(dev.device,driver_cache,&bytes,nullptr);
+    if (bytes == driver_cache_bytes || !bytes) return;
+    std::vector<uint8_t> data(bytes);
+    if (vkGetPipelineCacheData(dev.device,driver_cache,&bytes,data.data()) != VK_SUCCESS) return;
+    const std::string path = cache_folder+"/driver.bin",fresh = path+".new";
+    if (FILE* file = std::fopen(fresh.c_str(),"wb")) {
+        const bool whole = std::fwrite(data.data(),1,bytes,file) == bytes; std::fclose(file);
+        if (whole) MoveFileExA(fresh.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
+    }
+    driver_cache_bytes = bytes;
+}
+
+void CloseCaches() {
+    { std::lock_guard<std::mutex> hold(work_lock); work_over = true; waiting_work.clear(); }
+    work_there.notify_all();
+    for (auto& worker : workers) worker.join();
+    workers.clear();
+    if (driver_cache) vkDestroyPipelineCache(dev.device,driver_cache,nullptr);
+    driver_cache = VK_NULL_HANDLE;
+    for (FILE** file : {&store_file,&pipelines_file}) if (*file) { std::fclose(*file); *file = nullptr; }
+    store.clear(); under_way.clear(); pipelines_known.clear();
+    glslang::FinalizeProcess();
+}
+
+void RememberPipeline(uint64_t program_hash,const void* key,size_t bytes) {
+    std::lock_guard<std::mutex> hold(store_lock);
+    const uint8_t* at = static_cast<const uint8_t*>(key); const std::vector<uint8_t> held(at,at+bytes);
+    if (pipelines_known[program_hash].insert(held).second) Append(pipelines_file,program_hash,0,held.data(),held.size());
+}
+std::vector<std::vector<uint8_t>> RememberedPipelines(uint64_t program_hash) {
+    std::lock_guard<std::mutex> hold(store_lock);
+    const auto known = pipelines_known.find(program_hash);
+    return known == pipelines_known.end() ? std::vector<std::vector<uint8_t>>() : std::vector<std::vector<uint8_t>>(known->second.begin(),known->second.end());
+}
+
+static std::shared_future<std::shared_ptr<Translated>> Translate(GLenum type,const std::string& source,bool points) {
+    const Key key = KeyOf(type,source,points);
+    std::lock_guard<std::mutex> hold(store_lock);
+    const auto known = store.find(key);
+    if (known != store.end()) { std::promise<std::shared_ptr<Translated>> ready; ready.set_value(known->second); return ready.get_future().share(); }
+    const auto going = under_way.find(key);
+    if (going != under_way.end()) return going->second;
+    auto promise = std::make_shared<std::promise<std::shared_ptr<Translated>>>();
+    const auto future = promise->get_future().share();
+    under_way[key] = future;
+    InBackground([type,source,points,key,promise] {
+        auto one = std::make_shared<Translated>();
+        CompileText(type,source,points,one->code,one->log); one->ok = !one->code.empty();
+        if (one->ok) { std::lock_guard<std::mutex> hold(store_lock); store[key] = one; Append(store_file,key.a,key.b,one->code.data(),one->code.size()*4); }
+        promise->set_value(one);
+    });
+    return future;
+}
+
+// ---- reading a translated shader ---------------------------------------------------------------------------------------
+
+struct Read {                                      // what one stage says of itself
+    struct Id { uint16_t op = 0; uint32_t at = 0; std::string name; uint32_t binding = 0,set = 0,location = 0; int builtin = -1; bool block = false,no_write = false; uint32_t array_stride = 0; bool used = false; };
+    struct Member { std::string name; uint32_t offset = 0,matrix_stride = 0; int builtin = -1; bool no_write = false; };
+    std::vector<uint32_t>& code;
+    std::vector<Id> ids;
+    std::map<std::pair<uint32_t,uint32_t>,Member> members;
+    std::vector<uint32_t> variables;
+
+    static std::string Text(const uint32_t* words,size_t count) { const char* text = reinterpret_cast<const char*>(words); size_t length = 0; while (length < count*4 && text[length]) ++length; return std::string(text,length); }
+
+    explicit Read(std::vector<uint32_t>& code) : code(code) {
+        if (code.size() < 5) return;
+        ids.resize(code[3]);
+        bool in_function = false;
+        for (uint32_t at = 5; at < code.size();) {
+            const uint32_t words = code[at]>>16,op = code[at] & 0xffffu; if (!words) break;
+            const uint32_t* const w = &code[at];
+            switch (op) {
+            case spv::OpName: ids[w[1]].name = Text(w+2,words-2); break;
+            case spv::OpMemberName: members[{w[1],w[2]}].name = Text(w+3,words-3); break;
+            case spv::OpDecorate:
+                switch (w[2]) {
+                case spv::DecorationBinding: ids[w[1]].binding = at+3; break;
+                case spv::DecorationDescriptorSet: ids[w[1]].set = at+3; break;
+                case spv::DecorationLocation: ids[w[1]].location = at+3; break;
+                case spv::DecorationBuiltIn: ids[w[1]].builtin = int(w[3]); break;
+                case spv::DecorationBlock: ids[w[1]].block = true; break;
+                case spv::DecorationNonWritable: ids[w[1]].no_write = true; break;
+                case spv::DecorationArrayStride: ids[w[1]].array_stride = w[3]; break;
+                default: break;
+                }
+                break;
+            case spv::OpMemberDecorate: {
+                Member& member = members[{w[1],w[2]}];
+                if (w[3] == spv::DecorationOffset) member.offset = w[4];
+                else if (w[3] == spv::DecorationMatrixStride) member.matrix_stride = w[4];
+                else if (w[3] == spv::DecorationBuiltIn) member.builtin = int(w[4]);
+                else if (w[3] == spv::DecorationNonWritable) member.no_write = true;
+                break; }
+            case spv::OpTypeBool: case spv::OpTypeInt: case spv::OpTypeFloat: case spv::OpTypeVector: case spv::OpTypeMatrix: case spv::OpTypeImage: case spv::OpTypeSampledImage:
+            case spv::OpTypeArray: case spv::OpTypeRuntimeArray: case spv::OpTypeStruct: case spv::OpTypePointer: ids[w[1]].op = uint16_t(op); ids[w[1]].at = at; break;
+            case spv::OpConstant: case spv::OpSpecConstant: ids[w[2]].op = uint16_t(op); ids[w[2]].at = at; break;
+            case spv::OpVariable: ids[w[2]].op = uint16_t(op); ids[w[2]].at = at; if (w[3] != spv::StorageClassFunction && w[3] != spv::StorageClassPrivate) variables.push_back(w[2]); break;
+            case spv::OpFunction: in_function = true; break;
+            case spv::OpLoad: case spv::OpAccessChain: case spv::OpInBoundsAccessChain: case spv::OpCopyObject: case spv::OpArrayLength: ids[w[3]].used = true; break;
+            case spv::OpStore: ids[w[1]].used = true; break;
+            case spv::OpImageTexelPointer: ids[w[3]].used = true; break;
+            case spv::OpFunctionCall: for (uint32_t i = 4; i < words; ++i) ids[w[i]].used = true; break;
+            default: break;
+            }
+            at += words;
+        }
+        (void)in_function;
+    }
+    const uint32_t* word(uint32_t id) const { return &code[ids[id].at]; }
+    uint32_t pointed(uint32_t variable) const { return word(word(variable)[1])[3]; }
+    uint32_t storage(uint32_t variable) const { return word(variable)[3]; }
+    uint32_t constant(uint32_t id) const { return word(id)[3]; }
+    uint32_t bytes(uint32_t type,uint32_t matrix_stride = 16) const {
+        const uint32_t* w = word(type);
+        switch (ids[type].op) {
+        case spv::OpTypeBool: return 4;
+        case spv::OpTypeInt: case spv::OpTypeFloat: return w[2]/8;
+        case spv::OpTypeVector: return w[3]*bytes(w[2]);
+        case spv::OpTypeMatrix: return w[3]*matrix_stride;
+        case spv::OpTypeArray: return constant(w[3])*(ids[type].array_stride ? ids[type].array_stride : bytes(w[2]));
+        case spv::OpTypeStruct: { uint32_t end = 0; const uint32_t count = (w[0]>>16)-2;
+            for (uint32_t m = 0; m < count; ++m) { const auto member = members.find({type,m}); if (member != members.end()) end = std::max(end,member->second.offset+bytes(w[2+m],member->second.matrix_stride ? member->second.matrix_stride : 16)); }
+            return end; }
+        default: return 0;
+        }
+    }
+    uint32_t slots(uint32_t type) const {          // locations an input or output takes
+        const uint32_t* w = word(type);
+        return ids[type].op == spv::OpTypeArray ? constant(w[3])*slots(w[2]) : ids[type].op == spv::OpTypeMatrix ? w[3] : 1;
+    }
+    char base(uint32_t type) const {
+        const uint32_t* w = word(type);
+        switch (ids[type].op) { case spv::OpTypeBool: return 'b'; case spv::OpTypeInt: return w[3] ? 'i' : 'u'; case spv::OpTypeFloat: return 'f';
+        case spv::OpTypeVector: case spv::OpTypeMatrix: case spv::OpTypeArray: return base(w[2]); default: return '?'; }
+    }
+};
+
+// Whether a declaration says where it is bound: what was not said was given a place by the translation, and stands at 0 to the renderer.
+static bool SaysBinding(const std::string& source,const std::string& name) {
+    const auto part = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    for (size_t at = source.find(name); at != std::string::npos; at = source.find(name,at+1)) {
+        if ((at && part(source[at-1])) || part(source[at+name.size()])) continue;
+        const size_t from = source.find_last_of(";}\n",at ? at-1 : 0);
+        const std::string statement = source.substr(from == std::string::npos ? 0 : from,at-(from == std::string::npos ? 0 : from));
+        if (statement.find("uniform") == std::string::npos && statement.find("buffer") == std::string::npos) continue;
+        return statement.find("binding") != std::string::npos;
+    }
+    return false;
+}
+
+static std::map<std::vector<uint32_t>,Layouts> layouts_made;
+
+static Layouts LayoutsFor(const std::vector<Resource>& resources) {
+    std::vector<VkDescriptorSetLayoutBinding> bindings[2]; std::vector<uint32_t> key;
+    for (const auto& one : resources) {
+        VkDescriptorSetLayoutBinding binding = {}; binding.binding = one.binding; binding.descriptorCount = 1; binding.stageFlags = one.stages;
+        binding.descriptorType = one.kind == Kind::Uniform ? (one.set == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) : one.kind == Kind::Storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+            one.kind == Kind::Image ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : one.kind == Kind::Texel ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[one.set].push_back(binding);
+        for (uint32_t word : {one.set,one.binding,uint32_t(binding.descriptorType),uint32_t(one.stages)}) key.push_back(word);
+    }
+    const auto known = layouts_made.find(key); if (known != layouts_made.end()) return known->second;
+    Layouts made; made.id = NewId();
+    for (int set = 0; set < 2; ++set) {
+        VkDescriptorSetLayoutCreateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO}; info.bindingCount = uint32_t(bindings[set].size()); info.pBindings = bindings[set].data();
+        Check(vkCreateDescriptorSetLayout(dev.device,&info,nullptr,&made.sets[set]),"making a descriptor layout");
+    }
+    VkPipelineLayoutCreateInfo info = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO}; info.setLayoutCount = 2; info.pSetLayouts = made.sets;
+    Check(vkCreatePipelineLayout(dev.device,&info,nullptr,&made.pipeline),"making a pipeline layout");
+    return layouts_made[key] = made;
+}
+
+static VkShaderModule ModuleOf(const std::vector<uint32_t>& code) {
+    VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; info.codeSize = code.size()*4; info.pCode = code.data();
+    VkShaderModule module; Check(vkCreateShaderModule(dev.device,&info,nullptr,&module),"making a shader");
+    return module;
+}
+
+// Gives the vertex shader's outputs their places by name, so that the fragment shader's inputs of the same names meet them.
+struct Varyings { std::map<std::string,uint32_t> places; uint32_t next = 0; };
+
+static void Bind(Program& program,int stage,VkShaderStageFlagBits flag,const std::string& source,Read& read,Varyings& varyings) {
+    for (const uint32_t variable : read.variables) {
+        const auto& id = read.ids[variable]; const uint32_t storage = read.storage(variable),type = read.pointed(variable);
+        if (storage == spv::StorageClassInput || storage == spv::StorageClassOutput) {
+            if (id.builtin >= 0 || !id.location) continue;
+            if (flag == VK_SHADER_STAGE_VERTEX_BIT && storage == spv::StorageClassInput) {
+                for (uint32_t i = 0; i < read.slots(type); ++i) { const uint32_t at = read.code[id.location]+i; if (at < MaxAttributes) { program.inputs |= 1u<<at; program.input_base[at] = read.base(type); } }
+            } else if (flag == VK_SHADER_STAGE_FRAGMENT_BIT && storage == spv::StorageClassOutput) {
+                if (id.used) for (uint32_t i = 0; i < read.slots(type); ++i) program.outputs |= 1u<<(read.code[id.location]+i);
+            } else {
+                const auto known = varyings.places.find(id.name);
+                uint32_t place;
+                if (known != varyings.places.end()) place = known->second; else { place = varyings.next; varyings.next += read.slots(type); varyings.places[id.name] = place; }
+                read.code[id.location] = place;
+            }
+            continue;
+        }
+        if (storage != spv::StorageClassUniformConstant && storage != spv::StorageClassUniform && storage != spv::StorageClassStorageBuffer) continue;
+        if (!id.used) continue;
+        const bool block = storage != spv::StorageClassUniformConstant;
+        const std::string name = block ? read.ids[type].name : id.name; const bool loose = block && name == "vk_loose";
+        int found = -1;
+        for (size_t r = 0; r < program.resources.size() && found < 0; ++r) if (loose ? program.resources[r].loose == stage : program.resources[r].loose < 0 && program.resources[r].name == name) found = int(r);
+        if (found < 0) {
+            Resource resource; resource.name = name; resource.loose = loose ? stage : -1;
+            const bool said = !loose && id.binding && SaysBinding(source,name);
+            resource.unit = said ? int(read.code[id.binding]) : 0;
+            if (block) {
+                resource.kind = storage == spv::StorageClassStorageBuffer ? Kind::Storage : Kind::Uniform; resource.bytes = (read.bytes(type)+15)/16*16;
+                if (resource.kind == Kind::Storage) {
+                    bool closed = true; const uint32_t count = (read.word(type)[0]>>16)-2;
+                    for (uint32_t m = 0; m < count; ++m) { const auto member = read.members.find({type,m}); closed = closed && ((member != read.members.end() && member->second.no_write) || id.no_write); }
+                    resource.written = !closed; program.stores = program.stores || resource.written;
+                }
+            } else {
+                const uint32_t image = read.ids[type].op == spv::OpTypeSampledImage ? read.word(type)[2] : type; const uint32_t* w = read.word(image);
+                const uint32_t dim = w[3]; const bool arrayed = w[5] != 0,many = w[6] != 0;
+                resource.kind = w[7] == 2 ? Kind::Image : dim == spv::DimBuffer ? Kind::Texel : Kind::Sampler; resource.shadow = w[4] == 1; resource.integer = read.base(w[2]) != 'f';
+                resource.view = dim == spv::Dim3D ? VK_IMAGE_VIEW_TYPE_3D : arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+                resource.target = dim == spv::DimBuffer ? GL_TEXTURE_BUFFER : dim == spv::Dim3D ? GL_TEXTURE_3D : many ? GL_TEXTURE_2D_MULTISAMPLE : arrayed ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
+                if (resource.kind == Kind::Image) { resource.written = !id.no_write; program.stores = true; }
+            }
+            found = int(program.resources.size()); program.resources.push_back(resource);
+        }
+        Resource& resource = program.resources[size_t(found)]; resource.stages |= flag; resource.bytes = std::max(resource.bytes,block ? (read.bytes(type)+15)/16*16 : 0u);
+        const auto uniform = [&](const std::string& called) -> LooseUniform& {
+            for (auto& one : program.uniforms) if (one.name == called) return one;
+            program.uniforms.emplace_back(); program.uniforms.back().name = called; return program.uniforms.back();
+        };
+        if (!block) uniform(name).resource = found;
+        else if (loose) {
+            const uint32_t* w = read.word(type); const uint32_t count = (w[0]>>16)-2;
+            for (uint32_t m = 0; m < count; ++m) {
+                const auto& member = read.members[{type,m}]; uint32_t of = w[2+m]; LooseUniform& one = uniform(member.name);
+                auto& place = one.places[stage]; place.used = true; place.offset = member.offset; place.matrix_stride = member.matrix_stride ? member.matrix_stride : 16;
+                one.base = read.base(of); one.count = 1;
+                if (read.ids[of].op == spv::OpTypeArray) { one.count = int(read.constant(read.word(of)[3])); place.array_stride = read.ids[of].array_stride; of = read.word(of)[2]; }
+                one.rows = one.columns = 1;
+                if (read.ids[of].op == spv::OpTypeMatrix) { one.columns = uint8_t(read.word(of)[3]); of = read.word(of)[2]; }
+                if (read.ids[of].op == spv::OpTypeVector) one.rows = uint8_t(read.word(of)[3]);
+            }
+        }
+    }
+}
+
+static void Place(Program& program,Read& read) {   // writes the bindings that were settled on back into the code
+    for (const uint32_t variable : read.variables) {
+        const auto& id = read.ids[variable]; const uint32_t storage = read.storage(variable);
+        if (!id.used || !id.binding || !id.set || (storage != spv::StorageClassUniformConstant && storage != spv::StorageClassUniform && storage != spv::StorageClassStorageBuffer)) continue;
+        const uint32_t type = read.pointed(variable); const bool block = storage != spv::StorageClassUniformConstant; const std::string name = block ? read.ids[type].name : id.name;
+        for (const auto& resource : program.resources)
+            if (name == "vk_loose" ? resource.loose == (&read.code == &program.stages[1].code ? 1 : 0) : resource.loose < 0 && resource.name == name) { read.code[id.binding] = resource.binding; read.code[id.set] = resource.set; }
+    }
+}
+
+struct Pending { std::shared_future<std::shared_ptr<Translated>> parts[2]; std::string sources[2]; int count = 0; };
+
+void ShaderSource(Shader& shader) { shader.compiled = true; shader.ok = true; shader.log.clear(); Translate(shader.type,shader.source,false); }
+
+void LinkProgram(Program& program) {
+    auto pending = std::make_shared<Pending>();
+    const Shader* vertex = nullptr,*fragment = nullptr,*compute = nullptr;
+    for (const Shader* shader : program.shaders) (shader->type == GL_VERTEX_SHADER ? vertex : shader->type == GL_FRAGMENT_SHADER ? fragment : compute) = shader;
+    program.compute = compute != nullptr; program.linked = false; program.log.clear();
+    if (compute) { pending->sources[0] = compute->source; pending->parts[0] = Translate(GL_COMPUTE_SHADER,compute->source,false); pending->count = 1; }
+    else if (vertex && fragment) {
+        pending->sources[0] = vertex->source; pending->sources[1] = fragment->source; program.vertex_source = vertex->source;
+        pending->parts[0] = Translate(GL_VERTEX_SHADER,vertex->source,false); pending->parts[1] = Translate(GL_FRAGMENT_SHADER,fragment->source,false); pending->count = 2;
+    } else { program.log = "a program needs a vertex and a fragment shader, or a compute shader"; return; }
+    program.pending = pending;
+}
+
+void FinishLink(Program& program) {
+    if (!program.pending) return;
+    const auto pending = std::static_pointer_cast<Pending>(program.pending); program.pending.reset();
+    for (int s = 0; s < pending->count; ++s) {
+        const auto done = pending->parts[s].get();
+        if (!done->ok) { program.log += done->log; Log("ERROR a shader could not be translated: %.1500s",done->log.c_str()); }
+        program.stages[s].code = done->code;
+    }
+    if (!program.log.empty()) return;
+    program.clips = pending->count == 2 && pending->sources[0].find("gl_ClipDistance") != std::string::npos;
+    std::vector<std::unique_ptr<Read>> read; Varyings varyings;
+    for (int s = 0; s < pending->count; ++s) {
+        read.emplace_back(new Read(program.stages[s].code));
+        Bind(program,s,program.compute ? VK_SHADER_STAGE_COMPUTE_BIT : s ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT,pending->sources[s],*read.back(),varyings);
+    }
+    // Uniform blocks go in the first set, where each draw may say anew where they start; what is over goes with the textures.
+    uint32_t next[2] = {0,0};
+    for (size_t r = 0; r < program.resources.size(); ++r) {
+        Resource& resource = program.resources[r];
+        resource.set = resource.kind == Kind::Uniform && next[0] < std::min(MaxDynamicUniforms,dev.properties.limits.maxDescriptorSetUniformBuffersDynamic) ? 0u : 1u;
+        resource.binding = next[resource.set]++; (resource.set ? program.textures_set : program.uniforms_set).push_back(uint32_t(r));
+        if (resource.kind == Kind::Sampler || resource.kind == Kind::Texel) program.units |= 1ull<<resource.unit;
+        if (resource.loose >= 0) program.loose[resource.loose].assign(resource.bytes,0);
+    }
+    program.hash = 0x70726f67ull;
+    for (int s = 0; s < pending->count; ++s) {
+        Place(program,*read[size_t(s)]);
+        program.stages[s].hash = Mix(0x7374616765ull+uint64_t(s),program.stages[s].code.data(),program.stages[s].code.size()*4);
+        program.hash = Mix(program.hash,&program.stages[s].hash,8);
+        program.stages[s].module = ModuleOf(program.stages[s].code);
+    }
+    program.layouts = LayoutsFor(program.resources);
+    GLint location = 0;
+    for (size_t u = 0; u < program.uniforms.size(); ++u) {
+        auto& uniform = program.uniforms[u]; uniform.location = location; location += uniform.count;
+        for (int e = 0; e < uniform.count; ++e) { program.by_location.push_back({int(u),e}); program.locations[uniform.name+"["+std::to_string(e)+"]"] = uniform.location+e; }
+        program.locations[uniform.name] = uniform.location;
+    }
+    program.linked = true;
+    PreparePipelines(program);
+}
+
+VkShaderModule PointsModule(Program& program) {
+    if (program.points) return program.points;
+    const auto done = Translate(GL_VERTEX_SHADER,program.vertex_source,true).get();
+    if (!done->ok) { Log("ERROR a shader for points could not be translated: %s",done->log.c_str()); return program.stages[0].module; }
+    // The same names, so the same places: read it against what the program has settled on.
+    std::vector<uint32_t> code = done->code,fragment = program.stages[1].code; Read read(code),other(fragment);
+    Varyings varyings;
+    for (const uint32_t variable : other.variables) { const auto& id = other.ids[variable]; if (other.storage(variable) == spv::StorageClassInput && id.builtin < 0 && id.location) { varyings.places[id.name] = fragment[id.location]; varyings.next = std::max(varyings.next,fragment[id.location]+other.slots(other.pointed(variable))); } }
+    varyings.next = std::max(varyings.next,24u);
+    for (const uint32_t variable : read.variables) {
+        const auto& id = read.ids[variable];
+        if (read.storage(variable) == spv::StorageClassOutput && id.builtin < 0 && id.location) { const auto known = varyings.places.find(id.name); code[id.location] = known != varyings.places.end() ? known->second : varyings.next++; }
+        if (!id.used || !id.binding || !id.set) continue;
+        const uint32_t type = read.pointed(variable); const bool block = read.storage(variable) != spv::StorageClassUniformConstant; const std::string name = block ? read.ids[type].name : id.name;
+        for (const auto& resource : program.resources) if (name == "vk_loose" ? resource.loose == 0 : resource.loose < 0 && resource.name == name) { code[id.binding] = resource.binding; code[id.set] = resource.set; }
+    }
+    return program.points = ModuleOf(code);
+}
+
+void DestroyProgram(Program& program) {
+    if (program.pending) FinishLink(program);
+    ForgetPipelines(program);
+    for (auto& stage : program.stages) if (stage.module) vkDestroyShaderModule(dev.device,stage.module,nullptr);
+    if (program.points) vkDestroyShaderModule(dev.device,program.points,nullptr);
+    for (Shader* shader : program.shaders) if (--shader->uses == 0 && shader->doomed) shaders.drop(shader->name);
+    program.shaders.clear();
+}
+
+void ClosePrograms() {
+    for (auto& program : programs.held) if (program) DestroyProgram(*program);
+    programs = Names<Program>(); shaders = Names<Shader>();
+    for (const auto& one : layouts_made) { for (VkDescriptorSetLayout set : one.second.sets) vkDestroyDescriptorSetLayout(dev.device,set,nullptr); vkDestroyPipelineLayout(dev.device,one.second.pipeline,nullptr); }
+    layouts_made.clear();
+}
+
+// ---- what the renderer calls -------------------------------------------------------------------------------------------
+
+static GLuint GLAD_API_PTR CreateShader(GLenum type) {
+    if (type != GL_VERTEX_SHADER && type != GL_FRAGMENT_SHADER && type != GL_COMPUTE_SHADER) { Unsupported("shader type %x",type); return 0; }
+    const GLuint name = shaders.add(); shaders.get(name)->type = type; return name;
+}
+static void GLAD_API_PTR ShaderSourceText(GLuint name,GLsizei count,const GLchar* const* strings,const GLint* lengths) {
+    Shader* shader = shaders.get(name); if (!shader) { RaiseError(GL_INVALID_VALUE); return; }
+    shader->source.clear();
+    for (GLsizei i = 0; i < count; ++i) if (lengths && lengths[i] >= 0) shader->source.append(strings[i],size_t(lengths[i])); else shader->source.append(strings[i]);
+    while (!shader->source.empty() && !shader->source.back()) shader->source.pop_back();
+}
+static void GLAD_API_PTR CompileShader(GLuint name) { if (Shader* shader = shaders.get(name)) ShaderSource(*shader); }
+static void GLAD_API_PTR DeleteShader(GLuint name) { if (Shader* shader = shaders.get(name)) { if (shader->uses) shader->doomed = true; else shaders.drop(name); } }
+static void GLAD_API_PTR GetShaderiv(GLuint name,GLenum what,GLint* value) {
+    const Shader* shader = shaders.get(name); if (!shader) { RaiseError(GL_INVALID_VALUE); return; }
+    // Whether it can be translated is told when its program is linked, so that many can be translated at once.
+    *value = what == GL_COMPILE_STATUS ? GLint(shader->ok) : what == GL_INFO_LOG_LENGTH ? GLint(shader->log.size()+1) : what == GL_SHADER_TYPE ? GLint(shader->type) : 0;
+}
+static void Copy(const std::string& log,GLsizei room,GLsizei* length,GLchar* into) {
+    const size_t count = room > 0 ? std::min(log.size(),size_t(room-1)) : 0;
+    if (room > 0) { std::memcpy(into,log.data(),count); into[count] = 0; }
+    if (length) *length = GLsizei(count);
+}
+static void GLAD_API_PTR GetShaderInfoLog(GLuint name,GLsizei room,GLsizei* length,GLchar* into) { if (const Shader* shader = shaders.get(name)) Copy(shader->log,room,length,into); }
+static GLuint GLAD_API_PTR CreateProgram() { return programs.add(); }
+static void GLAD_API_PTR AttachShader(GLuint name,GLuint shader_name) {
+    Program* program = programs.get(name); Shader* shader = shaders.get(shader_name); if (!program || !shader) { RaiseError(GL_INVALID_VALUE); return; }
+    program->shaders.push_back(shader); ++shader->uses;
+}
+static void GLAD_API_PTR Link(GLuint name) { if (Program* program = programs.get(name)) LinkProgram(*program); }
+static void GLAD_API_PTR DeleteProgram(GLuint name) {
+    Program* program = programs.get(name); if (!program) return;
+    if (gl.program == program) { program->doomed = true; return; }
+    DestroyProgram(*program); programs.drop(name);
+}
+static void GLAD_API_PTR GetProgramiv(GLuint name,GLenum what,GLint* value) {
+    Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return; }
+    FinishLink(*program);
+    *value = what == GL_LINK_STATUS || what == GL_VALIDATE_STATUS ? GLint(program->linked) : what == GL_INFO_LOG_LENGTH ? GLint(program->log.size()+1) : 0;
+}
+static void GLAD_API_PTR GetProgramInfoLog(GLuint name,GLsizei room,GLsizei* length,GLchar* into) { if (Program* program = programs.get(name)) { FinishLink(*program); Copy(program->log,room,length,into); } }
+static void GLAD_API_PTR UseProgram(GLuint name) {
+    Program* program = name ? programs.get(name) : nullptr;
+    if (name && !program) { RaiseError(GL_INVALID_VALUE); return; }
+    if (program == gl.program) return;
+    if (program) FinishLink(*program);
+    Program* const before = gl.program; gl.program = program; dirty |= DirtyPipeline|DirtyUniforms|DirtyTextures|DirtyVertex;
+    if (before && before->doomed) { DestroyProgram(*before); programs.drop(before->name); }
+}
+static GLint GLAD_API_PTR GetUniformLocation(GLuint name,const GLchar* called) {
+    Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return -1; }
+    FinishLink(*program);
+    const auto known = program->locations.find(called); return known == program->locations.end() ? -1 : known->second;
+}
+static GLuint GLAD_API_PTR GetUniformBlockIndex(GLuint name,const GLchar* called) {
+    Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return GL_INVALID_INDEX; }
+    FinishLink(*program);
+    for (size_t r = 0; r < program->resources.size(); ++r) if (program->resources[r].kind == Kind::Uniform && program->resources[r].loose < 0 && program->resources[r].name == called) return GLuint(r);
+    return GL_INVALID_INDEX;
+}
+static void GLAD_API_PTR UniformBlockBinding(GLuint name,GLuint index,GLuint binding) {
+    Program* program = programs.get(name); if (!program || index >= program->resources.size() || binding >= MaxUniformBindings) { RaiseError(GL_INVALID_VALUE); return; }
+    program->resources[index].unit = int(binding); dirty |= DirtyUniforms;
+}
+
+// Values for a uniform, put where each stage keeps it. The components of one element stand together in the source.
+static void Set(GLint location,GLsizei count,int rows,int columns,char given,const void* data) {
+    if (location < 0) return;
+    Program* program = gl.program; if (!program || size_t(location) >= program->by_location.size()) { RaiseError(GL_INVALID_OPERATION); return; }
+    const auto& at = program->by_location[size_t(location)]; const LooseUniform& uniform = program->uniforms[size_t(at.first)];
+    const uint32_t* source = static_cast<const uint32_t*>(data);
+    if (uniform.resource >= 0) {
+        Resource& resource = program->resources[size_t(uniform.resource)];
+        if (resource.unit != int(source[0])) {
+            if (source[0] >= MaxUnits) { Unsupported("texture unit %u",source[0]); return; }
+            resource.unit = int(source[0]); program->units = 0;
+            for (const auto& one : program->resources) if (one.kind == Kind::Sampler || one.kind == Kind::Texel) program->units |= 1ull<<one.unit;
+            program->set_state = 0; dirty |= DirtyTextures;
+        }
+        return;
+    }
+    if (rows != uniform.rows || columns != uniform.columns) { RaiseError(GL_INVALID_OPERATION); return; }
+    count = std::min(count,uniform.count-at.second);
+    for (int stage = 0; stage < 2; ++stage) {
+        const auto& place = uniform.places[stage]; if (!place.used) continue;
+        uint8_t* const base = program->loose[stage].data()+place.offset+size_t(at.second)*place.array_stride;
+        for (GLsizei e = 0; e < count; ++e) for (int c = 0; c < columns; ++c) {
+            uint32_t words[4]; const uint32_t* from = source+(size_t(e)*columns+c)*rows;
+            if (uniform.base == 'b') { for (int r = 0; r < rows; ++r) { float real; std::memcpy(&real,&from[r],4); words[r] = given == 'f' ? real != 0 : from[r] != 0; } from = words; }
+            uint8_t* const into = base+size_t(e)*place.array_stride+size_t(c)*place.matrix_stride;
+            if (std::memcmp(into,from,size_t(rows)*4)) { std::memcpy(into,from,size_t(rows)*4); program->loose_dirty[stage] = true; dirty |= DirtyUniforms; }
+        }
+    }
+}
+static void GLAD_API_PTR Uniform1f(GLint at,GLfloat x) { Set(at,1,1,1,'f',&x); }
+static void GLAD_API_PTR Uniform2f(GLint at,GLfloat x,GLfloat y) { const float v[2] = {x,y}; Set(at,1,2,1,'f',v); }
+static void GLAD_API_PTR Uniform3f(GLint at,GLfloat x,GLfloat y,GLfloat z) { const float v[3] = {x,y,z}; Set(at,1,3,1,'f',v); }
+static void GLAD_API_PTR Uniform4f(GLint at,GLfloat x,GLfloat y,GLfloat z,GLfloat w) { const float v[4] = {x,y,z,w}; Set(at,1,4,1,'f',v); }
+static void GLAD_API_PTR Uniform1i(GLint at,GLint x) { Set(at,1,1,1,'i',&x); }
+static void GLAD_API_PTR Uniform2i(GLint at,GLint x,GLint y) { const GLint v[2] = {x,y}; Set(at,1,2,1,'i',v); }
+static void GLAD_API_PTR Uniform3i(GLint at,GLint x,GLint y,GLint z) { const GLint v[3] = {x,y,z}; Set(at,1,3,1,'i',v); }
+static void GLAD_API_PTR Uniform4i(GLint at,GLint x,GLint y,GLint z,GLint w) { const GLint v[4] = {x,y,z,w}; Set(at,1,4,1,'i',v); }
+static void GLAD_API_PTR Uniform1ui(GLint at,GLuint x) { Set(at,1,1,1,'u',&x); }
+static void GLAD_API_PTR Uniform1fv(GLint at,GLsizei n,const GLfloat* v) { Set(at,n,1,1,'f',v); }
+static void GLAD_API_PTR Uniform2fv(GLint at,GLsizei n,const GLfloat* v) { Set(at,n,2,1,'f',v); }
+static void GLAD_API_PTR Uniform3fv(GLint at,GLsizei n,const GLfloat* v) { Set(at,n,3,1,'f',v); }
+static void GLAD_API_PTR Uniform4fv(GLint at,GLsizei n,const GLfloat* v) { Set(at,n,4,1,'f',v); }
+static void GLAD_API_PTR Uniform1iv(GLint at,GLsizei n,const GLint* v) { Set(at,n,1,1,'i',v); }
+static void GLAD_API_PTR Uniform4iv(GLint at,GLsizei n,const GLint* v) { Set(at,n,4,1,'i',v); }
+static void Matrix(GLint at,GLsizei count,int side,GLboolean turned,const GLfloat* v) {
+    if (!turned) { Set(at,count,side,side,'f',v); return; }
+    std::vector<float> other(size_t(count)*side*side);
+    for (GLsizei e = 0; e < count; ++e) for (int c = 0; c < side; ++c) for (int r = 0; r < side; ++r) other[size_t((e*side+c)*side+r)] = v[(e*side+r)*side+c];
+    Set(at,count,side,side,'f',other.data());
+}
+static void GLAD_API_PTR UniformMatrix3fv(GLint at,GLsizei n,GLboolean turned,const GLfloat* v) { Matrix(at,n,3,turned,v); }
+static void GLAD_API_PTR UniformMatrix4fv(GLint at,GLsizei n,GLboolean turned,const GLfloat* v) { Matrix(at,n,4,turned,v); }
+
+#define ENTRY(name) {"gl" #name,reinterpret_cast<GLADapiproc>(name)}
+extern const struct ObjectEntry { const char* name; GLADapiproc call; } shader_entries[] = {
+    ENTRY(CreateShader),{"glShaderSource",reinterpret_cast<GLADapiproc>(ShaderSourceText)},ENTRY(CompileShader),ENTRY(DeleteShader),ENTRY(GetShaderiv),ENTRY(GetShaderInfoLog),
+    ENTRY(CreateProgram),ENTRY(AttachShader),{"glLinkProgram",reinterpret_cast<GLADapiproc>(Link)},ENTRY(DeleteProgram),ENTRY(GetProgramiv),ENTRY(GetProgramInfoLog),ENTRY(UseProgram),
+    ENTRY(GetUniformLocation),ENTRY(GetUniformBlockIndex),ENTRY(UniformBlockBinding),
+    ENTRY(Uniform1f),ENTRY(Uniform2f),ENTRY(Uniform3f),ENTRY(Uniform4f),ENTRY(Uniform1i),ENTRY(Uniform2i),ENTRY(Uniform3i),ENTRY(Uniform4i),ENTRY(Uniform1ui),
+    ENTRY(Uniform1fv),ENTRY(Uniform2fv),ENTRY(Uniform3fv),ENTRY(Uniform4fv),ENTRY(Uniform1iv),ENTRY(Uniform4iv),ENTRY(UniformMatrix3fv),ENTRY(UniformMatrix4fv),
+};
+extern const size_t shader_entry_count = sizeof(shader_entries)/sizeof(shader_entries[0]);
+
+}

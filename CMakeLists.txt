@@ -121,6 +121,13 @@ IF (WIN32)
 		"${CMAKE_SOURCE_DIR}/thirdparty/OpenAL/libs/${OPENAL_ARCH_DIR}")
 ENDIF ()
 
+# The Vulkan device needs the shader compiler that is kept in thirdparty as a 64-bit Windows library.
+if (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT USE_SDL)
+	option(D3_VULKAN "Build the Vulkan device beside OpenGL (chosen with -vulkan)" ON)
+else()
+	set(D3_VULKAN OFF)
+endif()
+
 MESSAGE("Install will copy files to ${D3_GAMEDIR}")
 
 include_directories("lib" "Descent3" "netcon/includes" ${PLATFORM_INCLUDES})
@@ -328,6 +335,16 @@ IF (APPLE)
 ENDIF()
 
 target_link_libraries(Descent3Mastered ${PLATFORM_LIBS})
+if (D3_VULKAN)
+	target_compile_definitions(Descent3Mastered PRIVATE D3_VULKAN)
+	target_include_directories(Descent3Mastered PRIVATE
+		"${CMAKE_SOURCE_DIR}/thirdparty/vulkan"
+		"${CMAKE_SOURCE_DIR}/thirdparty/vulkan/Vulkan-Headers/include"
+		"${CMAKE_SOURCE_DIR}/thirdparty/glslang/include")
+	target_link_libraries(Descent3Mastered
+		"${CMAKE_SOURCE_DIR}/thirdparty/glslang/lib/Win64/glslang.lib"
+		"${CMAKE_SOURCE_DIR}/thirdparty/glslang/lib/Win64/glslang-default-resource-limits.lib")
+endif()
 	
 target_compile_definitions(Descent3Mastered PUBLIC -DMONO "$<$<CONFIG:RELEASE>:RELEASE>")
 target_compile_definitions(Descent3Mastered PUBLIC -DMONO "$<$<CONFIG:MINSIZEREL>:RELEASE>")

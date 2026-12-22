@@ -53,4 +53,15 @@ SET (RENDERER_SOURCES
 		renderer/setup.cpp
 		renderer/transforms.cpp)
 
+# The Vulkan device under the renderer, chosen with -vulkan when the game is started.
+if (D3_VULKAN)
+	list(APPEND RENDERER_SOURCES
+		renderer/vk_device.h
+		renderer/vk_local.h
+		renderer/vk_device.cpp
+		renderer/vk_objects.cpp
+		renderer/vk_shader.cpp
+		renderer/vk_draw.cpp)
+endif()
+
 set (RENDERER_SOURCES ${RENDERER_SOURCES} PARENT_SCOPE)

@@ -365,6 +365,31 @@ die:
 // Check for OpenGL support, and start er up
 int GL4Renderer::Setup(HDC glhdc)
 {
+#if defined(D3_VULKAN)
+	// The calls GLAD holds lead to one device or the other: they are looked up
+	// again when the renderer is started on the one it did not run on before.
+	static bool loaded_for_vulkan = false;
+	if (FindArg("-vulkan"))
+	{
+		char why[256] = "";
+		if (VK_Start(hOpenGLWnd, why, sizeof(why)))
+		{
+			if (gladLoadGL(VK_Load) && GLAD_GL_VERSION_4_5)
+			{
+				dwglSwapIntervalEXT = VK_SetSwapInterval;
+				dwglGetSwapIntervalEXT = VK_SwapInterval;
+				Already_loaded = loaded_for_vulkan = true;
+				return 1;
+			}
+			VK_Stop();
+			loaded_for_vulkan = true;
+			snprintf(why, sizeof(why), "its calls could not be loaded");
+		}
+		mprintf((0, "Vulkan is not used (%s); OpenGL is.\n", why));
+	}
+	if (loaded_for_vulkan)
+		Already_loaded = loaded_for_vulkan = false;
+#endif
 	if (!GL_GetWGLExtensionProcs())
 	{
 		mprintf((0, "Dummy GL context failed!\n"));
@@ -925,9 +950,15 @@ void GL4Renderer::Close()
 	}
 	GLWindow = nullptr;
 #elif defined(WIN32)
-	wglMakeCurrent(NULL, NULL);
-
-	wglDeleteContext(ResourceContext);
+	if (!VK_Active())
+	{
+		wglMakeCurrent(NULL, NULL);
+		wglDeleteContext(ResourceContext);
+	}
+#if defined(D3_VULKAN)
+	else
+		VK_Stop();
+#endif
 #elif defined(__LINUX__)
 	// SDL_Quit() handles this for us.
 #else
@@ -954,6 +985,7 @@ void GL4Renderer::ThreadMakeCurrent(bool current)
 	if (!SDL_GL_MakeCurrent(GLWindow, current ? GLContext : nullptr))
 		Error("GL4Renderer::ThreadMakeCurrent failed: %s", SDL_GetError());
 #elif defined(WIN32)
+	if (VK_Active()) return;
 	if (!wglMakeCurrent(current ? hOpenGLDC : nullptr, current ? ResourceContext : nullptr))
 		Error("GL4Renderer::ThreadMakeCurrent failed: %lu", GetLastError());
 #endif

@@ -2459,6 +2459,10 @@ void GL4Renderer::EndPostPresentFrame()
 	{
 		PERF_MARKER_SCOPE("Renderer.Flip.SwapBuffers");
 		GL4PerfPresentState("BeforeSwap", framebuffer_current_draw, display_image.composing());
+#if defined(D3_VULKAN)
+		if (VK_Active()) VK_Present();
+		else
+#endif
 		SwapBuffers((HDC)hOpenGLDC);
 	}
 #elif defined(__LINUX__)

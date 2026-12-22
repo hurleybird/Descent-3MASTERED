@@ -22,6 +22,7 @@
 
 #pragma once
 #include <glad/gl.h>
+#include "vk_device.h"
 #include "pserror.h"
 #include "SceneView.h"
 
