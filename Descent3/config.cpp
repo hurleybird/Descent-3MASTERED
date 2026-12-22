@@ -2378,7 +2378,7 @@ struct details_menu
 	int motion_blur_applied_index;
 	bool* cockpit, * weather, * skyboxes, * draw_distance;
 	bool* dynamic_shadows, * soft_shadows, * angle_falloff, * light_smoothing, * dynamic_bounce, * baked_lighting, * mirror_lighting;
-	bool* lamp_lighting, * lamp_cache, * lamp_movers;
+	bool* lamp_lighting, * lamp_cache, * lamp_movers, * lamp_response;
 	short* motion_blur_strength;
 
 	static float SliderValue(short value)
@@ -2453,12 +2453,12 @@ struct details_menu
 		// per-pixel lighting, and those after the first need the first; the
 		// smoothing is of the angle falloff. A mirror shows the world by
 		// baked light and unshadowed emitters, which is far less work, unless
-		// it is asked to show all the main view does. The last two are tests.
+		// it is asked to show all the main view does. The last five are tests.
 		// Baked lighting unticked, nothing baked lights anything, and what the
 		// dynamic lights do is seen alone. Lamp lighting ticked, and shadows
 		// with it, a level's own lamps light its rooms in place of what was
 		// baked from them; what is outdoors keeps its baked light.
-		sheet->NewGroup("Dynamic lights", 0, 95);
+		sheet->NewGroup("Dynamic lights", 0, 88);
 		dynamic_shadows = sheet->AddLongCheckBox("Shadows", Render_preferred_state.dynamic_shadows);
 		soft_shadows = sheet->AddLongCheckBox("Soft shadows", Render_preferred_state.soft_shadows);
 		angle_falloff = sheet->AddLongCheckBox("Angle falloff", Render_preferred_state.light_angle_falloff);
@@ -2469,6 +2469,7 @@ struct details_menu
 		lamp_lighting = sheet->AddLongCheckBox("Lamp lighting (test)", Render_preferred_state.lamp_lighting);
 		lamp_cache = sheet->AddLongCheckBox("Lamp cache (test)", Render_preferred_state.lamp_cache);
 		lamp_movers = sheet->AddLongCheckBox("Cache movers (test)", Render_preferred_state.lamp_movers);
+		lamp_response = sheet->AddLongCheckBox("Lamp look (test)", Render_preferred_state.lamp_response);
 		return sheet;
 	};
 
@@ -2490,11 +2491,13 @@ struct details_menu
 			Render_preferred_state.dynamic_bounce != *dynamic_bounce || Render_preferred_state.baked_lighting != *baked_lighting ||
 			Render_preferred_state.light_angle_falloff != *angle_falloff || Render_preferred_state.light_smoothing != *light_smoothing ||
 			Render_preferred_state.mirror_lighting != *mirror_lighting || Render_preferred_state.lamp_lighting != *lamp_lighting ||
-			Render_preferred_state.lamp_cache != *lamp_cache || Render_preferred_state.lamp_movers != *lamp_movers)
+			Render_preferred_state.lamp_cache != *lamp_cache || Render_preferred_state.lamp_movers != *lamp_movers ||
+			Render_preferred_state.lamp_response != *lamp_response)
 		{
 			Render_preferred_state.lamp_lighting = *lamp_lighting;
 			Render_preferred_state.lamp_cache = *lamp_cache;
 			Render_preferred_state.lamp_movers = *lamp_movers;
+			Render_preferred_state.lamp_response = *lamp_response;
 			Render_preferred_state.mirror_lighting = *mirror_lighting;
 			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
 			Render_preferred_state.soft_shadows = *soft_shadows;
@@ -2550,11 +2553,12 @@ struct details_menu
 		if (sheet->HasChanged(dynamic_shadows) || sheet->HasChanged(soft_shadows) || sheet->HasChanged(dynamic_bounce) ||
 			sheet->HasChanged(baked_lighting) || sheet->HasChanged(angle_falloff) || sheet->HasChanged(light_smoothing) ||
 			sheet->HasChanged(mirror_lighting) || sheet->HasChanged(lamp_lighting) || sheet->HasChanged(lamp_cache) ||
-			sheet->HasChanged(lamp_movers))
+			sheet->HasChanged(lamp_movers) || sheet->HasChanged(lamp_response))
 		{
 			Render_preferred_state.lamp_lighting = *lamp_lighting;
 			Render_preferred_state.lamp_cache = *lamp_cache;
 			Render_preferred_state.lamp_movers = *lamp_movers;
+			Render_preferred_state.lamp_response = *lamp_response;
 			Render_preferred_state.mirror_lighting = *mirror_lighting;
 			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
 			Render_preferred_state.soft_shadows = *soft_shadows;
@@ -2600,6 +2604,8 @@ static void ConfigCaptureSetDynamicLights()
 		*details.lamp_cache = bits[8] == '1';
 	if (bits[3] && bits[4] && bits[5] && bits[6] && bits[7] && bits[8] && bits[9])
 		*details.lamp_movers = bits[9] == '1';
+	if (strlen(bits) > 10)
+		*details.lamp_response = bits[10] == '1';
 	details.sheet->UpdateChanges();
 	AutomatedCaptureLog("detail menu set dynamic lights %s", bits);
 }

@@ -911,6 +911,8 @@ void LoadGameSettings()
 	// A trial within that one: the lamps' light on the mine's own surfaces
 	// is worked out once and kept, unless it is asked for pixel by pixel.
 	Render_preferred_state.lamp_cache = !FindArg("-no-lamp-cache");
+	// How that light is shown: as a screen shows light, or straight and cut off at full.
+	Render_preferred_state.lamp_response = !FindArg("-no-lamp-response");
 	// And one within that: what moves throws its shadows of the kept light all the same.
 	Render_preferred_state.lamp_movers = !FindArg("-no-lamp-mover-shadows");
 	if (FindArg("-noperpixellighting") || FindArg("-no-per-pixel-lighting"))

@@ -269,8 +269,10 @@ void GL4Renderer::PrepareSceneLampBakeProgram() {
         "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n"+
         Disc("SCENE_SHADOW_SEARCH",search,true)+Disc("SCENE_SHADOW_TAPS",taps,false)+
         Disc("SCENE_SHADOW_SEARCH_FEW",4,true)+Disc("SCENE_SHADOW_TAPS_FEW",4,false)+
-        // Every lamp is asked in full here, however little it gives.
-        "#define SCENE_SHADOW_DIM 0.0\n#define SCENE_SHADOW_MID 0.0\n#define SCENE_SHADOW_DEBUG 0\n#define SCENE_SHADING_DEBUG 0\n"
+        // Every lamp is asked in full here, however little it gives: what is
+        // under half a display step shown straight is several as the lamps are shown.
+        SceneLightResponseDefinitions()+
+        "#define SCENE_SHADOW_UNSEEN .00005\n#define SCENE_LAMP_UNSEEN .00005\n#define SCENE_SHADOW_DIM 0.0\n#define SCENE_SHADOW_MID 0.0\n#define SCENE_SHADOW_DEBUG 0\n#define SCENE_SHADING_DEBUG 0\n"
         "#define SCENE_BOUNCE 0\n#define SCENE_HIGHLIGHTS 0\n#define SCENE_UNLIT_PASS 0\n#define SCENE_LAMP_BAKE 1\n"
         "#define SCENE_LAMP_TURNS "+std::to_string(turns)+"\n");
     fragment += R"GLSL(

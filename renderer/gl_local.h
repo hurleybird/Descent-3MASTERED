@@ -175,7 +175,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
-		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_lamps_kept = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -325,7 +325,8 @@ class GL4Renderer : public IRenderer
 	void BindSceneLampCache();
 	uint32_t SceneLampCacheTable(int32_t room) const;
 	void DestroySceneLampCache();
-	static const char* SceneLightingSource();  // the text every program that works light out starts with
+	static const char* SceneLightingSource();
+	static std::string SceneLightResponseDefinitions(); // how lamp-lit light is shown, wherever that source is compiled for shadows  // the text every program that works light out starts with
 	// The shadows moving things throw of the lamps' light where that light is
 	// kept (gl_scene_mover_shadows.cpp): a small map of each such thing for
 	// each of the lamps that light it most, and a table that tells each

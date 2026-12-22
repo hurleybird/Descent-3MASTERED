@@ -173,6 +173,38 @@ int sceneLampsFrom() {
     if (scene_lamps_off > 0.0 || (scene_lamps_off < 0.0 && sceneOutdoors())) return int(abs(scene_lamps_off))-1;
     return 2147483647;
 }
+#if SCENE_SHADOW_RECEIVER
+// Where the level's lamps light, light adds up as light does, and is shown as
+// a screen shows it: by about its square root. That is what the baked light
+// was, too: over the retail levels it goes as the root of what the lamps give,
+// so shown straight they leave everything dim black. The size of this is one
+// more than the record the lamps start at; below nothing it is for what is
+// indoors only; nothing shows light straight, cut off at full. The ship's
+// beam, weapon fire, the light a panel was given and the rest are as they are
+// to show already: it is the squares of what each shows that add up, so one
+// that lights alone looks as it always did, and none ever darkens another.
+uniform float scene_light_response;
+// One where this face is itself a lit panel (trial).
+float scene_panel = 0.0;
+bool sceneLightResponds() { return scene_light_response > 0.0 || (scene_light_response < 0.0 && !sceneOutdoors()); }
+float sceneLightShown(float light) { return SCENE_LIGHT_EXPOSURE*(sqrt(light+SCENE_LIGHT_TOE)-sqrt(SCENE_LIGHT_TOE)); }
+// The lamps' whole colour goes by its brightest part, so that they keep their own.
+vec3 sceneLampsShown(vec3 light) {
+    float most = max(light.r,max(light.g,light.b));
+    return most > 0.0 ? light*(sceneLightShown(most)/most) : vec3(0.0);
+}
+// What is past the knee closes in on full instead of being cut off there, hue
+// and all, and what it was past it by turns it toward white, as a light too
+// bright to look at is. What gives light itself is left as bright as it was
+// made, up to full.
+vec3 sceneLightRounded(vec3 color) {
+    float most = max(color.r,max(color.g,color.b));
+    float knee = scene_panel != 0.0 ? 1.0 : SCENE_LIGHT_KNEE;
+    if (most <= knee) return color;
+    float shown = knee < 1.0 ? 1.0-(1.0-knee)*exp((knee-most)/(1.0-knee)) : 1.0;
+    return mix(vec3(shown),color*(shown/most),1.0/(1.0+SCENE_LIGHT_SPILL*(most-shown)));
+}
+#endif
 int sceneInfluenceLight(ivec2 influences,int index) {
 #if SCENE_INLINE_LIGHTS
     if(polygon_light_table==0 && influences.y<=4) return draw_light_indices[index]*4;
@@ -248,8 +280,6 @@ vec3 scene_count_trace = vec3(0.0);
 #if SCENE_SHADING_DEBUG == 9 || SCENE_SHADING_DEBUG == 10
 vec3 scene_mover_trace = vec3(0.0);
 #endif
-// One where this face is itself a lit panel (trial).
-float scene_panel = 0.0;
 vec3 scene_shadow_position;  // this fragment's place in the world, inside its own triangle
 // The same for every emitter of a fragment, and set before they are gone
 // over: the maps' side in texels, and the turn the fragment gives a sized
@@ -632,6 +662,7 @@ vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
     // was: what got past them as the light that is kept was worked out, which holds a door as it stood shut.
     float weight = 0.0, lets = 1.0, was = 1.0, given = 0.0;
     int listed = -1;  // whether the surface's own list holds the lamp: not yet asked, no, yes
+    float unseen = sceneLightResponds() ? SCENE_LAMP_UNSEEN : SCENE_SHADOW_UNSEEN;
     vec3 color = vec3(0.0);
     for (int i = 0; i <= count; ++i) {
         int shadow = 0;
@@ -677,15 +708,15 @@ vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
             if (given > 0.0) given *= sceneEmitterFacing(position_radius,traits);
             color = color_falloff.rgb;
             weight = abs(given)*max(abs(color.r),max(abs(color.g),abs(color.b)));
-            if (weight > .002) {
+            if (weight > unseen) {
                 float seen = sceneEmitterSeen(position_radius,traits);
                 if (seen > 0.0) given *= seen;
                 else weight = 0.0;
             }
-            if (!(weight > .002)) given = 0.0;
+            if (!(weight > unseen)) given = 0.0;
 #endif
         }
-        if (!(weight > .002)) continue;
+        if (!(weight > unseen)) continue;
         vec4 more = texelFetch(scene_mover_table,shadow+3);
         // A door that is kept as shut: its shadow as it stood is in the kept light, and in no other.
         bool stood = more.x >= 0.0 && light >= kept_from && was > 0.0;
@@ -774,7 +805,8 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     // light is summed apart: a shadow is taken off it, never off another
     // emitter's light.
     vec3 lamp_color = vec3(0.0);
-    int lamps_apart = scene_mover_lamps > 0.0 ? int(scene_mover_lamps)-1 : 2147483647;
+    bool responds = sceneLightResponds();
+    int lamps_apart = scene_mover_lamps > 0.0 ? int(scene_mover_lamps)-1 : responds ? int(abs(scene_light_response))-1 : 2147483647;
     if (scene_lamps_kept > 0.0 && scene_lamp_face >= 0 && int(scene_lamps_kept)-1 < lamps_from) {
         // A face with no patch of its own is lit lamp by lamp, as every face is where nothing is kept.
         vec4 origin = texelFetch(scene_lamp_faces,scene_lamp_face);
@@ -830,7 +862,8 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         // Below half a display step the emitter cannot be seen, shadowed or not.
         float visible = 1.0;
         float weight = abs(asked)*max(abs(color_falloff.r),max(abs(color_falloff.g),abs(color_falloff.b)));
-        if (weight > .002) visible = sceneEmitterVisibility(position_radius,traits,weight);
+        float unseen = responds && light >= lamps_apart ? SCENE_LAMP_UNSEEN : SCENE_SHADOW_UNSEEN;
+        if (weight > unseen) visible = sceneEmitterVisibility(position_radius,traits,weight);
 #if SCENE_SHADING_DEBUG == 7
         // Inspection view: emitters that reach this point visibly, emitters in its face's list, and those asked of a map.
         bool reaches = weight > .002;
@@ -843,16 +876,18 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         attenuation *= visible;
 #if SCENE_BOUNCE
         float back = kept ? 0.0 : sceneEmitterBounce(position_radius,traits);
-        dynamic_color += color_falloff.rgb*back;
+        dynamic_color += color_falloff.rgb*(responds ? back*abs(back)*abs(color_falloff.rgb) : vec3(back));
 #if SCENE_BOUNCE_DEBUG
         scene_bounce_trace += color_falloff.rgb*back;
 #endif
 #endif
 #endif
 #if SCENE_SHADOW_RECEIVER
-        if (light >= lamps_apart) lamp_color += color_falloff.rgb*attenuation; else
-#endif
+        if (light >= lamps_apart) lamp_color += color_falloff.rgb*attenuation;
+        else dynamic_color += color_falloff.rgb*attenuation*(responds ? abs(color_falloff.rgb*attenuation) : vec3(1.0));
+#else
         dynamic_color += color_falloff.rgb*attenuation;
+#endif
 #if SCENE_HIGHLIGHTS
         if (scene_highlight_wanted) {
             float response = pow(max(0.0,dot(scene_highlight_view,reflect(incident,scene_highlight_normal))),scene_highlight_power);
@@ -862,14 +897,18 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
             // highlight. Where that light was too little to ask, as on a
             // surface turned edge-on to the emitter, the highlight asks for
             // itself, by what it could show.
-            if (!(weight > .002)) {
+            if (!(weight > unseen)) {
                 float shown = unturned*response*strength*
                     max(abs(color_falloff.r),max(abs(color_falloff.g),abs(color_falloff.b)));
                 visible = shown > .002 ? sceneEmitterVisibility(position_radius,traits,shown) : 1.0;
             }
             unturned *= visible;
-#endif
+            vec3 shine = color_falloff.rgb*(unturned*response*strength);
+            if (responds) shine *= light >= lamps_apart ? vec3(SCENE_LAMP_HIGHLIGHT) : abs(shine);
+            scene_highlight_sum += shine;
+#else
             scene_highlight_sum += color_falloff.rgb*unturned*response*strength;
+#endif
         }
 #endif
     }
@@ -885,7 +924,11 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
 #endif
     // Light that is kept was not asked what moves hides of it.
     lamp_color = max(lamp_color-mover_shade,vec3(0.0));
-    dynamic_color += lamp_color;
+    if (responds) {
+        // The emitters keep the limit they were made to.
+        vec3 shown = sceneLampsShown(lamp_color);
+        dynamic_color = min(dynamic_color,vec3(1.0))+shown*shown;
+    } else dynamic_color += lamp_color;
 #endif
     return dynamic_color;
 }
@@ -1508,6 +1551,9 @@ void main() {
         vec3 dynamic_color = lighting_per_pixel != 0 ? scenePixelLighting(world_position) : vertex_dynamic;
 #endif
         trace_dynamic = dynamic_color;
+#if SCENE_SHADOW_RECEIVER
+        if (sceneLightResponds()) illumination = sqrt(max(illumination*illumination+dynamic_color,vec3(0))); else
+#endif
         illumination = clamp(illumination+dynamic_color,vec3(0),vec3(1));
     }
     color=vec4(base.rgb*color_modulation*authored_color*illumination*lighting_modulation,base.a);
@@ -1518,9 +1564,18 @@ void main() {
         reflected *= mix(vec3(1),clamp(use_reflection_field != 0 ? reflection_payload[6].xyz : baked,vec3(0),vec3(1)),
             specular_response.z*(1.0-sceneBakedOff()));
         float mask = texture(specular_texture,material_uv).a;
+#if SCENE_SHADOW_RECEIVER
+        if (sceneLightResponds()) {
+            vec3 shown = min(sqrt(max(reflected,vec3(0)))*specular_response.x,vec3(1))*clamp(mask*specular_response.w*vertex_alpha,0.0,1.0);
+            color.rgb = sqrt(color.rgb*color.rgb+shown*shown);
+        } else
+#endif
         color.rgb += clamp(reflected*specular_response.x,vec3(0),vec3(1))*
             clamp(mask*specular_response.w*vertex_alpha,0.0,1.0);
     }
+#endif
+#if SCENE_SHADOW_RECEIVER
+    if (unlit == 0 && multiply_material == 0 && sceneLightResponds()) color.rgb = sceneLightRounded(color.rgb);
 #endif
     if (multiply_material != 0) color.rgb = mix(vec3(1),color.rgb,color.a);
     vec3 surface_radiance = unlit != 0 ? vec3(0) : color.rgb;
@@ -1736,6 +1791,14 @@ void GL4Renderer::SceneFogGpu::Destroy() {
     texture = buffer = 0;
 }
 const char* GL4Renderer::SceneLightingSource() { return SceneLightingShader; }
+std::string GL4Renderer::SceneLightResponseDefinitions() {
+    const auto value = [](const char* define,const char* name,float fallback) {
+        const int at = FindArg(const_cast<char*>(name));
+        return std::string("#define ")+define+" "+std::to_string(at && at+1 < MAX_ARGS ? std::max(0.f,float(std::atof(GameArgs[at+1]))) : fallback)+"\n";
+    };
+    return value("SCENE_LIGHT_EXPOSURE","-lamp-exposure",1.1f)+value("SCENE_LIGHT_TOE","-lamp-toe",.0005f)+value("SCENE_LIGHT_KNEE","-lamp-knee",.75f)+value("SCENE_LIGHT_SPILL","-lamp-spill",1.5f)+
+        value("SCENE_LAMP_HIGHLIGHT","-lamp-highlight",.03f);
+}
 
 void GL4Renderer::RetireScene() {
     const auto lifetime = scene_asset_lifetime;
@@ -2657,7 +2720,10 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
             // What an emitter must give a point, as a share of full brightness,
             // for its shadow there to be asked of more than one read of its
             // map, and for it to be asked in every direction.
-            "#define SCENE_SHADOW_DIM "+share("-shadow-dim",.03f)+"\n#define SCENE_SHADOW_MID "+share("-shadow-mid",.15f)+"\n"+
+            SceneLightResponseDefinitions()+
+            // An emitter that would show as less than half a display step is not
+            // asked for its shadow; a lamp shows as the root of what it gives.
+            "#define SCENE_SHADOW_UNSEEN .002\n#define SCENE_LAMP_UNSEEN .0001\n#define SCENE_SHADOW_DIM "+share("-shadow-dim",.03f)+"\n#define SCENE_SHADOW_MID "+share("-shadow-mid",.15f)+"\n"+
             "#define SCENE_SHADOW_DEBUG "+(FindArg("-scene-shadow-debug") ? "1" : "0")+"\n"+
             "#define SCENE_SHADING_DEBUG "+std::to_string(FindArg("-scene-shading-debug") && FindArg("-capture-frame") ?
                 std::atoi(GameArgs[FindArg("-scene-shading-debug")+1]) : 0)+"\n"+
@@ -2735,6 +2801,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_light_facing = scene_shader.FindUniform("scene_light_facing");
     scene_uniforms.scene_light_faceted = scene_shader.FindUniform("scene_light_faceted");
     scene_uniforms.scene_lamps_off = scene_shader.FindUniform("scene_lamps_off");
+    scene_uniforms.scene_light_response = scene_shader.FindUniform("scene_light_response");
     scene_uniforms.scene_lamps_kept = scene_shader.FindUniform("scene_lamps_kept");
     scene_uniforms.scene_mover_lamps = scene_shader.FindUniform("scene_mover_lamps");
     scene_uniforms.scene_mover_grid = scene_shader.FindUniform("scene_mover_grid");
@@ -3096,6 +3163,8 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     // baked light, and what is outdoors keeps it and takes none of theirs.
     const bool lamps_shown = shadows != 0 && OpenGL_preferred_state.lamp_lighting;
     const float baked_off = !OpenGL_preferred_state.baked_lighting && !plain_mirror ? 1.f : lamps_shown ? 2.f : 0.f;
+    const float light_response = !lamps_shown || !OpenGL_preferred_state.lamp_response ? 0.f :
+        OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : float(scene_lamps_from+1);
     const float lamps_off = !lamps_shown ? float(scene_lamps_from+1) : OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : 0.f;
     auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse,shadows);
     auto& volume_program = specialize_volumes ? SceneRasterProgram(fog_mode,uniform_lights,true,true) : view_program;
@@ -3503,6 +3572,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1i(scene_uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
     glUniform1f(scene_uniforms.dynamic_light_only,baked_off);
     glUniform1f(scene_uniforms.scene_lamps_off,lamps_off);
+    if (scene_uniforms.scene_light_response >= 0) glUniform1f(scene_uniforms.scene_light_response,light_response);
     glUniform1f(scene_uniforms.scene_lamps_kept,lamps_kept);
     glUniform1f(scene_uniforms.scene_mover_lamps,mover_lamps);
     glUniform4fv(scene_uniforms.scene_mover_grid,1,scene_mover_grid);
@@ -3519,6 +3589,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1i(program->uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
         glUniform1f(program->uniforms.dynamic_light_only,baked_off);
         glUniform1f(program->uniforms.scene_lamps_off,lamps_off);
+        if (program->uniforms.scene_light_response >= 0) glUniform1f(program->uniforms.scene_light_response,light_response);
         glUniform1f(program->uniforms.scene_lamps_kept,lamps_kept);
         glUniform1f(program->uniforms.scene_mover_lamps,mover_lamps);
         glUniform4fv(program->uniforms.scene_mover_grid,1,scene_mover_grid);

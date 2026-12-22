@@ -341,6 +341,7 @@ struct renderer_preferred_state
 	bool baked_lighting = true;   // off, as a test, only dynamic emitters light anything; never saved
 	bool mirror_lighting = false; // off, a mirror shows the world by baked light and unshadowed emitters; on, by all the main view uses
 	bool lamp_lighting = false;   // a trial, never saved: with shadows, rooms are lit by their own lamps in place of their baked light
+	bool lamp_response = true;    // a trial, never saved: where the lamps light, light adds up as light does and is then shown as a screen shows it
 	bool lamp_cache = true;       // a trial, never saved: where the lamps light, their light on the mine's own surfaces is worked out once and kept
 	bool lamp_movers = true;      // a trial within that one, never saved: what moves throws its shadows of the kept light apart, and a shut door is kept as shut
 };
