@@ -118,10 +118,42 @@ float GL4Renderer::SceneShadowSoftness() const {
     return OpenGL_preferred_state.soft_shadows ? softness : 0.f;
 }
 
+float GL4Renderer::SceneImageOpen(const d3scene::ImageAsset& image) {
+    // At its full size: a small copy of it may have lost its holes. What is as clear as this is not drawn at all.
+    const auto& bytes = image.pixels(0);
+    const size_t count = size_t(image.extent(0).width)*image.extent(0).height;
+    size_t open = 0;
+    if (image.format() == d3scene::ImageFormat::RGBA8) {
+        for (size_t i = 0; i < count && i*4+3 < bytes.size(); ++i) open += bytes[i*4+3] < 3;
+    } else {
+        const uint16_t mask = image.format() == d3scene::ImageFormat::ARGB4444 ? 0xf000 : 0x8000;
+        for (size_t i = 0; i < count && i*2+1 < bytes.size(); ++i) {
+            uint16_t texel; std::memcpy(&texel,bytes.data()+i*2,2);
+            open += !(texel&mask);
+        }
+    }
+    return count ? float(double(open)/double(count)) : 0;
+}
+
+bool GL4Renderer::SceneStopsLight(const d3scene::Presentation& frame,const d3scene::SurfaceBinding& surface) {
+    const auto& policy = surface.material;
+    if (!surface.draw_surface || !policy.writesSolidDepth()) return false;
+    if (policy.texture_alpha == d3scene::TextureAlpha::Ignore) return true;
+    static const bool by_mark = FindArg("-scene-shadow-holes-by-mark") != 0;  // as it was, for comparison
+    // One that shows another view's picture has no picture of its own to look at.
+    if (by_mark || !surface.color_image || surface.view_image_slot) return false;
+    const auto& image = frame.image(surface.color_image);
+    auto& known = scene_image_holes[surface.color_image];
+    // A map holds a surface whole or not at all, so one with a few pinholes is held.
+    if (!(known.image == image.id())) known = {image.id(),SceneImageOpen(image) > .1f};
+    return !known.holes;
+}
+
 // Prototype, off unless asked for: light from a shadowed emitter reaches
 // places it cannot see by way of the surfaces it can.
 bool GL4Renderer::SceneBounceRequested() const {
-    return OpenGL_preferred_state.dynamic_bounce && SceneShadowsRequested();
+    // Where the lamps light and their light is kept, the walls' own links carry it instead.
+    return OpenGL_preferred_state.dynamic_bounce && SceneShadowsRequested() && !SceneLampBounceRequested();
 }
 
 // The share of light a surface gives back. The maps hold no colour, so every
@@ -493,10 +525,7 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
         }
         return faces&lit_faces;
     };
-    const auto solid = [](const d3scene::SurfaceBinding& surface) {
-        const auto& policy = surface.material;
-        return surface.draw_surface && policy.writesSolidDepth() && policy.texture_alpha == d3scene::TextureAlpha::Ignore;
-    };
+    const auto solid = [&](const d3scene::SurfaceBinding& surface) { return SceneStopsLight(frame,surface); };
     // Only a front that faces the emitter casts. In a closed mine or a closed
     // body the first thing any ray from open space meets is such a front, so
     // nothing is lost; and an emitter that lies a hair behind a wall it struck,
@@ -986,11 +1015,12 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
     }
     if (AutomatedCapturePending())
         AutomatedCaptureLog("shadow slot=%d emitter=%d source=%d owner=%llu channel=%u radius=%.2f weight=%.3f faces=%02x kept=%02x batches=%u draws=%u focus_distance=%.2f headlight=%d "
-            "position=%.4f,%.4f,%.4f focus=%.2f,%.2f,%.2f color=%.4f,%.4f,%.4f falloff=%.3f size=%.4f ball=%.4f facing=%.3f",
+            "position=%.4f,%.4f,%.4f focus=%.2f,%.2f,%.2f color=%.4f,%.4f,%.4f falloff=%.3f size=%.4f ball=%.4f facing=%.3f toward=%.4f,%.4f,%.4f cone=%.4f",
             slot_index,slot.light,int(light.id.source),static_cast<unsigned long long>(light.id.owner),unsigned(light.id.channel),light.radius,slot.weight,
             lit_faces,lit_faces&~wanted,unsigned(batches.size()),drawn,Distance(origin,data.shadow_focus),int(light.headlight),
             origin.x,origin.y,origin.z,data.shadow_focus.x,data.shadow_focus.y,data.shadow_focus.z,light.color.x,light.color.y,light.color.z,light.falloff,
-            light.source_radius*SceneShadowSoftness(),light.source_radius,SceneLightFacing());
+            light.source_radius*SceneShadowSoftness(),light.source_radius,SceneLightFacing(),
+            light.direction.x,light.direction.y,light.direction.z,light.directional ? light.cone : -2.f);
 }
 
 // One bounce. Three small passes follow an emitter's maps.

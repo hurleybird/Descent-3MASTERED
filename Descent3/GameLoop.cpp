@@ -28,6 +28,7 @@
 #include <cmath>
 #include <vector>
 #include "gameloop.h"
+#include "room.h"
 #include "SceneExtraction.h"
 #include "SceneCanvas.h"
 #include "SceneAutomap.h"
@@ -3184,12 +3185,15 @@ void GameRenderFrame(void)
 			// is given the stated reach and colour for this run. "door frame
 			// position": from that frame of the capture the door nearest the
 			// viewer makes for that position, 0 shut and 1 open, at its own pace.
+			// "before away": the viewer stands that far before that door, facing it;
+			// less than nothing is the far side of it.
 			const char* path = GetArg(FindArg("-capture-shadow-lab")+1);
 			FILE* file = path ? fopen(path,"rt") : nullptr;
 			if (!file) Error("Shadow lab case could not be opened");
 			vector eye = Player_object->pos,look = Player_object->pos+Player_object->orient.fvec;
 			int carrier = -1,lights = 0,latest = -1;
 			bool relative = false,moved = false;
+			float before = 0;
 			const vector origin = Player_object->pos;
 			const matrix frame = Player_object->orient;
 			const auto place = [&](const float* v) {
@@ -3218,6 +3222,7 @@ void GameRenderFrame(void)
 						lights,Objects[light].handle,Weapons[carrier].name,position.x,position.y,position.z,v[3],v[4],v[5],v[6]);
 					++lights; latest = light;
 				}
+				else if (sscanf(line,"before %f",v) == 1) before = v[0];
 				else if (sscanf(line,"door %f %f",v,v+1) == 2) shadow_lab_doors.push_back({int(v[0]),v[1]});
 				else if (sscanf(line,"orbit %f %f %f %f %f",v,v+1,v+2,v+3,v+4) == 5 && latest >= 0 && v[4] > 0)
 					shadow_lab_orbits.push_back({Objects[latest].handle,place(v),v[3],v[4]});
@@ -3243,6 +3248,15 @@ void GameRenderFrame(void)
 					if (away < nearest) { nearest = away; shadow_lab_door = Objects[i].handle; }
 				}
 				AutomatedCaptureLog("shadow lab door handle=%d away=%.2f position=%.3f",shadow_lab_door,nearest,DoorwayPosition(shadow_lab_door));
+				if (const object* door = before ? ObjGet(shadow_lab_door) : nullptr) {
+					eye = door->pos+door->orient.fvec*before; look = door->pos;
+					int room = -1;
+					for (int i = 0; i <= Highest_room_index && room < 0; ++i)
+						if (Rooms[i].used && !(Rooms[i].flags & RF_EXTERNAL) && fvi_QuickRoomCheck(&eye,&Rooms[i])) room = i;
+					if (room < 0) Error("Shadow lab found no room before the door");
+					ObjSetPos(Player_object,&eye,room,&Player_object->orient,false);
+					moved = true;
+				}
 			}
 			matrix orient; vector forward = look-eye,up = {0,1,0};
 			vm_NormalizeVector(&forward);

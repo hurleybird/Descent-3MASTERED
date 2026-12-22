@@ -27,6 +27,8 @@
 #endif
 #include <algorithm>
 #include <cstdint>
+#include <future>
+#include <memory>
 #include <vector>
 #include "SceneGeometryAllocator.h"
 #include <glad/gl.h>
@@ -175,7 +177,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
-		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_lamp_bounced = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -288,6 +290,12 @@ class GL4Renderer : public IRenderer
 	unsigned scene_shadow_faces_partial = 0;  // of those drawn: only where models lay
 	uint64_t scene_shadow_vertices = 0, scene_shadow_texels = 0;  // handed over, and the area cleared for them
 	bool SceneShadowsRequested() const;
+	// Whether a surface keeps light from what is behind it. Many of the game's textures are marked as able to have
+	// holes and have none: what a picture holds is looked at, once, and not how it is marked.
+	bool SceneStopsLight(const d3scene::Presentation&,const d3scene::SurfaceBinding&);
+	static float SceneImageOpen(const d3scene::ImageAsset&);  // how much of a picture is holes
+	struct SceneImageHoles { d3scene::AssetId image; bool holes = false; };
+	std::unordered_map<uint32_t,SceneImageHoles> scene_image_holes;  // by the number surfaces know a picture by
 	float SceneShadowSoftness() const;
 	float SceneLightFacing() const;
 	void PrepareSceneShadows(const d3scene::Presentation&);
@@ -303,6 +311,14 @@ class GL4Renderer : public IRenderer
 	static constexpr int SceneLampDrawBinding = 11;
 	struct SceneLampCacheRoom { d3scene::AssetId asset; uint32_t first = 0, count = 0; int layer_low = 0, layer_high = -1; bool laid = false; };
 	std::vector<SceneLampCacheRoom> scene_lamp_cache_rooms;  // by a room's number
+	// A face's patch: its texels across and up with the spare all round, a corner of the face with the two
+	// ways along its plane, how far the face lies along each, and texels to a unit.
+	struct SceneLampPatch { uint32_t room, polygon; int width, height; d3scene::Vec3 origin, across, up;
+		float low_u, low_v, wide, tall, scale_u, scale_v; };
+	std::vector<SceneLampPatch> scene_lamp_patches;
+	// The table: to a face, its patch's place in three records, and in a fourth the way from there to its place in the bounced light.
+	static constexpr int SceneLampFaceRecords = 4;
+	std::vector<float> scene_lamp_face_records;
 	// By a lamp's own number: the lamp as it was when its light was added, the rooms it reached, and
 	// whether its light is in the sheets (1) or has been taken out again because it went out (2).
 	struct SceneLampCacheLamp { d3scene::Light light; std::vector<int32_t> rooms; uint8_t state = 0; };
@@ -325,6 +341,61 @@ class GL4Renderer : public IRenderer
 	void BindSceneLampCache();
 	uint32_t SceneLampCacheTable(int32_t room) const;
 	void DestroySceneLampCache();
+	// What the mine's surfaces give one another of that light, and what moves
+	// takes of it (gl_scene_lamp_bounce.cpp).
+	static constexpr int SceneLampBounceUnit = 29;   // the gathered light
+	static constexpr int SceneLampBounceImage = 5;   // the same while it is written
+	static constexpr int SceneLampBounceBodies = 256;  // moving things given bounced light of their own
+	static constexpr int SceneLampBounceBatch = 64;
+	static constexpr int SceneLampBounceDoors = 256;     // the first is none
+	static constexpr int SceneLampBounceEmitters = 64;  // moving emitters asked in one room
+	static std::string SceneShadowDisc(const std::string& name,int count,bool search);  // points of a unit disc, written out for a shader
+	static constexpr int SceneLampBounceNear = 8;      // neighbours a point's light is evened out over
+	struct SceneLampBounce {
+		// By a room's number: its points, how many have their links, and whether what the lamps give it has changed.
+		struct Room { uint32_t first = 0, count = 0, linked = 0; bool dirty = false;
+			bool whole = false;   // every point of it has had its links; while they are followed anew the last ones serve
+			int settle = 0;       // times its points are still to be gone over
+			bool lit = false, active = false; };  // a moving emitter's light is on it; it, or a room near it, has light that moves
+		std::vector<Room> rooms;
+		std::vector<int32_t> order;   // room numbers, the nearest first
+		struct Body { uint64_t identity = 0; bool seen = false, lit = false; };
+		std::vector<Body> body_slots;
+		std::vector<int32_t> body_of_instance;  // a moving thing's slot this frame, by its place among the frame's
+		uint32_t points = 0, body_first = 0, turn = 0;
+		int link_wait = 0, programs_made = 0;
+		// A door by the number links name it by: how far open it stands, and is to stand.
+		struct Door { uint64_t identity = 0; float open = 1, wanted = 1; };
+		std::vector<Door> doors;
+		// What is laid out aside, by a thread of its own, and taken up when it is done.
+		struct Draft;
+		std::shared_ptr<Draft> draft;
+		std::future<void> drafting;
+		std::shared_ptr<const std::vector<float>> walls;  // the triangles the rays meet, doors and all, as they were last sent
+		size_t sweep_at = 0;
+		bool laid = false, tried = false, fresh = false, ready = false;
+		uint64_t sequence = UINT64_MAX;
+		GLuint patch_buffer = 0, point_buffer = 0, node_buffer = 0, triangle_buffer = 0, link_buffer = 0, direct_buffer = 0, given_buffer = 0, raw_buffer = 0, emitted_buffer = 0;
+		float apart = 0;  // between two points
+		GLint link_apart = -1, gather_doors = -1, body_doors = -1;
+		struct { GLint first = -1, count = -1, emitters = -1, emitter_count = -1, squared = -1, softness = -1, facing = -1; } emit_uniforms;
+		GLuint texture = 0;
+		ShaderProgram link, direct, gather, bodies, emit;
+		struct { GLint first = -1, count = -1; } link_uniforms, direct_uniforms;
+		struct { GLint first = -1, count = -1, linked = -1; } gather_uniforms;
+		struct { GLint places = -1, count = -1, turn = -1, slots = -1; } body_uniforms;
+		bool unlinked() const { for (const auto& room : rooms) if (room.linked < room.count) return true; return false; }
+	} scene_lamp_bounce;
+	bool SceneLampBounceRequested() const;
+	int SceneLampBounceLinks() const;
+	int SceneLampBounceBodyRays() const;
+	bool ReadySceneLampBouncePrograms();
+	void DraftSceneLampBounce(const d3scene::Presentation&,bool doors_alone);
+	bool TakeUpSceneLampBounce(const d3scene::Presentation&);
+	void UpdateSceneLampBounce(const d3scene::Presentation&);
+	void BindSceneLampBounce();
+	float SceneLampBounceBody(size_t instance) const;
+	void DestroySceneLampBounce();
 	static const char* SceneLightingSource();
 	static std::string SceneLightResponseDefinitions(); // how lamp-lit light is shown, wherever that source is compiled for shadows  // the text every program that works light out starts with
 	// The shadows moving things throw of the lamps' light where that light is

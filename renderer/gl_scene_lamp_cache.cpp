@@ -60,11 +60,9 @@ d3scene::Vec3 Minus(d3scene::Vec3 a,d3scene::Vec3 b) { return {a.x-b.x,a.y-b.y,a
 float Dot(d3scene::Vec3 a,d3scene::Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 d3scene::Vec3 Cross(d3scene::Vec3 a,d3scene::Vec3 b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
 void Enable(GLenum state,GLboolean on) { if (on) glEnable(state); else glDisable(state); }
-bool Solid(const d3scene::SurfaceBinding& surface) {
-    const auto& policy = surface.material;
-    return surface.draw_surface && policy.writesSolidDepth() && policy.texture_alpha == d3scene::TextureAlpha::Ignore;
 }
-}
+
+std::string GL4Renderer::SceneShadowDisc(const std::string& name,int count,bool search) { return Disc(name,count,search); }
 
 // A trial within a trial: with the lamps lighting, their light on the mine's
 // own surfaces is kept rather than worked out for every pixel.
@@ -90,6 +88,7 @@ void GL4Renderer::DestroySceneLampCache() {
     scene_lamp_cache_lifetime = 0; scene_lamp_cache_sequence = UINT64_MAX; scene_lamp_cache_state = 0;
     scene_lamp_cache_layers = scene_lamp_cache_side = scene_lamp_map_side = 0;
     scene_lamp_cache_ready = false;
+    DestroySceneLampBounce();
 }
 
 void GL4Renderer::BindSceneLampCache() {
@@ -118,9 +117,11 @@ bool GL4Renderer::LayoutSceneLampCache(const d3scene::FrameData& data) {
     GLint largest = 0, most_layers = 0;
     glGetIntegerv(GL_MAX_TEXTURE_SIZE,&largest); glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS,&most_layers);
     const int side = std::min(2048,int(largest));
-    struct Patch { uint32_t room, polygon; int width, height; d3scene::Vec3 origin, across, up; float low_u, low_v, wide, tall, scale_u, scale_v; };
-    std::vector<Patch> patches;
-    std::vector<float> records;
+    using Patch = SceneLampPatch;
+    auto& patches = scene_lamp_patches;
+    auto& records = scene_lamp_face_records;
+    // What the faces give one another is laid out over these patches, and anew with them.
+    scene_lamp_bounce.laid = scene_lamp_bounce.tried = false;
     float density = stated;
     int layers = 0;
     uint64_t texels = 0;
@@ -137,7 +138,7 @@ bool GL4Renderer::LayoutSceneLampCache(const d3scene::FrameData& data) {
             auto& held = scene_lamp_cache_rooms[size_t(room.number)];
             const auto& geometry = room.asset->geometry();
             held = {}; held.asset = room.asset->id(); held.first = record; held.count = uint32_t(geometry.polygons.size());
-            record += held.count*3;
+            record += held.count*SceneLampFaceRecords;
             // What is outdoors keeps its baked light, and takes none of the lamps'.
             if (room.exterior) continue;
             held.laid = true; ++rooms;
@@ -181,7 +182,7 @@ bool GL4Renderer::LayoutSceneLampCache(const d3scene::FrameData& data) {
             }
         }
         records.assign(size_t(record)*4,0.f);
-        for (size_t i = 0; i < size_t(record)/3; ++i) records[i*12+3] = -1;
+        for (size_t i = 0; i < records.size(); i += SceneLampFaceRecords*4) records[i+3] = -1;
         // Shelves: a room's patches tallest first, each row as tall as its first.
         size_t from = 0;
         int layer = 0, x = 0, y = 0, shelf = 0;
@@ -197,7 +198,7 @@ bool GL4Renderer::LayoutSceneLampCache(const d3scene::FrameData& data) {
                 shelf = std::max(shelf,patch.height);
                 if (i == from) held.layer_low = layer;
                 held.layer_high = layer;
-                float* const out = records.data()+(size_t(held.first)+size_t(patch.polygon)*3)*4;
+                float* const out = records.data()+(size_t(held.first)+size_t(patch.polygon)*SceneLampFaceRecords)*4;
                 // A point's place in the sheet, as a share of its side: the
                 // patch's corner, a texel in, and what the face leaves of its
                 // last texel shared between its two ends.
@@ -330,7 +331,7 @@ uniform int lamp_table;     // the record this room's faces start at
 uniform float lamp_sheet;   // the sheet being drawn into
 out vec3 lamp_world, lamp_normal, lamp_shading;
 void main() {
-    int record = lamp_table+int(polygon)*3;
+    int record = lamp_table+int(polygon)*4;
     vec4 origin = texelFetch(lamp_faces,record), across = texelFetch(lamp_faces,record+1), up = texelFetch(lamp_faces,record+2);
     lamp_world = position; lamp_normal = normal; lamp_shading = shading_normal;
     vec3 from = position-origin.xyz;
@@ -361,6 +362,7 @@ void main() {
     // Named by the shared text, though nothing here reads what is kept.
     glUniform1i(scene_lamp_bake_program.FindUniform("scene_lamp_cache"),SceneLampCacheUnit);
     glUniform1i(scene_lamp_bake_program.FindUniform("scene_lamp_faces"),SceneLampCacheUnit+1);
+    glUniform1i(scene_lamp_bake_program.FindUniform("scene_lamp_bounce"),SceneLampBounceUnit);
     // Every face it draws is one of the mine's own: sealed, and indoors.
     if (!scene_lamp_draw_buffer) {
         std::vector<float> block(100,0.f);
@@ -572,7 +574,7 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         out.vao = gpu.vao; out.first = GLint(gpu.vertices.offset); out.count = GLsizei(gpu.vertices.count);
         for (size_t polygon = 0; polygon < gpu.polygons.size() && polygon < room.surfaces.size(); ++polygon) {
             const auto range = gpu.polygons[polygon];
-            if (!range.count || !Solid(room.surfaces[polygon])) continue;
+            if (!range.count || !SceneStopsLight(frame,room.surfaces[polygon])) continue;
             join(out.solid,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),room.surfaces[polygon].two_sided ? 0 : GL_CCW);
         }
         return out;
@@ -609,7 +611,7 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
                 const auto range = gpu.polygons[polygon];
                 if (!range.count) continue;
                 const auto& surface = part.surface(asset,polygon);
-                if (Solid(surface))
+                if (SceneStopsLight(frame,surface))
                     join(made.runs,GLint(gpu.vertices.offset+range.offset),GLsizei(range.count),surface.two_sided ? 0 : reversed ? GL_CW : GL_CCW);
             }
             if (!made.runs.empty()) out.parts.push_back(std::move(made));
@@ -831,6 +833,14 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         if (!redone.empty()) set_apart(1);
     }
     for (const uint32_t index : pending) lamps[size_t(data.lights[index].id.owner)].state = 1;
+    // Where the lamps' light has changed, so has what the walls there give one another.
+    const auto changed_in = [&](uint32_t lamp) {
+        for (const int32_t room : lamps[lamp].rooms)
+            if (size_t(room) < scene_lamp_bounce.rooms.size() && scene_lamp_bounce.rooms[size_t(room)].count) scene_lamp_bounce.rooms[size_t(room)].dirty = true;
+    };
+    for (const auto& item : work) changed_in(item.lamp);
+    for (const uint32_t k : redone) changed_in(k);
+    if (fresh) for (auto& room : scene_lamp_bounce.rooms) room.dirty = room.count != 0;
     {
         const auto handed = clock();
         // Only where it is being measured: wait for the card, to say what the work came to.

@@ -64,10 +64,6 @@ float MoverSetting(const char* name,float fallback,float low,float high) {
     const int at = FindArg(const_cast<char*>(name));
     return at && at+1 < MAX_ARGS ? std::max(low,std::min(float(std::atof(GameArgs[at+1])),high)) : fallback;
 }
-bool Solid(const d3scene::SurfaceBinding& surface) {
-    const auto& policy = surface.material;
-    return surface.draw_surface && policy.writesSolidDepth() && policy.texture_alpha == d3scene::TextureAlpha::Ignore;
-}
 d3scene::Vec3 Cross(d3scene::Vec3 a,d3scene::Vec3 b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
 void Enable(GLenum state,GLboolean on) { if (on) glEnable(state); else glDisable(state); }
 }
@@ -673,7 +669,7 @@ void main() {}
                 const auto range = gpu.polygons[polygon];
                 if (!range.count) continue;
                 const auto& surface = part.surface(asset,polygon);
-                if (!Solid(surface)) continue;
+                if (!SceneStopsLight(frame,surface)) continue;
                 const GLenum front = surface.two_sided ? 0 : reversed ? GL_CW : GL_CCW;
                 const GLint first = GLint(gpu.vertices.offset+range.offset);
                 if (!made.runs.empty() && made.runs.back().front == front && made.runs.back().first+made.runs.back().count == first)

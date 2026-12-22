@@ -12,7 +12,12 @@ Writes shadowlab.d3l, shadowlab.msn and shadowlab.json. Solids is a comma
 separated choice of pillar, slab, wall, post and wedge ("none" empties the
 room); all five stand when it is left out. A sixth, column, stands only when
 it is named: a round column built of twelve flat sides, for how light is
-carried round a curve made of faces.
+carried round a curve made of faces. Naming "lamp" hangs a white lamp panel
+from the middle of the ceiling, and "colours" makes one long wall red and the
+other blue and the floor pale: what the walls give one another then shows.
+"marked", "plain" and "holes" each stand one and the same broad screen in the
+room: in a texture the game marks as able to have holes that has none, in an
+ordinary one, and in one that is mostly holes. The first two must cast alike.
 """
 import json, math, os, re, struct, sys
 
@@ -20,8 +25,9 @@ VERSION = 132
 FF_LIGHTMAP, FF_NOT_SHELL = 0x0001, 0x0800
 OBJ_PLAYER = 4
 ROOM = ((-20.0, -8.0, -22.0), (20.0, 8.0, 22.0))
-TEXTURES = ["CED_Concrete_floor", "CED_Concrete01", "LightGreyMetalPanels"]
-FLOOR, WALL, SOLID = 0, 1, 2
+TEXTURES = ["CED_Concrete_floor", "CED_Concrete01", "LightGreyMetalPanels", "RedBase", "BlueBase", "WhiteConII", "CED White Lamp", "AdvEnergyBar"]
+FLOOR, WALL, SOLID, RED, BLUE, PALE, LAMP, HOLES = range(8)
+LAMP_MULTIPLE = 12  # a lamp face shines with a quarter of this times its texture's light
 
 
 def sub(a, b): return (a[0]-b[0], a[1]-b[1], a[2]-b[2])
@@ -71,14 +77,22 @@ class Scene:
 def build(keep=None):
     scene = Scene()
     low, high = ROOM
+    coloured = keep is not None and "colours" in keep
     scene.box(low, high, "room", inward=True,
-              textures={"-y": FLOOR, "+y": WALL, "-x": WALL, "+x": WALL, "-z": WALL, "+z": WALL})
+              textures={"-y": PALE if coloured else FLOOR, "+y": PALE if coloured else WALL, "-x": RED if coloured else WALL,
+                        "+x": BLUE if coloured else WALL, "-z": WALL, "+z": WALL})
+    if keep is not None and "lamp" in keep:
+        y = high[1]-.05
+        scene.face([(-1.5, y, -1.5), (1.5, y, -1.5), (1.5, y, 1.5), (-1.5, y, 1.5)], (0, -1, 0), LAMP, FF_NOT_SHELL, "lamp")
     floor, ceiling = low[1], high[1]
     scene.box((-11, floor, 3), (-8, ceiling, 6), "pillar", skip=("-y", "+y"))
     scene.box((3, 0, 2), (11, 1, 8), "slab")
     scene.box((-4, floor, 10), (2, -4, 11), "wall", skip=("-y",))
     scene.box((5.6, floor, -4), (6.2, -1, -3.4), "post", skip=("-y",))
     scene.prism([(-4.5, -3.0), (-1.0, -5.0), (-2.0, 0.5)], floor, -3, "wedge")
+    for name, texture in (("marked", RED), ("plain", SOLID), ("holes", HOLES)):
+        if keep is not None and name in keep:
+            scene.box((-9, floor, 5), (9, 3, 5.5), name, skip=("-y",), textures=dict.fromkeys(("-x", "+x", "+y", "-z", "+z"), texture))
     if keep is not None and "column" in keep:
         scene.prism([(3*math.cos(math.radians(30*side+15)), -2+3*math.sin(math.radians(30*side+15))) for side in range(12)],
                     floor, -1, "column")
@@ -123,7 +137,7 @@ def level(scene, ambient=0.0):
         room += struct.pack("<H", index)
         for corner in range(count):
             room += struct.pack("<ff", (.25, .75, .75, .25)[corner % 4], (.25, .25, .75, .75)[corner % 4])
-        room += struct.pack("<BB", 4, 0)
+        room += struct.pack("<BB", LAMP_MULTIPLE if texture == LAMP else 4, 0)
         first += count
     room += struct.pack("<iBBh", 0, 0, 0, -1)       # flags, pulse time and offset, mirror face
     room += struct.pack("<B", 0)                    # no volume lights
@@ -168,7 +182,7 @@ def main():
     with open(os.path.join(target, "shadowlab.msn"), "w", newline="\r\n") as out:
         out.write("NAME Shadow Lab\nAUTHOR renderer verification\nNUMLEVELS 1\nLEVEL 1\nMINE shadowlab.d3l\n")
     with open(os.path.join(target, "shadowlab.json"), "w") as out:
-        json.dump({"room": ROOM, "faces": [{"name": f[4], "corners": f[0], "normal": f[1], "shell": not f[3]} for f in scene.faces],
+        json.dump({"room": ROOM, "faces": [{"name": f[4], "corners": f[0], "normal": f[1], "shell": not f[3], "texture": TEXTURES[f[2]]} for f in scene.faces],
                    "triangles": triangles(scene)}, out)
     print("faces=%d triangles=%d" % (len(scene.faces), len(triangles(scene))))
 

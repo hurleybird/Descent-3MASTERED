@@ -294,11 +294,21 @@ vec4 scene_shadow_spin = vec4(1.0,0.0,0.0,1.0);
 uniform float scene_lamps_kept;
 uniform sampler2DArray scene_lamp_cache;
 uniform samplerBuffer scene_lamp_faces;
-int scene_lamp_face = -1;  // the record of this fragment's face's patch, where it has one
+int scene_lamp_face = -1;  // the record of this fragment's face's patch, where it has one; below that, where a moving thing's bounced light stands
+// What the mine's surfaces give one another of that light, on a grid far
+// coarser than the sheets, and not in what they hold. One where it is shown.
+uniform sampler2D scene_lamp_bounce;
+uniform float scene_lamp_bounced;
+vec3 scene_bounced = vec3(0.0);
 vec3 sceneLampsKept(vec4 origin) {
     vec4 across = texelFetch(scene_lamp_faces,scene_lamp_face+1), up = texelFetch(scene_lamp_faces,scene_lamp_face+2);
     vec3 from = scene_shadow_position-origin.xyz;
-    vec4 kept = texture(scene_lamp_cache,vec3(dot(from,across.xyz)+across.w,dot(from,up.xyz)+up.w,origin.w));
+    vec2 at = vec2(dot(from,across.xyz)+across.w,dot(from,up.xyz)+up.w);
+    if (scene_lamp_bounced != 0.0) {
+        vec4 grid = texelFetch(scene_lamp_faces,scene_lamp_face+3);
+        scene_bounced = textureLod(scene_lamp_bounce,at*grid.xy+grid.zw,0.0).rgb;
+    }
+    vec4 kept = texture(scene_lamp_cache,vec3(at,origin.w));
     // A texel that holds nothing counts for nothing in what is read between texels.
     return kept.a > 0.0 ? kept.rgb/kept.a : vec3(0.0);
 }
@@ -811,6 +821,12 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         // A face with no patch of its own is lit lamp by lamp, as every face is where nothing is kept.
         vec4 origin = texelFetch(scene_lamp_faces,scene_lamp_face);
         if (origin.w >= 0.0) { kept_from = int(scene_lamps_kept)-1; lamp_color += sceneLampsKept(origin); }
+    } else if (scene_lamp_bounced != 0.0 && scene_lamp_face < -1 && !sceneOutdoors()) {
+        // What moves has the light about its middle: to a colour, the way it leans, and its mean.
+        int held = -scene_lamp_face-2;
+        vec4 facing = vec4(scene_shading_normal,1.0);
+        scene_bounced = max(vec3(dot(texelFetch(scene_lamp_faces,held),facing),dot(texelFetch(scene_lamp_faces,held+1),facing),
+            dot(texelFetch(scene_lamp_faces,held+2),facing)),vec3(0.0));
     }
     if (influences.y > 0 || scene_mover_lamps > 0.0) {
         scene_shadow_side = float(textureSize(scene_shadow_maps,0).x);
@@ -923,7 +939,7 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     }
 #endif
     // Light that is kept was not asked what moves hides of it.
-    lamp_color = max(lamp_color-mover_shade,vec3(0.0));
+    lamp_color = max(lamp_color-mover_shade,vec3(0.0))+scene_bounced;
     if (responds) {
         // The emitters keep the limit they were made to.
         vec3 shown = sceneLampsShown(lamp_color);
@@ -999,7 +1015,7 @@ void main() {
         int entry = polygon_light_table-1+int(polygon)*2;
         primitive_influences.xy = ivec2(texelFetch(scene_influences,entry).r,texelFetch(scene_influences,entry+1).r);
     }
-    if (lamp_kept_table > 0) primitive_influences.z = lamp_kept_table-1+int(polygon)*3;
+    if (lamp_kept_table != 0) primitive_influences.z = lamp_kept_table > 0 ? lamp_kept_table-1+int(polygon)*4 : lamp_kept_table;
     int position_record = (gl_VertexID+instance_position_offset)*2;
     vec3 prepared = use_instance_positions != 0 ? texelFetch(instance_positions,position_record).rgb : position;
     vec3 previous_prepared = use_instance_positions != 0 ? texelFetch(instance_positions,position_record+1).rgb : position;
@@ -1622,6 +1638,12 @@ void main() {
     // sixteens of a unit, sixteenths, and what is left of a sixteenth).
 #if SCENE_SHADING_DEBUG == 1
     if (unlit == 0) color.rgb = .5+.5*scene_shading_normal;
+#elif SCENE_SHADING_DEBUG == 11
+    // Inspection view: the bounced light alone, as it is shown.
+    if (unlit == 0) color.rgb = sceneLampsShown(scene_bounced);
+#elif SCENE_SHADING_DEBUG == 12
+    // The same as light, by its root.
+    color.rgb = unlit == 0 ? sqrt(clamp(scene_bounced,vec3(0.0),vec3(1.0))) : vec3(0.0);
 #elif SCENE_SHADING_DEBUG == 2
     if (unlit == 0) color.rgb = .5+.5*scene_shadow_normal;
 #elif SCENE_SHADING_DEBUG == 4
@@ -2803,6 +2825,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_lamps_off = scene_shader.FindUniform("scene_lamps_off");
     scene_uniforms.scene_light_response = scene_shader.FindUniform("scene_light_response");
     scene_uniforms.scene_lamps_kept = scene_shader.FindUniform("scene_lamps_kept");
+    scene_uniforms.scene_lamp_bounced = scene_shader.FindUniform("scene_lamp_bounced");
     scene_uniforms.scene_mover_lamps = scene_shader.FindUniform("scene_mover_lamps");
     scene_uniforms.scene_mover_grid = scene_shader.FindUniform("scene_mover_grid");
     scene_uniforms.surface_prepass = scene_shader.FindUniform("surface_prepass");
@@ -2842,6 +2865,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
         glUniform1i(scene_shader.FindUniform("scene_shadow_depths"),SceneShadowDepthUnit);
         glUniform1i(scene_shader.FindUniform("scene_lamp_cache"),SceneLampCacheUnit);
         glUniform1i(scene_shader.FindUniform("scene_lamp_faces"),SceneLampCacheUnit+1);
+        glUniform1i(scene_shader.FindUniform("scene_lamp_bounce"),SceneLampBounceUnit);
         glUniform1i(scene_shader.FindUniform("scene_mover_maps"),SceneMoverUnit);
         glUniform1i(scene_shader.FindUniform("scene_mover_depths"),SceneMoverUnit+1);
         glUniform1i(scene_shader.FindUniform("scene_mover_table"),SceneMoverUnit+2);
@@ -3177,11 +3201,16 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     }
     // Where the lamps light, their light on the mine's own surfaces is read
     // from where it is kept, once it has been worked out.
-    float lamps_kept = 0;
+    float lamps_kept = 0, lamp_bounced = 0;
     if (lamps_shown && SceneLampCacheRequested()) {
         UpdateSceneLampCache(presentation);
         check_scene_error("kept lamp light");
         if (scene_lamp_cache_ready) { BindSceneLampCache(); lamps_kept = float(scene_lamps_from+1); }
+        if (lamps_kept > 0) {
+            UpdateSceneLampBounce(presentation);
+            check_scene_error("bounced light");
+            if (scene_lamp_bounce.ready) { BindSceneLampBounce(); lamp_bounced = 1; }
+        }
     }
     // What moves is then left out of the lamps' own maps, and throws its shadows of their light by maps of its own.
     float mover_lamps = 0;
@@ -3574,6 +3603,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1f(scene_uniforms.scene_lamps_off,lamps_off);
     if (scene_uniforms.scene_light_response >= 0) glUniform1f(scene_uniforms.scene_light_response,light_response);
     glUniform1f(scene_uniforms.scene_lamps_kept,lamps_kept);
+    glUniform1f(scene_uniforms.scene_lamp_bounced,lamp_bounced);
     glUniform1f(scene_uniforms.scene_mover_lamps,mover_lamps);
     glUniform4fv(scene_uniforms.scene_mover_grid,1,scene_mover_grid);
     glUniform1f(scene_uniforms.scene_shadow_softness,SceneShadowSoftness());
@@ -3591,6 +3621,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1f(program->uniforms.scene_lamps_off,lamps_off);
         if (program->uniforms.scene_light_response >= 0) glUniform1f(program->uniforms.scene_light_response,light_response);
         glUniform1f(program->uniforms.scene_lamps_kept,lamps_kept);
+        glUniform1f(program->uniforms.scene_lamp_bounced,lamp_bounced);
         glUniform1f(program->uniforms.scene_mover_lamps,mover_lamps);
         glUniform4fv(program->uniforms.scene_mover_grid,1,scene_mover_grid);
         glUniform1f(program->uniforms.scene_shadow_softness,SceneShadowSoftness());
@@ -3775,6 +3806,8 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         // A room's faces find their patches of the kept lamp light by where the room's start in the table of them.
         if (lamps_kept > 0 && !item.model && !item.mesh && !item.terrain && !exterior)
             record[86] = float(SceneLampCacheTable(presentation.data().rooms[item.room_index].number));
+        // And what moves, or stands about, finds its share of the bounced light.
+        if (lamp_bounced > 0 && item.model && !exterior && !(record[89] > 0)) record[86] = SceneLampBounceBody(item.model_instance_index);
         record[60] = float(surface.lightmap_u_scale); record[61] = float(surface.lightmap_v_scale);
         const float time = float(presentation.data().simulation_time);
         record[58] = surface.u_offset+(surface.scroll_period.x ? std::fmod(time/surface.scroll_period.x,1.f) : 0.f);
