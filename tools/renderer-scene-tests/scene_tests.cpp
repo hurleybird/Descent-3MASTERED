@@ -282,6 +282,18 @@ void assetTests() {
         const auto ordinary = Presentation::freeze(removed);
         check(ordinary->data().rooms[0].surfaces[0].material.planar_slot == 0 &&
             held->data().rooms[0].surfaces[0].material.planar_slot != 0,"Removing mirrors left stale compiled planar policy");
+        {
+            // Retail content puts a mirror on a glowing texture (Mercenary 3).
+            auto glowing = data; glowing.rooms[0].surfaces[0].blend = BlendMode::Additive;
+            const auto film = Presentation::freeze(glowing);
+            const auto& glow = film->data().rooms[0].surfaces[0].material;
+            const auto& plain = film->data().rooms[0].surfaces[1].material;
+            check(glow.planar_slot && glow.planar_glow && glow.blend == BlendMode::Solid && glow.writesSolidDepth() && !glow.allowsBehind(),
+                "Glowing mirror film is not a layered reflection");
+            check(plain.planar_slot == glow.planar_slot && !plain.planar_glow,"Glowing mirror film changed its neighbour");
+            glowing.rooms[0].surfaces[0].blend = BlendMode::Multiply;
+            rejects([&] { Presentation::freeze(glowing); }, "Multiplying mirror film accepted");
+        }
         data.rooms[0].mirrors[1].polygons.push_back(0);
         rejects([&] { Presentation::freeze(data); }, "Repeated mirror membership survived freeze");
         data.rooms[0].mirrors = groups;

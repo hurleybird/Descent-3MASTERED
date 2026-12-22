@@ -1399,10 +1399,11 @@ PresentationRef Presentation::complete(FrameData data) {
             auto& surface = room.surfaces[face];
             require(surface.layer == RenderLayer::World && surface.soft_depth_range == 0 &&
                 surface.effect_depth_offset == 0 && surface.raster_stripe.x == 0 &&
-                (surface.blend == BlendMode::Solid || surface.blend == BlendMode::Alpha),
-                "Planar reflection requires a solid surface film, not an effect");
+                (surface.blend == BlendMode::Solid || surface.blend == BlendMode::Alpha || surface.blend == BlendMode::Additive),
+                "Planar reflection requires a surface film, not an effect");
             auto& policy = surface.material;
             policy.planar_slot = (uint64_t(uint32_t(room.number)+1)<<32)|uint64_t(group+1);
+            policy.planar_glow = surface.blend == BlendMode::Additive;
             policy.blend = BlendMode::Solid; policy.depth = DepthMode::ReadWrite;
             policy.texture_alpha = TextureAlpha::Continuous; policy.alpha_cutoff = 0;
         }

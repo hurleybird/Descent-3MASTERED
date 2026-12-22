@@ -128,13 +128,15 @@ template<class Emit> SceneTextExtent layoutSceneText(const char* text,const Scen
     int width = 0;
     auto color = style.color;
     const auto* end = reinterpret_cast<const unsigned char*>(text)+std::strlen(text);
+    // A control code cut short ends the text there, as it always has: typed-out
+    // messages reveal their codes a byte at a time, and chat arrives as sent.
     for (auto* cursor = reinterpret_cast<const unsigned char*>(text); cursor < end; ++cursor) {
         if (*cursor == GR_COLOR_CHAR) {
-            if (end-cursor < 4) throw std::invalid_argument("Truncated canvas text color");
+            if (end-cursor < 4) break;
             color = {cursor[1]/255.f,cursor[2]/255.f,cursor[3]/255.f}; cursor += 3; continue;
         }
         if (*cursor == GRTEXT_FORMAT_CHAR) {
-            if (end-cursor < 2) throw std::invalid_argument("Truncated canvas text position");
+            if (end-cursor < 2) break;
             x = origin+cursor[1]*GRTEXT_FORMAT_SCALAR; ++cursor; continue;
         }
         if (*cursor == '\n') { width = (std::max)(width,x-origin-spacing); x = origin; y += line; continue; }

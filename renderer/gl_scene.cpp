@@ -1532,11 +1532,13 @@ void main() {
             // Descent draws the lit mirror coating at the depth boundary
             // and again with translucent walls. Compose both equal layers
             // analytically; the reflected scene is still sampled only once.
+            // A glowing coating covers nothing: both its layers add their light.
             float film_transmission = (1.0-base.a)*(1.0-base.a);
-            color.rgb = mix(color.rgb,reflected,film_transmission);
+            float film_share = planar_material > 1 ? 2.0*base.a : 1.0-film_transmission;
+            color.rgb = planar_material > 1 ? reflected+color.rgb*film_share : mix(color.rgb,reflected,film_transmission);
             // Only the physical film receives this camera's surface AO. The
             // reflected radiance is not illumination on the mirror polygon.
-            surface_radiance *= 1.0-film_transmission;
+            surface_radiance *= film_share;
         }
         color.a = 1.0;
     }
@@ -3599,7 +3601,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         const auto policy = d3scene::modulatedMaterialPolicy(surface,instance_modulation.alpha);
         const bool planar_image = policy.planar_slot && view.reflections == d3scene::ReflectionPolicy::Images;
         auto* record = records.data()+item_index*(record_bytes/sizeof(float));
-        record[79] = float(policy.planar_slot != 0);
+        record[79] = policy.planar_slot ? policy.planar_glow ? 2.f : 1.f : 0.f;
         record[80] = float(planar_image);
         uint32_t surface_index = binding->compiled_index;
         if (item.terrain) surface_index = presentation.data().terrain.patches[item.terrain_patch].surface_base+item.terrain_batch;

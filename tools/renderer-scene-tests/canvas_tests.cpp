@@ -136,10 +136,26 @@ int runCanvasTests() {
     style.scale = 1.5f;
     check(MeasureSceneText("AB",style).width == 18 && MeasureSceneText("AB",style).height == 13,
         "Scaled text changed tracking instead of glyph metrics");
-    for (const char* invalid : {"\1", "\1\2", "\2"}) {
-        bool rejected = false;
-        try { MeasureSceneText(invalid,style); } catch (const std::invalid_argument&) { rejected = true; }
-        check(rejected,"Truncated text control accepted");
+    // A control code cut short ends the text. The typewriter message effect
+    // reveals codes a byte at a time, and chat can carry any bytes at all.
+    data.meshes.clear(); order = 0;
+    PrepareSceneText(data,7,order,0,0,"AB",style);
+    const auto whole = data.meshes;
+    for (const char* cut : {"AB\1", "AB\1\2", "AB\1\2\3", "AB\2"}) {
+        check(MeasureSceneText(cut,style).width == MeasureSceneText("AB",style).width,"Truncated text control changed its line");
+        data.meshes.clear(); order = 0;
+        PrepareSceneText(data,7,order,0,0,cut,style);
+        check(!whole.empty() && data.meshes.size() == whole.size(),"Truncated text control changed its glyph batches");
+        for (size_t i = 0; i < whole.size(); ++i)
+            check(positions(data.meshes[i]).size() == positions(whole[i]).size() && positions(data.meshes[i])[0].x == positions(whole[i])[0].x,
+                "Truncated text control drew, moved or lost a glyph");
+    }
+    const std::string typed = "\1\xff\xff\1" "AB\1\1\xff\1 A";
+    int typed_width = 0;
+    for (size_t shown = 0; shown <= typed.size(); ++shown) {
+        const int width = MeasureSceneText(typed.substr(0,shown).c_str(),style).width;
+        check(width >= typed_width,"Typed-out message moved backwards while revealing a control code");
+        typed_width = width;
     }
     style.tab_columns = 0;
     bool rejected = false;

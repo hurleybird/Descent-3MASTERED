@@ -294,6 +294,7 @@ enum class TextureFilter : uint8_t { Default, Nearest, Linear };
 enum class OcclusionClass : uint8_t { Default, Terrain, Model, MineRock, Mine };
 struct MaterialPolicy {
     uint64_t planar_slot = 0; // compiled layered reflection; alpha belongs to its surface film
+    bool planar_glow = false; // the film adds its light to the reflection instead of covering it
     RenderLayer layer = RenderLayer::World;
     BlendMode blend = BlendMode::Solid;
     DepthMode depth = DepthMode::ReadWrite; // fully resolved; never Automatic
