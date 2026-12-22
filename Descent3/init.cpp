@@ -908,6 +908,11 @@ void LoadGameSettings()
 	// A trial, and not kept between runs either: indoors, a level's own
 	// lamps light its rooms in place of what was baked from them.
 	Render_preferred_state.lamp_lighting = FindArg("-lamp-lighting") || FindArg("-fixture-lights");
+	// A trial within that one: the lamps' light on the mine's own surfaces
+	// is worked out once and kept, unless it is asked for pixel by pixel.
+	Render_preferred_state.lamp_cache = !FindArg("-no-lamp-cache");
+	// And one within that: what moves throws its shadows of the kept light all the same.
+	Render_preferred_state.lamp_movers = !FindArg("-no-lamp-mover-shadows");
 	if (FindArg("-noperpixellighting") || FindArg("-no-per-pixel-lighting"))
 		Render_preferred_state.per_pixel_lighting = false;
 	else if (FindArg("-perpixellighting") || FindArg("-per-pixel-lighting"))

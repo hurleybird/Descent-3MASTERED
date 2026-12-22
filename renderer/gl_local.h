@@ -175,7 +175,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_field_color = -1;
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
-		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1;
+		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_lamps_kept = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -277,8 +277,10 @@ class GL4Renderer : public IRenderer
 	// own records, and the parts of those some emitter has come near. Each
 	// emitter with a map goes over them all: going over the scene's records
 	// themselves for every one of sixty-four was most of the gathering.
-	struct SceneShadowCaster { d3scene::Bounds bounds; uint32_t instance, owner; int32_t first; uint32_t count; bool has_owner, refused; };
-	struct SceneShadowCasterPart { d3scene::Bounds bounds; uint32_t part; };
+	// furnishing: part of the level's fixed furnishing. still: a part that neither turns nor swings on what it is fastened to.
+	struct SceneShadowCaster { d3scene::Bounds bounds; uint32_t instance, owner; int32_t first; uint32_t count; bool has_owner, refused;
+		bool furnishing = false, shut = false; };
+	struct SceneShadowCasterPart { d3scene::Bounds bounds; uint32_t part; bool still = true; };
 	std::vector<SceneShadowCaster> scene_shadow_casters;
 	std::vector<SceneShadowCasterPart> scene_shadow_caster_parts;
 	uint64_t scene_shadow_casters_lifetime = 0, scene_shadow_casters_sequence = UINT64_MAX;
@@ -293,6 +295,65 @@ class GL4Renderer : public IRenderer
 	void RasterSceneShadow(const d3scene::Presentation&,int slot);
 	void BindSceneShadows();
 	void DestroySceneShadows();
+	void PrepareSceneShadowProgram();
+	// The level's lamps' light, worked out once and kept on the mine's own
+	// surfaces (gl_scene_lamp_cache.cpp): sheets of patches, one to a face,
+	// and a table that says where each face's patch lies.
+	static constexpr int SceneLampCacheUnit = 20;   // the sheets; then the table; and three more while light is being added
+	static constexpr int SceneLampDrawBinding = 11;
+	struct SceneLampCacheRoom { d3scene::AssetId asset; uint32_t first = 0, count = 0; int layer_low = 0, layer_high = -1; bool laid = false; };
+	std::vector<SceneLampCacheRoom> scene_lamp_cache_rooms;  // by a room's number
+	// By a lamp's own number: the lamp as it was when its light was added, the rooms it reached, and
+	// whether its light is in the sheets (1) or has been taken out again because it went out (2).
+	struct SceneLampCacheLamp { d3scene::Light light; std::vector<int32_t> rooms; uint8_t state = 0; };
+	std::vector<SceneLampCacheLamp> scene_lamp_cache_lamps;
+	// The level's fixed furnishing as the kept light last saw it, in order of identity.
+	struct SceneLampCacheScenery { uint64_t identity = 0, sum = 0; d3scene::Bounds bounds; };
+	std::vector<SceneLampCacheScenery> scene_lamp_cache_scenery;
+	GLuint scene_lamp_cache_texture = 0, scene_lamp_faces_texture = 0, scene_lamp_faces_buffer = 0;
+	GLuint scene_lamp_lights_texture = 0, scene_lamp_lights_buffer = 0, scene_lamp_draw_buffer = 0;
+	GLuint scene_lamp_map_texture = 0, scene_lamp_stencil = 0, scene_lamp_framebuffers[2] = {0,0};
+	int scene_lamp_cache_layers = 0, scene_lamp_cache_side = 0, scene_lamp_map_side = 0;
+	uint64_t scene_lamp_cache_lifetime = 0, scene_lamp_cache_frame_lifetime = 0, scene_lamp_cache_sequence = UINT64_MAX, scene_lamp_cache_state = 0;
+	bool scene_lamp_cache_ready = false;
+	ShaderProgram scene_lamp_bake_program;
+	struct { GLint record = -1, marking = -1, scale = -1, table = -1, sheet = -1, softness = -1, facing = -1, faceted = -1; } scene_lamp_uniforms;
+	bool SceneLampCacheRequested() const;
+	bool LayoutSceneLampCache(const d3scene::FrameData&);
+	void PrepareSceneLampBakeProgram();
+	void UpdateSceneLampCache(const d3scene::Presentation&);
+	void BindSceneLampCache();
+	uint32_t SceneLampCacheTable(int32_t room) const;
+	void DestroySceneLampCache();
+	static const char* SceneLightingSource();  // the text every program that works light out starts with
+	// The shadows moving things throw of the lamps' light where that light is
+	// kept (gl_scene_mover_shadows.cpp): a small map of each such thing for
+	// each of the lamps that light it most, and a table that tells each
+	// room's surfaces which lamps and things to ask.
+	static constexpr int SceneMoverUnit = 25;  // the maps as comparisons; then as stored depth; then the table; then the cells
+	static constexpr int SceneMoverGridX = 32, SceneMoverGridY = 24, SceneMoverGridZ = 32;  // cells about the watcher
+	static constexpr int SceneMoverPairCapacity = 256;
+	GLuint scene_mover_texture = 0, scene_mover_framebuffer = 0, scene_mover_depth_sampler = 0;
+	GLuint scene_mover_table_texture = 0, scene_mover_table_buffer = 0, scene_mover_cell_texture = 0, scene_mover_cell_buffer = 0;
+	float scene_mover_grid[4]{};  // the cells' low corner, and one over a cell's side
+	int scene_mover_side = 0, scene_mover_layers = 0;  // a map's side, and how many maps to a row of the sheet
+	uint64_t scene_mover_lifetime = 0, scene_mover_sequence = UINT64_MAX;
+	bool scene_mover_ready = false;  // this frame has a table
+	ShaderProgram scene_mover_program;
+	struct { GLint model = -1, emitter = -1, across = -1, upward = -1, toward = -1; } scene_mover_uniforms;
+	// A door that has been seen to stand shut, and how its parts stood then. The lamps' kept light holds its
+	// shadow so from then on; whenever the door stands otherwise, what it lets through and what it hides are
+	// made up for where the light is read. In order of identity; the place among this frame's models, if any.
+	struct SceneDoorRest { uint64_t identity = 0, sum = 0; d3scene::Bounds bounds; std::vector<d3scene::Transform> poses; std::vector<uint8_t> cast;
+		std::vector<d3scene::Bounds> boxes;  // the box about each part, as it stood
+		uint32_t instance = UINT32_MAX; bool shut = false; };
+	std::vector<SceneDoorRest> scene_door_rests;
+	uint64_t scene_door_rests_lifetime = 0, scene_door_rests_sequence = UINT64_MAX;
+	void UpdateSceneDoorRests(const d3scene::Presentation&);
+	bool SceneMoverShadowsRequested() const;
+	void UpdateSceneMoverShadows(const d3scene::Presentation&);
+	void BindSceneMoverShadows();
+	void DestroySceneMoverShadows();
 	// One bounce of a shadowed emitter's light. Its maps show every surface it
 	// lights; a coarse sample of those surfaces, each with the light it takes
 	// and the area it stands for, is gathered into a volume of cells about the

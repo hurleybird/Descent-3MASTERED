@@ -142,11 +142,15 @@ layout(std140) uniform SceneDrawBlock { vec4 draw_params[23]; uvec4 draw_identit
 #define raster_stroke_side (draw_params[20].yz)
 #define raster_stroke_width (draw_params[20].w)
 #define motion_identity (draw_identity.x)
-#define motion_valid (int(draw_identity.y))
+#define motion_valid (int(draw_identity.y&1u))
 #define polygon_light_table (int(draw_identity.z))
 #define deformation_response (draw_params[21].xy)
 #define trail_reference_length (draw_params[21].z)
 #define raster_trail (draw_params[22])
+// A trail's length is stated only for what leaves one. A room leaves none,
+// and in the same place says where its faces' patches of the kept lamp light
+// start in the table of them, plus one.
+#define lamp_kept_table (raster_trail.y > 0.0 ? 0 : int(draw_params[21].z))
 #define deformation_identity (draw_identity.w)
 uniform samplerBuffer scene_lights;
 #if SCENE_UNIFORM_LIGHT_STORAGE
@@ -241,6 +245,9 @@ vec3 scene_facing_trace = vec3(0.0);
 #if SCENE_SHADING_DEBUG == 7 || SCENE_SHADING_DEBUG == 8
 vec3 scene_count_trace = vec3(0.0);
 #endif
+#if SCENE_SHADING_DEBUG == 9 || SCENE_SHADING_DEBUG == 10
+vec3 scene_mover_trace = vec3(0.0);
+#endif
 // One where this face is itself a lit panel (trial).
 float scene_panel = 0.0;
 vec3 scene_shadow_position;  // this fragment's place in the world, inside its own triangle
@@ -250,6 +257,21 @@ vec3 scene_shadow_position;  // this fragment's place in the world, inside its o
 // fixed one shows as bands.
 float scene_shadow_side = 1.0;
 vec4 scene_shadow_spin = vec4(1.0,0.0,0.0,1.0);
+// Where the level's lamps' light on the mine's own surfaces is kept rather
+// than worked out for each pixel, one more than the record the lamps start
+// at; otherwise nothing. A face with a patch of the sheets reads its lamps'
+// light there, and goes over none of them but for their highlights.
+uniform float scene_lamps_kept;
+uniform sampler2DArray scene_lamp_cache;
+uniform samplerBuffer scene_lamp_faces;
+int scene_lamp_face = -1;  // the record of this fragment's face's patch, where it has one
+vec3 sceneLampsKept(vec4 origin) {
+    vec4 across = texelFetch(scene_lamp_faces,scene_lamp_face+1), up = texelFetch(scene_lamp_faces,scene_lamp_face+2);
+    vec3 from = scene_shadow_position-origin.xyz;
+    vec4 kept = texture(scene_lamp_cache,vec3(dot(from,across.xyz)+across.w,dot(from,up.xyz)+up.w,origin.w));
+    // A texel that holds nothing counts for nothing in what is read between texels.
+    return kept.a > 0.0 ? kept.rgb/kept.a : vec3(0.0);
+}
 #if SCENE_SHADOW_DEBUG
 // Inspection view: red, green and blue are the visibility of the emitters in
 // slots 0, 1 and 2; any further slot dims all three.
@@ -433,6 +455,258 @@ float sceneEmitterVisibility(vec4 position_radius,vec4 traits,float weight) {
         lit += texture(scene_shadow_maps,vec4(at.xy+vec2(x,y)/side,first+at.z,depth));
     return sceneShadowTrace(code,mix(1.0,lit*(1.0/9.0),strength));
 }
+)GLSL" R"GLSL(
+// Whether this point sees an emitter at all, asked of the emitter's map once.
+float sceneEmitterSeen(vec4 position_radius,vec4 traits) {
+    float code = traits.w;
+    float receiver = floor(draw_params[21].w);
+    if (code < 1.0 || receiver == 0.0) return 1.0;
+    vec3 p = scene_shadow_position-position_radius.xyz;
+    vec3 a = abs(p);
+    float clearance = 2.0*SCENE_SHADOW_SPREAD/scene_shadow_side*SCENE_SHADOW_SOFT_BIAS_TEXELS;
+    if (receiver != 2.0) {
+        if (receiver == 1.0 && dot(scene_shadow_normal,p) > SCENE_SHADOW_EMBEDDED) return 0.0;
+        p += scene_shadow_normal*(max(a.x,max(a.y,a.z))*clearance);
+    } else p *= 1.0-clearance;
+    vec4 at = sceneShadowFace(p);
+    float seen = texture(scene_shadow_maps,vec4(at.xy,(floor(code)-1.0)*6.0+at.z,sceneShadowDepth(at.w,position_radius.w)));
+    return mix(1.0,seen,min(1.0,fract(code)*2.0));
+}
+// What moves is left out of a lamp's own map where the lamp's light is kept
+// (gl_scene_mover_shadows.cpp), and throws its shadow of that light by a
+// small map of its own: the thing alone as the lamp sees it, in a frame
+// fitted about it. The space about the watcher is cut into cells, and each
+// cell names the shadows that pass through it. A point asks only those, and
+// of those only the ones whose cone from the lamp about the thing it lies
+// in, and behind a part of that frame the thing shows in. Light that is worked out here is then held back by what the thing's
+// map says, as by the lamp's own; light that is kept has what the thing
+// hides of it taken off again.
+uniform sampler2DShadow scene_mover_maps;  // every such map, side by side on one sheet
+uniform sampler2D scene_mover_depths;      // the same sheet, read as stored depth
+uniform samplerBuffer scene_mover_table;   // five records to a shadow, then the cells' lists
+uniform usamplerBuffer scene_mover_cells;  // for each cell, where its list starts and how many it names
+uniform vec4 scene_mover_grid;             // the cells' low corner, and one over a cell's side
+// One more than the record the level's lamps start at while such shadows are thrown; otherwise nothing.
+uniform float scene_mover_lamps;
+float sceneMoverDepth(float along,float nearest,float farthest) {
+    return .5*((farthest+nearest)-2.0*farthest*nearest/max(along,1.e-6))/(farthest-nearest)+.5;
+}
+// The share of a lamp's light one moving thing lets through to a point.
+// p: the point from the lamp. axis: the way from the lamp to the thing. map:
+// its place on the sheet, the nearest and farthest it comes to the lamp
+// along that way, and the tangent of half its frame; across and upward, the
+// frame's own two directions. source: the lamp's size. weight: what the
+// lamp would give the point unshadowed, as for the lamp's own map. row: how
+// many maps the sheet holds to a row.
+float sceneMoverVisibility(vec3 p,vec3 axis,vec3 across,vec3 upward,vec4 map,float source,float receiver,float weight,float row) {
+    float along = dot(p,axis);
+    if (along <= map.y) return 1.0;  // between the lamp and the thing
+    float side = float(textureSize(scene_mover_maps,0).x)/row;
+    // A place in the thing's own map as a place on the sheet, held inside the map's own edge.
+    vec2 tile = vec2(mod(map.x,row),floor(map.x/row));
+    float edge = .5/side;
+#define SCENE_MOVER_PLACE(to) ((tile+clamp(to,edge,1.0-edge))/row)
+    // A body may be the thing itself: it asks from a point stepped off its own
+    // surface by the map's grain there, as it does of any map.
+    if (receiver == 3.0) { p += scene_shadow_normal*(4.0*map.w*along/side); along = dot(p,axis); }
+    vec2 at = vec2(dot(p,across),dot(p,upward))/(along*map.w)*.5+.5;
+    // Whatever lies past the thing's far side lies behind all of it.
+    float depth = min(sceneMoverDepth(along,map.y,map.z),1.0);
+    // A lamp that gives this point very little is asked once.
+    if (weight < SCENE_SHADOW_DIM) return textureLod(scene_mover_maps,vec3(SCENE_MOVER_PLACE(at),depth),0.0);
+    // A body asks each neighbouring direction where that direction meets its
+    // own surface's plane: asked at this point's distance instead, a surface
+    // the lamp's light grazes would find half of its own neighbourhood in
+    // front of it. The plane, as a direction's two parts across the frame
+    // and one along it; nothing where there is no plane to follow.
+    vec3 plane = vec3(0.0);
+    float level = dot(scene_shadow_normal,p);
+    if (receiver == 3.0 && abs(level) > .02*length(p))
+        plane = vec3(dot(scene_shadow_normal,across),dot(scene_shadow_normal,upward),dot(scene_shadow_normal,axis))/level;
+    if (source <= 0.0) {
+        // A point of light: four reads half a texel to each side, a smooth two-texel edge.
+        float few = 0.0;
+        for (int y = 0; y <= 1; ++y) for (int x = 0; x <= 1; ++x) {
+            vec2 to = at+(vec2(x,y)-.5)/side;
+            float meets = plane == vec3(0.0) ? depth : min(sceneMoverDepth(clamp(1.0/max(dot(plane.xy,to*2.0-1.0)*map.w+plane.z,.5/along),.5*along,2.0*along),map.y,map.z),1.0);
+            few += textureLod(scene_mover_maps,vec3(SCENE_MOVER_PLACE(to),meets),0.0);
+        }
+        return few*.25;
+    }
+    // A lamp of some size, as for its own map: first how far in front the
+    // thing stands, then how much of the lamp's disc it hides from here. A
+    // tangent seen from the lamp is this share of the map's side.
+    float texel = 2.0*map.w/side;  // a texel, as a tangent seen from the lamp
+    float scale = .5/map.w;        // and such a tangent, as a share of the map's side
+    float core = 2.0*texel;
+    // Only what stands inside the cone from this point to the lamp's disc
+    // hides any of it, as with the lamp's own map.
+    float narrow = along/(source*SCENE_SHADOW_SLACK);
+    vec4 spin = scene_shadow_spin;
+    float reach = clamp(source*(along-map.y)/(along*map.y),core,.5*map.w);
+    int search_from = 0, search_to = SCENE_SHADOW_SEARCH, taps_from = 0, taps_to = SCENE_SHADOW_TAPS;
+    if (weight < SCENE_SHADOW_MID) {
+        search_from = search_to; search_to += SCENE_SHADOW_SEARCH_FEW;
+        taps_from = taps_to; taps_to += SCENE_SHADOW_TAPS_FEW;
+    }
+    float casters = 0.0, nearer = 0.0, covered = 0.0;
+    for (int i = search_from; i < search_to; ++i) {
+        vec3 point = scene_shadow_search[i];
+        vec2 to = at+(spin.xy*point.x+spin.zw*point.y)*(reach*scale);
+        float stored = textureLod(scene_mover_depths,SCENE_MOVER_PLACE(to),0.0).r;
+        if (stored < 1.0) {
+            float stands = 2.0*map.z*map.y/((map.z+map.y)-(2.0*stored-1.0)*(map.z-map.y));
+            float meets = plane == vec3(0.0) ? along : clamp(1.0/max(dot(plane.xy,to*2.0-1.0)*map.w+plane.z,.5/along),.5*along,2.0*along);
+            if (stands < meets) {
+                covered += 1.0;
+                if (stands < min(meets,along/(1.0+narrow*max(point.z*reach-core,0.0)))) { casters += 1.0; nearer += stands; }
+            }
+        }
+    }
+    // Every direction covered: deep in the thing's shadow, with nothing left to find.
+    if (covered == float(search_to-search_from)) return 0.0;
+    if (casters == 0.0) return 1.0;
+    float caster = nearer/casters;
+    float spread = clamp(source*(along-caster)/(along*caster),1.5*texel,.5*map.w);
+    float lit = 0.0;
+    for (int i = taps_from; i < taps_to; ++i) {
+        vec3 point = scene_shadow_taps[i];
+        vec2 to = at+(spin.xy*point.x+spin.zw*point.y)*(spread*scale);
+        float meets = plane == vec3(0.0) ? along : clamp(1.0/max(dot(plane.xy,to*2.0-1.0)*map.w+plane.z,.5/along),.5*along,2.0*along);
+        meets = min(meets,along/(1.0+narrow*max(point.z*spread-core,0.0)));
+        lit += textureLod(scene_mover_maps,vec3(SCENE_MOVER_PLACE(to),min(sceneMoverDepth(meets,map.y,map.z),1.0)),0.0);
+    }
+    return lit*(1.0/float(taps_to-taps_from));
+#undef SCENE_MOVER_PLACE
+}
+)GLSL" R"GLSL(
+// Whether a thing's map has it between a lamp and a point at all: one
+// reading, for a shadow that is already in the light that is kept and only
+// needs finding again. As above, less everything that makes an edge soft.
+float sceneMoverOnce(vec3 p,vec3 axis,vec3 across,vec3 upward,vec4 map,float row) {
+    float along = dot(p,axis);
+    if (along <= map.y) return 1.0;
+    float side = float(textureSize(scene_mover_maps,0).x)/row;
+    vec2 at = clamp(vec2(dot(p,across),dot(p,upward))/(along*map.w)*.5+.5,vec2(.5/side),vec2(1.0-.5/side));
+    return textureLod(scene_mover_maps,vec3((vec2(mod(map.x,row),floor(map.x/row))+at)/row,min(sceneMoverDepth(along,map.y,map.z),1.0)),0.0);
+}
+// Whether a surface's own list of emitters holds one, by its record. The
+// list is in the order of the records.
+bool sceneInfluenceHolds(ivec2 influences,int light) {
+    int low = 0, high = influences.y-1;
+    while (low <= high) {
+        int middle = (low+high)>>1, found = sceneInfluenceLight(influences,middle);
+        if (found == light) return true;
+        if (found < light) low = middle+1; else high = middle-1;
+    }
+    return false;
+}
+// What moving things hide of the lamps' light from this point, to be taken
+// off that light once it is summed; and, taken off the other way, what a
+// door that is kept as shut lets through now that it is not. Goes over the shadows the point's cell
+// names. A shadow is asked about only where the point lies inside the cone
+// from the lamp about the thing, and inside the thing's own box as the lamp
+// sees it; then the thing's map says how much of the lamp it hides. What is
+// taken off is what the lamp gives the point with nothing moving in the
+// way, by the share hidden: the lamp's own map is asked once whether the
+// point saw the lamp to begin with, and a lamp whose light is worked out
+// here rather than kept (the given record on is kept) must be in the
+// surface's own list, or it gave nothing to take from. Nothing is handed on
+// to the pass over the emitters but that one sum: whatever that pass must
+// carry, it carries for every emitter of every pixel. A cell names a lamp's
+// shadows together.
+vec3 sceneMoverShadows(vec3 world_position,ivec2 influences,int kept_from) {
+    vec3 shade = vec3(0.0);
+    ivec3 cell = ivec3(floor((scene_shadow_position-scene_mover_grid.xyz)*scene_mover_grid.w));
+    if (any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,ivec3(SCENE_MOVER_GRID_X,SCENE_MOVER_GRID_Y,SCENE_MOVER_GRID_Z)))) return shade;
+    uint head = texelFetch(scene_mover_cells,(cell.z*SCENE_MOVER_GRID_Y+cell.y)*SCENE_MOVER_GRID_X+cell.x).r;
+    int count = int(head&31u), from = int(head>>5);
+#if SCENE_MOVER_TRIAL == 2
+    count = 0;
+#endif
+    if (count == 0) return shade;
+    float receiver = floor(draw_params[21].w);
+    vec4 four = vec4(0.0);
+    // The lamp whose shadows are being gone over: its record, what it gives, and what gets past the things so far.
+    int light = -1;
+    // was: what got past them as the light that is kept was worked out, which holds a door as it stood shut.
+    float weight = 0.0, lets = 1.0, was = 1.0, given = 0.0;
+    int listed = -1;  // whether the surface's own list holds the lamp: not yet asked, no, yes
+    vec3 color = vec3(0.0);
+    for (int i = 0; i <= count; ++i) {
+        int shadow = 0;
+        vec4 lamp = vec4(0.0,0.0,0.0,-1.0), cone = vec4(0.0);
+        if (i < count) {
+            if ((i&3) == 0) four = texelFetch(scene_mover_table,from+(i>>2));
+            shadow = int(four[i&3])*5;
+            lamp = texelFetch(scene_mover_table,shadow); cone = texelFetch(scene_mover_table,shadow+1);
+        }
+        if (int(lamp.w) != light) {
+            // The lamp before is done with.
+            shade += color*(given*(was-lets));
+            light = int(lamp.w); lets = 1.0; was = 1.0; weight = -1.0; given = 0.0; listed = -1;
+        }
+        if (i == count) break;
+#if SCENE_SHADING_DEBUG == 10
+        scene_mover_trace.r += 1.0/24.0;  // shadows a point's cell names
+#endif
+        vec3 p = scene_shadow_position-lamp.xyz;
+        float along = dot(p,cone.xyz);
+#if SCENE_MOVER_TRIAL == 1
+        if (true) continue;
+#endif
+        if (!(along > 0.0)) continue;
+        // Where in the thing's frame the point is seen from the lamp, and whether the thing shows in that square of it.
+        vec3 across = normalize(cross(cone.xyz,abs(cone.y) < .9 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0)));
+        vec3 upward = cross(across,cone.xyz);
+        vec2 aside = vec2(dot(p,across),dot(p,upward))/(along*cone.w);
+        if (any(greaterThanEqual(abs(aside),vec2(1.0)))) continue;
+        ivec2 square = ivec2(aside*4.0+4.0);
+        if ((uint(texelFetch(scene_mover_table,shadow+4)[square.y>>1])>>uint((square.y&1)*8+square.x)&1u) == 0u) continue;
+#if SCENE_SHADING_DEBUG == 10
+        scene_mover_trace.g += 1.0/8.0;  // of those, the ones whose box the point lies behind
+#endif
+        if (weight < 0.0) {
+            // What this lamp gives the point, asked the first time one of its shadows could reach it.
+#if SCENE_MOVER_TRIAL == 5 || SCENE_MOVER_TRIAL == 6
+            given = .1; color = vec3(1.0); weight = .1;
+#else
+            vec3 incident;
+            vec4 position_radius, color_falloff, traits;
+            given = sceneEmitterAttenuation(light,world_position,incident,position_radius,color_falloff,traits);
+            if (given > 0.0) given *= sceneEmitterFacing(position_radius,traits);
+            color = color_falloff.rgb;
+            weight = abs(given)*max(abs(color.r),max(abs(color.g),abs(color.b)));
+            if (weight > .002) {
+                float seen = sceneEmitterSeen(position_radius,traits);
+                if (seen > 0.0) given *= seen;
+                else weight = 0.0;
+            }
+            if (!(weight > .002)) given = 0.0;
+#endif
+        }
+        if (!(weight > .002)) continue;
+        vec4 more = texelFetch(scene_mover_table,shadow+3);
+        // A door that is kept as shut: its shadow as it stood is in the kept light, and in no other.
+        bool stood = more.x >= 0.0 && light >= kept_from && was > 0.0;
+        // A lamp whose light is worked out for this surface rather than kept gave it nothing unless the surface's list holds
+        // the lamp; and light is put back only where the lamp's light is kept for this surface at all.
+        if (listed < 0 && (light < kept_from || stood)) listed = sceneInfluenceHolds(influences,light) ? 1 : 0;
+        if (listed == 0) { if (light < kept_from) { weight = 0.0; given = 0.0; } continue; }
+        if (lets <= 0.0 && !stood) continue;
+        vec4 map = texelFetch(scene_mover_table,shadow+2);
+#if SCENE_SHADING_DEBUG == 10
+        scene_mover_trace.b += 1.0/8.0;  // and of those, the ones whose map is asked
+#endif
+#if SCENE_MOVER_TRIAL == 4 || SCENE_MOVER_TRIAL == 6
+        lets *= mix(1.0,.5,more.z);
+#else
+        if (lets > 0.0) lets *= mix(1.0,sceneMoverVisibility(p,cone.xyz,across,upward,map,more.y*scene_shadow_softness,receiver,weight,more.w),more.z);
+        if (stood) was *= sceneMoverOnce(p,cone.xyz,across,upward,vec4(more.x,map.yzw),more.w);
+#endif
+    }
+    return shade;
+}
 )GLSL" R"GLSL(#if SCENE_BOUNCE
 // What a shadowed emitter's light gives back after striking the surfaces
 // around it once. A volume of cells about the emitter holds, for each cell,
@@ -495,17 +769,42 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
     vec3 dynamic_color = vec3(0);
     int lamps_from = sceneLampsFrom();
 #if SCENE_SHADOW_RECEIVER
-    if (influences.y > 0) {
+    int kept_from = 2147483647;
+    // Where what moves throws its shadows of the lamps' light apart, that
+    // light is summed apart: a shadow is taken off it, never off another
+    // emitter's light.
+    vec3 lamp_color = vec3(0.0);
+    int lamps_apart = scene_mover_lamps > 0.0 ? int(scene_mover_lamps)-1 : 2147483647;
+    if (scene_lamps_kept > 0.0 && scene_lamp_face >= 0 && int(scene_lamps_kept)-1 < lamps_from) {
+        // A face with no patch of its own is lit lamp by lamp, as every face is where nothing is kept.
+        vec4 origin = texelFetch(scene_lamp_faces,scene_lamp_face);
+        if (origin.w >= 0.0) { kept_from = int(scene_lamps_kept)-1; lamp_color += sceneLampsKept(origin); }
+    }
+    if (influences.y > 0 || scene_mover_lamps > 0.0) {
         scene_shadow_side = float(textureSize(scene_shadow_maps,0).x);
         if (scene_shadow_softness > 0.0) {
             float turn = 6.2831853*fract(52.9829189*fract(dot(gl_FragCoord.xy,vec2(.06711056,.00583715))));
             scene_shadow_spin = vec4(cos(turn),sin(turn),-sin(turn),cos(turn));
         }
     }
+    // What moving things hide of the lamps' light from this point.
+    vec3 mover_shade = vec3(0.0);
+#if SCENE_MOVER_TRIAL != 3
+    if (scene_mover_lamps > 0.0 && floor(draw_params[21].w) != 0.0) mover_shade = sceneMoverShadows(world_position,influences,kept_from);
+#endif
 #endif
     for (int index = 0; index < influences.y; ++index) {
         int light = sceneInfluenceLight(influences,index);
         if (light >= lamps_from) break;
+#if SCENE_SHADOW_RECEIVER
+        // A lamp whose light is kept is asked for nothing more but its highlight.
+        bool kept = light >= kept_from;
+#if SCENE_HIGHLIGHTS
+        if (kept && !scene_highlight_wanted) break;
+#else
+        if (kept) break;
+#endif
+#endif
         vec3 incident;
         vec4 position_radius, color_falloff, traits;
         float attenuation = sceneEmitterAttenuation(light,world_position,incident,position_radius,color_falloff,traits);
@@ -518,9 +817,9 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
 #if SCENE_SHADOW_DEBUG
         // The inspection view asks every emitter in reach, whichever way the surface is turned.
         float asked = attenuation;
-        attenuation *= sceneEmitterFacing(position_radius,traits);
+        attenuation *= kept ? 0.0 : sceneEmitterFacing(position_radius,traits);
 #else
-        attenuation *= sceneEmitterFacing(position_radius,traits);
+        attenuation *= kept ? 0.0 : sceneEmitterFacing(position_radius,traits);
         float asked = attenuation;
 #endif
 #if SCENE_SHADING_DEBUG == 4
@@ -543,12 +842,15 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
 #endif
         attenuation *= visible;
 #if SCENE_BOUNCE
-        float back = sceneEmitterBounce(position_radius,traits);
+        float back = kept ? 0.0 : sceneEmitterBounce(position_radius,traits);
         dynamic_color += color_falloff.rgb*back;
 #if SCENE_BOUNCE_DEBUG
         scene_bounce_trace += color_falloff.rgb*back;
 #endif
 #endif
+#endif
+#if SCENE_SHADOW_RECEIVER
+        if (light >= lamps_apart) lamp_color += color_falloff.rgb*attenuation; else
 #endif
         dynamic_color += color_falloff.rgb*attenuation;
 #if SCENE_HIGHLIGHTS
@@ -571,6 +873,20 @@ vec3 sceneDynamicLighting(vec3 world_position,ivec2 influences) {
         }
 #endif
     }
+#if SCENE_SHADOW_RECEIVER
+#if SCENE_SHADING_DEBUG == 9
+    // Inspection view: the lamps' light before what moves shadows it, what those shadows take, and what is taken past what was there.
+    scene_mover_trace.r = dot(lamp_color,vec3(1.0/3.0));
+    {
+        vec3 taken = mover_shade;
+        scene_mover_trace.g = dot(taken,vec3(1.0/3.0));
+        scene_mover_trace.b = dot(max(taken-lamp_color,vec3(0.0)),vec3(1.0/3.0));
+    }
+#endif
+    // Light that is kept was not asked what moves hides of it.
+    lamp_color = max(lamp_color-mover_shade,vec3(0.0));
+    dynamic_color += lamp_color;
+#endif
     return dynamic_color;
 }
 )GLSL";
@@ -607,7 +923,7 @@ out vec4 current_clip, previous_clip;
 out vec4 texture_coordinates;
 // XYZ world position + ambient RGB + dynamic RGB + authored RGB (12 scalars).
 out vec4 surface_payload[3];
-flat out ivec2 primitive_influences;
+flat out ivec3 primitive_influences;  // its emitters' place and count, and its patch of the kept lamp light
 uint deformationHash(uint h) {
     h ^= h>>16; h *= 0x7feb352du; h ^= h>>15; h *= 0x846ca68bu; return h^(h>>16);
 }
@@ -635,11 +951,12 @@ vec3 deformWorldPoint(vec3 point,vec3 axis,uint seed) {
     return point+offset;
 }
 void main() {
-    primitive_influences = ivec2(influence_offset,influence_count);
+    primitive_influences = ivec3(influence_offset,influence_count,-1);
     if (polygon_light_table != 0) {
         int entry = polygon_light_table-1+int(polygon)*2;
-        primitive_influences = ivec2(texelFetch(scene_influences,entry).r,texelFetch(scene_influences,entry+1).r);
+        primitive_influences.xy = ivec2(texelFetch(scene_influences,entry).r,texelFetch(scene_influences,entry+1).r);
     }
+    if (lamp_kept_table > 0) primitive_influences.z = lamp_kept_table-1+int(polygon)*3;
     int position_record = (gl_VertexID+instance_position_offset)*2;
     vec3 prepared = use_instance_positions != 0 ? texelFetch(instance_positions,position_record).rgb : position;
     vec3 previous_prepared = use_instance_positions != 0 ? texelFetch(instance_positions,position_record+1).rgb : position;
@@ -647,7 +964,7 @@ void main() {
     world = deformWorldPoint(world,current_deformation,deformer_keys.x);
     vec3 relative = world-eye;
     gl_ClipDistance[0] = dot(vec4(world,1),world_clip_plane);
-    vec3 vertex_dynamic = lighting_per_pixel != 0 ? vec3(0) : sceneDynamicLighting(world,primitive_influences);
+    vec3 vertex_dynamic = lighting_per_pixel != 0 ? vec3(0) : sceneDynamicLighting(world,primitive_influences.xy);
     float z = dot(relative,camera_forward);
     gl_Position = vec4(dot(relative,camera_right)*projection.x + z*projection.z,
                        dot(relative,camera_up)*projection.y + z*projection.w, z-2.0*near_distance,z);
@@ -841,7 +1158,7 @@ in vec4 surface_payload[3];
 #define vertex_dynamic vec3(surface_payload[1].zw,surface_payload[2].x)
 #endif
 #define authored_color (surface_payload[2].yzw)
-flat in ivec2 primitive_influences;
+flat in ivec3 primitive_influences;
 in vec4 texture_coordinates;
 #define texcoord (texture_coordinates.xy)
 #define lightcoord (texture_coordinates.zw)
@@ -859,7 +1176,7 @@ vec3 scenePixelLighting(vec3 world) {
     if (polygon_light_table == 0)
         return sceneDynamicLighting(world,ivec2(influence_offset,influence_count));
 #endif
-    return sceneDynamicLighting(world,primitive_influences);
+    return sceneDynamicLighting(world,primitive_influences.xy);
 }
 #if SCENE_FOG_MODE == 3
 // One header encodes up to two occupied forward-depth intervals, possibly
@@ -1091,6 +1408,7 @@ void main() {
     // position lies off it too: past the edge, behind the neighbouring wall,
     // and so in that wall's shadow. Ask about a point the triangle covers.
     scene_shadow_position = interpolateAtCentroid(surface_payload[0]).xyz;
+    scene_lamp_face = primitive_influences.z;
 #endif
 #if SCENE_PARTICLE_LAYER
     vec2 scene_pixel = gl_FragCoord.xy*fragment_mapping.xy+fragment_mapping.zw;
@@ -1263,6 +1581,10 @@ void main() {
 #elif SCENE_SHADING_DEBUG == 8
     // Counts, in sixteenths: emitters asked of a map in full, in half the directions, and once.
     color.rgb = unlit == 0 ? scene_count_trace/16.0 : vec3(1.0,0.0,1.0);
+#elif SCENE_SHADING_DEBUG == 10
+    color.rgb = unlit == 0 ? clamp(scene_mover_trace*vec3(.375,.25,.25),vec3(0.0),vec3(1.0)) : vec3(1.0,0.0,1.0);  // a sixty-fourth to a name, a thirty-second to each of the others
+#elif SCENE_SHADING_DEBUG == 9
+    color.rgb = unlit == 0 ? sqrt(clamp(scene_mover_trace*vec3(.25,.25,4.0),vec3(0.0),vec3(1.0))) : vec3(1.0,0.0,1.0);
 #elif SCENE_SHADING_DEBUG == 3
     if (unlit == 0) {
         float away = length(shadow_relative);
@@ -1411,6 +1733,8 @@ void GL4Renderer::SceneFogGpu::Destroy() {
     if (buffer) glDeleteBuffers(1,&buffer);
     texture = buffer = 0;
 }
+const char* GL4Renderer::SceneLightingSource() { return SceneLightingShader; }
+
 void GL4Renderer::RetireScene() {
     const auto lifetime = scene_asset_lifetime;
     const auto pages = scene_geometry_pages.size(), images = scene_images.size(), views = scene_view_images.size();
@@ -2323,6 +2647,9 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
             // averaged distance places its edge only roughly; at 2 the soft
             // edges come out as wide as a path tracer draws them.
             "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n"+
+            "#define SCENE_MOVER_TRIAL "+std::to_string(FindArg(const_cast<char*>("-mover-trial")) ? std::atoi(GameArgs[FindArg(const_cast<char*>("-mover-trial"))+1]) : 0)+"\n"+
+            "#define SCENE_MOVER_GRID_X "+std::to_string(SceneMoverGridX)+"\n#define SCENE_MOVER_GRID_Y "+std::to_string(SceneMoverGridY)+
+            "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n"+
             disc("SCENE_SHADOW_SEARCH",taps("-shadow-search",8),true)+disc("SCENE_SHADOW_TAPS",taps("-shadow-taps",16),false)+
             disc("SCENE_SHADOW_SEARCH_FEW",taps("-shadow-search",8)/2,true)+disc("SCENE_SHADOW_TAPS_FEW",taps("-shadow-taps",16)/2,false)+
             // What an emitter must give a point, as a share of full brightness,
@@ -2406,6 +2733,9 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_light_facing = scene_shader.FindUniform("scene_light_facing");
     scene_uniforms.scene_light_faceted = scene_shader.FindUniform("scene_light_faceted");
     scene_uniforms.scene_lamps_off = scene_shader.FindUniform("scene_lamps_off");
+    scene_uniforms.scene_lamps_kept = scene_shader.FindUniform("scene_lamps_kept");
+    scene_uniforms.scene_mover_lamps = scene_shader.FindUniform("scene_mover_lamps");
+    scene_uniforms.scene_mover_grid = scene_shader.FindUniform("scene_mover_grid");
     scene_uniforms.surface_prepass = scene_shader.FindUniform("surface_prepass");
     scene_uniforms.scene_occlusion_enabled = scene_shader.FindUniform("scene_occlusion_enabled");
     scene_uniforms.scene_occlusion = scene_shader.FindUniform("scene_occlusion");
@@ -2441,6 +2771,12 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     if (shadows) {
         glUniform1i(scene_shader.FindUniform("scene_shadow_maps"),15);
         glUniform1i(scene_shader.FindUniform("scene_shadow_depths"),SceneShadowDepthUnit);
+        glUniform1i(scene_shader.FindUniform("scene_lamp_cache"),SceneLampCacheUnit);
+        glUniform1i(scene_shader.FindUniform("scene_lamp_faces"),SceneLampCacheUnit+1);
+        glUniform1i(scene_shader.FindUniform("scene_mover_maps"),SceneMoverUnit);
+        glUniform1i(scene_shader.FindUniform("scene_mover_depths"),SceneMoverUnit+1);
+        glUniform1i(scene_shader.FindUniform("scene_mover_table"),SceneMoverUnit+2);
+        glUniform1i(scene_shader.FindUniform("scene_mover_cells"),SceneMoverUnit+3);
         if (bounce) {
             glUniform1i(scene_shader.FindUniform("scene_bounce"),SceneBounceUnit);
             glUniform1i(scene_shader.FindUniform("scene_bounce_extents"),SceneBounceUnit+1);
@@ -2767,6 +3103,21 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     if (shadows) {
         DrawSceneShadows(presentation);
         check_scene_error("shadow maps");
+    }
+    // Where the lamps light, their light on the mine's own surfaces is read
+    // from where it is kept, once it has been worked out.
+    float lamps_kept = 0;
+    if (lamps_shown && SceneLampCacheRequested()) {
+        UpdateSceneLampCache(presentation);
+        check_scene_error("kept lamp light");
+        if (scene_lamp_cache_ready) { BindSceneLampCache(); lamps_kept = float(scene_lamps_from+1); }
+    }
+    // What moves is then left out of the lamps' own maps, and throws its shadows of their light by maps of its own.
+    float mover_lamps = 0;
+    if (lamps_shown && SceneMoverShadowsRequested()) {
+        UpdateSceneMoverShadows(presentation);
+        check_scene_error("moving shadows");
+        if (scene_mover_ready) { BindSceneMoverShadows(); mover_lamps = float(scene_lamps_from+1); }
     }
     auto& scene_shader = view_program.shader;
     auto& scene_uniforms = view_program.uniforms;
@@ -3150,6 +3501,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1i(scene_uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
     glUniform1f(scene_uniforms.dynamic_light_only,baked_off);
     glUniform1f(scene_uniforms.scene_lamps_off,lamps_off);
+    glUniform1f(scene_uniforms.scene_lamps_kept,lamps_kept);
+    glUniform1f(scene_uniforms.scene_mover_lamps,mover_lamps);
+    glUniform4fv(scene_uniforms.scene_mover_grid,1,scene_mover_grid);
     glUniform1f(scene_uniforms.scene_shadow_softness,SceneShadowSoftness());
     glUniform1f(scene_uniforms.scene_light_facing,SceneLightFacing());
     glUniform1f(scene_uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
@@ -3163,6 +3517,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1i(program->uniforms.fog_debug,FindArg("-scene-fog-debug") != 0);
         glUniform1f(program->uniforms.dynamic_light_only,baked_off);
         glUniform1f(program->uniforms.scene_lamps_off,lamps_off);
+        glUniform1f(program->uniforms.scene_lamps_kept,lamps_kept);
+        glUniform1f(program->uniforms.scene_mover_lamps,mover_lamps);
+        glUniform4fv(program->uniforms.scene_mover_grid,1,scene_mover_grid);
         glUniform1f(program->uniforms.scene_shadow_softness,SceneShadowSoftness());
         glUniform1f(program->uniforms.scene_light_facing,SceneLightFacing());
         glUniform1f(program->uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
@@ -3342,6 +3699,9 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         // polygons have a plane to compare from, camera-facing sprites do not.
         // What is outdoors adds a half.
         if (shadows) record[87] = (item.mesh ? 2.f : item.model ? 3.f : 1.f)+(exterior ? .5f : 0.f);
+        // A room's faces find their patches of the kept lamp light by where the room's start in the table of them.
+        if (lamps_kept > 0 && !item.model && !item.mesh && !item.terrain && !exterior)
+            record[86] = float(SceneLampCacheTable(presentation.data().rooms[item.room_index].number));
         record[60] = float(surface.lightmap_u_scale); record[61] = float(surface.lightmap_v_scale);
         const float time = float(presentation.data().simulation_time);
         record[58] = surface.u_offset+(surface.scroll_period.x ? std::fmod(time/surface.scroll_period.x,1.f) : 0.f);

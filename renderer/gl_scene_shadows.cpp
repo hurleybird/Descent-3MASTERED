@@ -163,6 +163,8 @@ void GL4Renderer::DestroySceneShadows() {
     scene_shadow_sequence = UINT64_MAX; scene_shadow_lifetime = scene_shadow_state_lifetime = 0;
     scene_shadow_slots = {};
     scene_shadow_known_lights.clear(); scene_shadow_codes.clear();
+    DestroySceneLampCache();
+    DestroySceneMoverShadows();
 }
 
 void GL4Renderer::BindSceneShadows() {
@@ -397,6 +399,34 @@ void GL4Renderer::DrawSceneShadows(const d3scene::Presentation& frame) {
     glViewport(previous_viewport[0],previous_viewport[1],previous_viewport[2],previous_viewport[3]);
     if (clip) glEnable(GL_CLIP_DISTANCE0);
     if (previous_program) previous_program->Use(); else ShaderProgram::ClearBinding();
+}
+
+// The program a map is drawn with: a caster's place as one face of the cube about an emitter sees it.
+void GL4Renderer::PrepareSceneShadowProgram() {
+    if (scene_shadow_program.Handle()) return;
+    scene_shadow_program.AttachSource(R"GLSL(#version 330 core
+layout(location=0) in vec3 position;
+uniform vec4 model[4];  // right, up, forward, origin
+uniform vec4 emitter;   // world position, far distance
+uniform vec2 lens;      // near distance, tangent of half the field of view
+uniform int face;
+void main() {
+    vec3 world = model[3].xyz+model[0].xyz*position.x+model[1].xyz*position.y+model[2].xyz*position.z;
+    vec3 p = world-emitter.xyz;
+    // The same face frames the receiving shader selects from a direction.
+    vec3 v = face == 0 ? vec3(-p.z,-p.y,p.x) : face == 1 ? vec3(p.z,-p.y,-p.x) :
+             face == 2 ? vec3(p.x,p.z,p.y) : face == 3 ? vec3(p.x,-p.z,-p.y) :
+             face == 4 ? vec3(p.x,-p.y,p.z) : vec3(-p.x,-p.y,-p.z);
+    float n = lens.x, f = emitter.w;
+    gl_Position = vec4(v.xy/lens.y,((f+n)*v.z-2.0*f*n)/(f-n),v.z);
+})GLSL",R"GLSL(#version 330 core
+void main() {}
+)GLSL");
+    scene_shadow_model = scene_shadow_program.FindUniform("model[0]");
+    scene_shadow_light = scene_shadow_program.FindUniform("emitter");
+    scene_shadow_face = scene_shadow_program.FindUniform("face");
+    scene_shadow_program.Use();
+    glUniform2f(scene_shadow_program.FindUniform("lens"),SceneShadowNear,SceneShadowSpread);
 }
 
 void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_index) {
@@ -693,13 +723,23 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
         for (size_t i = 0; i < data.model_instances.size(); ++i) {
             const auto& instance = data.model_instances[i];
             if (!instance.visible || instance.collection || !instance.model_count || !instance.has_render_bounds) continue;
-            casters.push_back({instance.render_bounds,uint32_t(i),instance.owner,-1,0,instance.has_owner,false});
+            const auto* owner = instance.has_owner ? frame.objectIndices().find(instance.owner) : nullptr;
+            casters.push_back({instance.render_bounds,uint32_t(i),instance.owner,-1,0,instance.has_owner,false,
+                owner && data.objects[owner->second].scenery,owner && data.objects[owner->second].shut});
         }
     }
     const size_t models = capture && FindArg("-capture-shadow-rooms-only") ? 0 : casters.size();
     shadow_instances_seen += unsigned(models);
+    // Where the level's lamps' light is kept, a lamp's map holds only what
+    // stays where it is, as its kept light does: the level's fixed
+    // furnishing, less the parts of it that turn, and every door for as
+    // long as it stands shut. What moves throws its
+    // shadow of a lamp by a map of its own (gl_scene_mover_shadows.cpp), and
+    // a lamp's map, once drawn, is seldom drawn again.
+    const bool apart = light.id.source == d3scene::LightSource::Fixture && SceneMoverShadowsRequested();
     for (size_t c = 0; c < models; ++c) {
         if (!near_bounds(casters[c].bounds)) continue;
+        if (apart && !casters[c].furnishing && !casters[c].shut) continue;
         ++shadow_instances_near;
         // An emitter does not shadow the body it shines from, and one buried in
         // the middle of some other model is that model's glow.
@@ -727,7 +767,8 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
                 if (scene_shadow_model_runs.size() <= i) scene_shadow_model_runs.resize(i+1);
                 if (scene_shadow_model_runs[i].size() < model.parts.size()) scene_shadow_model_runs[i].resize(model.parts.size());
                 for (size_t j = 0; j < model.parts.size(); ++j)
-                    if (model.parts[j].draw && model.parts[j].has_render_bounds) caster_parts.push_back({model.parts[j].render_bounds,uint32_t(j)});
+                    if (model.parts[j].draw && model.parts[j].has_render_bounds) caster_parts.push_back({model.parts[j].render_bounds,uint32_t(j),
+                        !(model.parts[j].has_previous && std::memcmp(&model.parts[j].current,&model.parts[j].previous,sizeof(model.parts[j].current)))});
                 casters[c].count = uint32_t(caster_parts.size()-size_t(casters[c].first));
             }
         }
@@ -736,6 +777,7 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
         for (uint32_t k = 0; k < casters[c].count; ++k) {
             const auto& candidate = caster_parts[size_t(casters[c].first)+k];
             if (!near_bounds(candidate.bounds)) continue;
+            if (apart && !candidate.still && !casters[c].shut) continue;
             const unsigned faces = faces_for(candidate.bounds);
             if (!faces) continue;
             ++shadow_parts_seen;
@@ -790,31 +832,7 @@ void GL4Renderer::RasterSceneShadow(const d3scene::Presentation& frame,int slot_
     const auto gathered = clock();
     shadow_gather_ms += since(started,gathered);
     shadow_batches_fixed += unsigned(fixed_count); shadow_batches_models += unsigned(batches.size()-fixed_count);
-    if (!scene_shadow_program.Handle()) {
-        scene_shadow_program.AttachSource(R"GLSL(#version 330 core
-layout(location=0) in vec3 position;
-uniform vec4 model[4];  // right, up, forward, origin
-uniform vec4 emitter;   // world position, far distance
-uniform vec2 lens;      // near distance, tangent of half the field of view
-uniform int face;
-void main() {
-    vec3 world = model[3].xyz+model[0].xyz*position.x+model[1].xyz*position.y+model[2].xyz*position.z;
-    vec3 p = world-emitter.xyz;
-    // The same face frames the receiving shader selects from a direction.
-    vec3 v = face == 0 ? vec3(-p.z,-p.y,p.x) : face == 1 ? vec3(p.z,-p.y,-p.x) :
-             face == 2 ? vec3(p.x,p.z,p.y) : face == 3 ? vec3(p.x,-p.z,-p.y) :
-             face == 4 ? vec3(p.x,-p.y,p.z) : vec3(-p.x,-p.y,-p.z);
-    float n = lens.x, f = emitter.w;
-    gl_Position = vec4(v.xy/lens.y,((f+n)*v.z-2.0*f*n)/(f-n),v.z);
-})GLSL",R"GLSL(#version 330 core
-void main() {}
-)GLSL");
-        scene_shadow_model = scene_shadow_program.FindUniform("model[0]");
-        scene_shadow_light = scene_shadow_program.FindUniform("emitter");
-        scene_shadow_face = scene_shadow_program.FindUniform("face");
-        scene_shadow_program.Use();
-        glUniform2f(scene_shadow_program.FindUniform("lens"),SceneShadowNear,SceneShadowSpread);
-    }
+    PrepareSceneShadowProgram();
 
     // What a face's layer comes to hold is settled by where the emitter
     // stands, how far it reaches, and the draws made into the face, in order.

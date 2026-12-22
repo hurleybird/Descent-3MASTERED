@@ -756,6 +756,8 @@ struct ObjectState {
     bool visible = true; // presentation eligibility, independent of a camera query
     int32_t room = -1;
     uint8_t type = 0, render_type = 0, lighting_type = 0;
+    bool scenery = false; // part of the level's furnishing that stays where it was put: its shadow can be worked out once
+    bool shut = false; // a door that stands closed and still: until it stirs, as fixed as the walls about it
     uint16_t authored_id = 0;
     Transform current, previous;
     bool has_previous = false;
@@ -1037,6 +1039,12 @@ struct FrameData {
     // every view of this frame shares the same shadowed emitters.
     Vec3 shadow_focus;
     bool has_shadow_focus = false;
+    // Changes whenever one of the level's lamps goes out or the lamps are
+    // counted anew: whatever was worked out from them is then worked out again.
+    uint32_t lamp_epoch = 0;
+    // The lamps that have gone out, by their own numbers: what was worked out
+    // from one of them is taken out again.
+    std::vector<uint32_t> lamps_out;
     float afterburner_factor = 0;
     LightingQuality lighting_quality = LightingQuality::Pixel;
     std::vector<RoomState> rooms;

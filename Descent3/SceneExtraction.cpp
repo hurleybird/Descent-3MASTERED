@@ -4,6 +4,7 @@
 #include "room.h"
 #include "gametexture.h"
 #include "game.h"
+#include "doorway.h"
 #include <cmath>
 #include <algorithm>
 #include <limits>
@@ -238,6 +239,11 @@ d3scene::FrameData ExtractGameFrame(double time, float delta, bool paused, bool 
         state.type = source.type;
         state.render_type = source.render_type;
         state.lighting_type = source.lighting_render_type;
+        state.scenery = (source.type == OBJ_BUILDING || source.type == OBJ_CLUTTER) && source.movement_type == MT_NONE;
+        if (source.type == OBJ_DOOR && source.roomnum >= 0 && source.roomnum < MAX_ROOMS && (Rooms[source.roomnum].flags & RF_DOOR)) {
+            const doorway* const way = Rooms[source.roomnum].doorway_data;
+            state.shut = way && way->state == DOORWAY_STOPPED && way->position == 0 && !(way->flags & DF_BLASTED);
+        }
         state.authored_id = source.id;
         state.current = transform(source.pos, source.orient);
         state.previous = state.current;

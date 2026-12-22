@@ -136,6 +136,7 @@ bool GameFaceEmits(const face& face) {
     return look.r > 0 || look.g > 0 || look.b > 0;
 }
 void AppendGameFixtureLights(d3scene::FrameData& frame) {
+    frame.lamps_out.clear();
     if (!GameFixtureLightsWanted()) return;
     if (Revision != GameSceneGeometryRevision()) build();
     // What a lamp's stated strength is multiplied by; the strength below which its light is left out, which
@@ -145,11 +146,25 @@ void AppendGameFixtureLights(d3scene::FrameData& frame) {
         range = setting("-fixture-range",300,0,100000);
     // Inspection: only the lamps whose texture's name holds this.
     static const char* only = FindArg("-fixture-only") && FindArg("-fixture-only")+1 < MAX_ARGS ? GameArgs[FindArg("-fixture-only")+1] : nullptr;
+    // Inspection: from a stated frame of a capture on, the stated number of lamps nearest the watcher count as shot out.
+    static const int test_out = int(setting("-capture-lamps-out",0,0,100000)), test_from = int(setting("-capture-lamps-out-from",30,0,100000));
+    static std::vector<uint8_t> test_gone;
+    if (test_out && frame.has_shadow_focus && test_gone.size() != Fixtures.size() && AutomatedCaptureFrameIndex() >= test_from) {
+        test_gone.assign(Fixtures.size(),0);
+        std::vector<std::pair<float,size_t>> order;
+        for (size_t i = 0; i < Fixtures.size(); ++i) {
+            const float x = Fixtures[i].centre.x-frame.shadow_focus.x, y = Fixtures[i].centre.y-frame.shadow_focus.y, z = Fixtures[i].centre.z-frame.shadow_focus.z;
+            order.push_back({x*x+y*y+z*z,i});
+        }
+        std::sort(order.begin(),order.end());
+        for (size_t i = 0; i < order.size() && i < size_t(test_out); ++i) test_gone[order[i].second] = 1;
+    }
     unsigned lit = 0;
     float farthest = 0;
     for (size_t i = 0; i < Fixtures.size(); ++i) {
         const auto& f = Fixtures[i];
-        if (!Rooms[f.room].used || f.face >= Rooms[f.room].num_faces || (Rooms[f.room].faces[f.face].flags & FF_DESTROYED)) continue;
+        if (!Rooms[f.room].used || f.face >= Rooms[f.room].num_faces || (Rooms[f.room].faces[f.face].flags & FF_DESTROYED) ||
+            (i < test_gone.size() && test_gone[i])) { frame.lamps_out.push_back(uint32_t(i)); continue; }
         if (only) {
             std::string name = GameTextures[Rooms[f.room].faces[f.face].tmap].name, wanted = only;
             for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -177,6 +192,7 @@ void AppendGameFixtureLights(d3scene::FrameData& frame) {
         frame.lights.push_back(light);
         ++lit; farthest = std::max(farthest,reach);
     }
+    frame.lamp_epoch = uint32_t(Revision)+1;
     if (AutomatedCapturePending() && frame.has_shadow_focus) {
         // The lamps that give the watcher's own place the most, for a look at what the level states.
         struct Rank { float given; size_t fixture; float distance; };

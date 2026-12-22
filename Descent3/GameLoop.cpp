@@ -3161,6 +3161,9 @@ void GameRenderFrame(void)
 		}
 		struct ShadowLabOrbit { int handle; vector centre; float radius,period; };
 		static std::vector<ShadowLabOrbit> shadow_lab_orbits;
+		struct ShadowLabDoor { int frame; float position; };
+		static std::vector<ShadowLabDoor> shadow_lab_doors;
+		static int shadow_lab_door = OBJECT_HANDLE_NONE;
 		if (AutomatedCaptureFrameIndex() == 0 && FindArg("-capture-shadow-lab") && Player_object) {
 			// Shadow lab case (tools/shadow-lab): the viewer and a set of point
 			// emitters at stated positions. Lines: "eye x y z", "look x y z",
@@ -3169,7 +3172,9 @@ void GameRenderFrame(void)
 			// body). After a "relative" line positions are right, up and forward
 			// of the viewer as the level or save left it, which stages a case in
 			// any room. Each emitter is a weapon object whose definition's light
-			// is given the stated reach and colour for this run.
+			// is given the stated reach and colour for this run. "door frame
+			// position": from that frame of the capture the door nearest the
+			// viewer makes for that position, 0 shut and 1 open, at its own pace.
 			const char* path = GetArg(FindArg("-capture-shadow-lab")+1);
 			FILE* file = path ? fopen(path,"rt") : nullptr;
 			if (!file) Error("Shadow lab case could not be opened");
@@ -3204,6 +3209,7 @@ void GameRenderFrame(void)
 						lights,Objects[light].handle,Weapons[carrier].name,position.x,position.y,position.z,v[3],v[4],v[5],v[6]);
 					++lights; latest = light;
 				}
+				else if (sscanf(line,"door %f %f",v,v+1) == 2) shadow_lab_doors.push_back({int(v[0]),v[1]});
 				else if (sscanf(line,"orbit %f %f %f %f %f",v,v+1,v+2,v+3,v+4) == 5 && latest >= 0 && v[4] > 0)
 					shadow_lab_orbits.push_back({Objects[latest].handle,place(v),v[3],v[4]});
 				else if (sscanf(line,"robot %f %f %f %63s",v,v+1,v+2,name) >= 3) {
@@ -3220,6 +3226,15 @@ void GameRenderFrame(void)
 				}
 			}
 			fclose(file);
+			if (!shadow_lab_doors.empty()) {
+				float nearest = 1.e30f;
+				for (int i = 0; i <= Highest_object_index; ++i) {
+					if (Objects[i].type != OBJ_DOOR) continue;
+					const float away = vm_VectorDistance(&Objects[i].pos,&origin);
+					if (away < nearest) { nearest = away; shadow_lab_door = Objects[i].handle; }
+				}
+				AutomatedCaptureLog("shadow lab door handle=%d away=%.2f position=%.3f",shadow_lab_door,nearest,DoorwayPosition(shadow_lab_door));
+			}
 			matrix orient; vector forward = look-eye,up = {0,1,0};
 			vm_NormalizeVector(&forward);
 			vm_VectorToMatrix(&orient,&forward,&up,nullptr);
@@ -3227,6 +3242,8 @@ void GameRenderFrame(void)
 			Player_object->mtype.phys_info.velocity = {0,0,0}; Player_object->mtype.phys_info.rotvel = {0,0,0};
 			AutomatedCaptureLog("shadow lab eye=%.4f,%.4f,%.4f look=%.4f,%.4f,%.4f lights=%d",eye.x,eye.y,eye.z,look.x,look.y,look.z,lights);
 		}
+		if (AutomatedCaptureFrameIndex() >= 0) for (const auto& door : shadow_lab_doors)
+			if (door.frame == AutomatedCaptureFrameIndex() && shadow_lab_door != OBJECT_HANDLE_NONE) DoorwaySetPosition(shadow_lab_door,door.position);
 		if (AutomatedCaptureFrameIndex() >= 0) for (const auto& orbit : shadow_lab_orbits) {
 			object* light = ObjGet(orbit.handle);
 			if (!light) continue;

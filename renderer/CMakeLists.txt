@@ -18,6 +18,8 @@ SET (RENDERER_SOURCES
 		renderer/gl_scene_shadows.cpp
 		renderer/RenderThread.cpp
 		renderer/RenderThread.h
+		renderer/gl_scene_lamp_cache.cpp
+		renderer/gl_scene_mover_shadows.cpp
 		renderer/HardwareInternal.h
 		renderer/RendererConfig.h
 		renderer/globalvars.cpp
