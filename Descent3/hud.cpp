@@ -2162,7 +2162,9 @@ HUDCanvasLayout CaptureGameHUDLayout()
         request.item_mask &= STAT_PRIMARYLOAD | STAT_SECONDARYLOAD | STAT_SHIELDS | STAT_ENERGY | STAT_AFTERBURN;
     // The shadow lab's frames are compared pixel for pixel with a prediction of the world alone.
     if (FindArg("-capture-frame") && FindArg("-capture-shadow-lab")) {
-        request.item_mask = 0; request.show_cockpit = false; request.show_ship_reticle = false;
+        request.item_mask = 0; request.show_ship_reticle = false;
+        // Unless it is the light on the cockpit that is looked at.
+        request.show_cockpit = request.show_cockpit && FindArg("-capture-cockpit-light");
     }
     if (!HUD_disabled && !Cinematic_inuse && Player_num >= 0 && Player_num < MAX_PLAYERS) {
         const auto& player = Players[Player_num];

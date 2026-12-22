@@ -338,12 +338,13 @@ struct renderer_preferred_state
 	bool light_angle_falloff = true;  // with shadows, dynamic light falls off as a surface turns from its emitter
 	bool light_smoothing = true;  // that angle turns across the flat faces of a rounded surface instead of stepping at their edges
 	bool dynamic_bounce = false;  // shadowed emitters' light is carried on one bounce
-	bool baked_lighting = true;   // off, as a test, only dynamic emitters light anything; never saved
+	bool baked_lighting = true;   // off, as a test, only emitters light anything; by switch only
 	bool mirror_lighting = false; // off, a mirror shows the world by baked light and unshadowed emitters; on, by all the main view uses
-	bool lamp_lighting = false;   // a trial, never saved: with shadows, rooms are lit by their own lamps in place of their baked light
-	bool lamp_response = true;    // a trial, never saved: where the lamps light, light adds up as light does and is then shown as a screen shows it
-	bool lamp_cache = true;       // a trial, never saved: where the lamps light, their light on the mine's own surfaces is worked out once and kept
-	bool lamp_movers = true;      // a trial within that one, never saved: what moves throws its shadows of the kept light apart, and a shut door is kept as shut
+	bool lamp_lighting = false;   // with shadows, rooms are lit by their own lamps in place of their baked light
+	// How that is done; each is turned off by a switch only, to compare.
+	bool lamp_response = true;    // where the lamps light, light adds up as light does and is then shown as a screen shows it
+	bool lamp_cache = true;       // their light on the mine's own surfaces is worked out once and kept
+	bool lamp_movers = true;      // what moves throws its shadows of the kept light apart, and a shut door is kept as shut
 };
 
 enum renderer_ao_class

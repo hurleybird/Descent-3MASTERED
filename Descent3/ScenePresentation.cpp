@@ -816,7 +816,7 @@ d3scene::PresentationRef PrepareGamePresentation(bool advance,const GameMainView
         const auto layout = hud_layout ? *hud_layout : CaptureGameHUDLayout();
         if (layout.cockpit && main_view->player_first_person) {
             PERF_MARKER_SCOPE("Scene.PrepareCockpit");
-            PrepareGameCockpit(data,advance,previous_models ? &previous_models->data() : nullptr,retain_rooms);
+            PrepareGameCockpit(data,advance,previous_models ? &previous_models->data() : nullptr,retain_rooms,main_view->world.camera);
             PrepareCockpitComposition(data,{Game_window_x,Game_window_y,Game_window_w,Game_window_h},SceneCockpitZoom);
         }
     }
@@ -1396,15 +1396,18 @@ void PrepareCockpitComposition(d3scene::FrameData& frame,d3scene::Rect viewport,
         layer.scene_views.push_back(view);
         view.ordering = d3scene::ViewOrdering::Depth;
     }
+    view.cockpit = true;
     if (base) {
         view.collection = view.history_key = SceneCockpitBase;
         layer.scene_views.push_back(view);
     }
     if (gauges) {
+        view.cockpit = false;
         view.collection = view.history_key = SceneCockpitGauges;
         view.ordering = d3scene::ViewOrdering::Compositing;
         layer.scene_views.push_back(view);
         view.ordering = d3scene::ViewOrdering::Depth;
+        view.cockpit = true;
     }
     if (text) {
         auto canvas = MakeSceneCanvasView(SceneCockpitText,viewport,d3scene::ViewTarget::Scene);

@@ -600,7 +600,8 @@ static void AdvanceCockpitBuffet(float delta)
 
 // Publish the authored cockpit through the same model/pose contract as world
 // models. It has no fake gameplay owner and uses camera-local coordinates.
-void PrepareGameCockpit(d3scene::FrameData& frame, bool advance,const d3scene::FrameData* previous,bool retain_materials)
+void PrepareGameCockpit(d3scene::FrameData& frame, bool advance,const d3scene::FrameData* previous,bool retain_materials,
+    const d3scene::Transform& camera)
 {
     if (Cockpit_info.model_num < 0 || !Cockpit_info.model || !Player_object) return;
     auto* viewer = CockpitGetMonitorSubmodel(SOF_VIEWER);
@@ -658,6 +659,36 @@ void PrepareGameCockpit(d3scene::FrameData& frame, bool advance,const d3scene::F
     if (OBJECT_OUTSIDE(Player_object)) r = g = b = GetTerrainDynamicScalar(&Player_object->pos,CELLNUM(Player_object->roomnum));
     else GetRoomDynamicScalar(&Player_object->pos,&Rooms[Player_object->roomnum],&r,&g,&b);
     d3scene::Vec3 ambient{(std::max)(.1f,r)*.8f,(std::max)(.1f,g)*.8f,(std::max)(.1f,b)*.8f};
+    // Where in the world it is, for the light that reaches it there. A
+    // renderer that casts shadows lights it from that, and only the baked
+    // light is taken from here; any other takes the flat colour that follows,
+    // which is the game's own way: that light, what the ship itself is given
+    // by the emitters near it, and white while its beam is lit.
+    {
+        auto& place = frame.cockpit;
+        place.present = true; place.owner = uint32_t(Player_object->handle);
+        place.ship = GameObjectModelIdentity(uint32_t(Player_object->handle));
+        const bool outside = OBJECT_OUTSIDE(Player_object);
+        place.outdoors = outside || (Rooms[Player_object->roomnum].flags & RF_EXTERNAL) != 0;
+        place.view = camera; place.hull = Player_object->size; place.ambient = ambient;
+        // The box about what is drawn of it, as it is posed now; what is behind the pilot is never seen.
+        const float most = 1.e9f;
+        d3scene::Bounds box{{most,most,most},{-most,-most,-most}};
+        const uint32_t shown = Cockpit_info.nonlayered_mask|Cockpit_info.layered_mask|Cockpit_info.post_post_mask;
+        for (size_t i = 0; i < asset->geometry().parts.size() && i < 32; ++i) {
+            const auto& part = asset->geometry().parts[i];
+            if (!(shown & (uint32_t(1)<<i)) || part.geometry.vertices.empty()) continue;
+            const auto about = d3scene::transformBounds(d3scene::compose(placement,composed[i]),part.local_bounds);
+            box.minimum = {(std::min)(box.minimum.x,about.minimum.x),(std::min)(box.minimum.y,about.minimum.y),(std::min)(box.minimum.z,about.minimum.z)};
+            box.maximum = {(std::max)(box.maximum.x,about.maximum.x),(std::max)(box.maximum.y,about.maximum.y),(std::max)(box.maximum.z,about.maximum.z)};
+        }
+        box.minimum.z = (std::max)(box.minimum.z,0.f);
+        if (!(box.minimum.x < box.maximum.x && box.minimum.y < box.maximum.y && box.minimum.z < box.maximum.z)) box = {{-1,-1,0},{1,1,2}};
+        place.bounds = box;
+        if (AutomatedCapturePending())
+            AutomatedCaptureLog("cockpit box=(%.2f %.2f %.2f)-(%.2f %.2f %.2f) hull=%.2f baked=(%.2f %.2f %.2f) outdoors=%d",box.minimum.x,box.minimum.y,box.minimum.z,
+                box.maximum.x,box.maximum.y,box.maximum.z,place.hull,ambient.x,ambient.y,ambient.z,int(place.outdoors));
+    }
     if (Player_object->effect_info) {
         ambient.x = (std::min)(1.f,ambient.x+Player_object->effect_info->dynamic_red);
         ambient.y = (std::min)(1.f,ambient.y+Player_object->effect_info->dynamic_green);

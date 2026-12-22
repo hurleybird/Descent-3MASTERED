@@ -631,6 +631,9 @@ void config_gamma()
 #define IDV_AO_OVERSCAN 20
 #define IDV_ANISOTROPY 26
 #define IDD_MOTION_BLUR_STRENGTH 41
+#define IDD_SOFT_SHADOWS 42
+#define IDD_BOUNCED_LIGHT 43
+#define IDD_FULL_MIRRORS 44
 #define UID_RESOLUTION 110
 #define UID_ASPECT 111
 
@@ -1303,7 +1306,6 @@ struct video_menu
 
 	bool* filtering;									// settings
 	bool* mipmapping;
-	bool* per_pixel_lighting;
 	bool* bloom_enabled;
 	bool* refined_cockpits;
 	bool* perf_markers;
@@ -1479,11 +1481,6 @@ struct video_menu
 				(ubyte)AnisotropyIndexToFactor(anisotropy->GetCurrentIndex());
 			changed = true;
 		}
-		if (per_pixel_lighting && sheet->HasChanged(per_pixel_lighting))
-		{
-			Render_preferred_state.per_pixel_lighting = *per_pixel_lighting;
-			changed = true;
-		}
 		if (bloom_enabled && sheet->HasChanged(bloom_enabled))
 		{
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
@@ -1594,7 +1591,6 @@ struct video_menu
 		parent_menu = NULL;
 		filtering = NULL;
 		mipmapping = NULL;
-		per_pixel_lighting = NULL;
 		bloom_enabled = NULL;
 		refined_cockpits = NULL;
 		perf_markers = NULL;
@@ -1677,8 +1673,6 @@ struct video_menu
 		if (maximum_anisotropy >= 16) anisotropy->AddItem("16x");
 		anisotropy->SetCurrentIndex(AnisotropyFactorToIndex(selected_anisotropy));
 		sheet->NewGroup(NULL, 0, 183);
-		per_pixel_lighting = sheet->AddLongCheckBox("Per-pixel lighting",
-			Render_preferred_state.per_pixel_lighting);
 		bloom_enabled = sheet->AddLongCheckBox("Bloom", Render_preferred_state.bloom_enabled);
 		soft_vis_effects = sheet->AddLongCheckBox("Soft particles", Render_soft_vis_effects);
 		refined_cockpits = sheet->AddLongCheckBox("Refined cockpits (test)", CockpitRefinementEnabled());
@@ -1734,8 +1728,6 @@ struct video_menu
 		if (anisotropy)
 			Render_preferred_state.anisotropy =
 				(ubyte)AnisotropyIndexToFactor(anisotropy->GetCurrentIndex());
-		if (per_pixel_lighting)
-			Render_preferred_state.per_pixel_lighting = *per_pixel_lighting;
 		if (bloom_enabled)
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
 		if (refined_cockpits)
@@ -2377,8 +2369,9 @@ struct details_menu
 	int* motion_blur;
 	int motion_blur_applied_index;
 	bool* cockpit, * weather, * skyboxes, * draw_distance;
-	bool* dynamic_shadows, * soft_shadows, * angle_falloff, * light_smoothing, * dynamic_bounce, * baked_lighting, * mirror_lighting;
-	bool* lamp_lighting, * lamp_cache, * lamp_movers, * lamp_response;
+	int* lighting;
+	int lighting_applied;
+	bool* soft_shadows, * dynamic_bounce, * mirror_lighting;
 	short* motion_blur_strength;
 
 	static float SliderValue(short value)
@@ -2392,6 +2385,52 @@ struct details_menu
 		if (position < 0) position = 0;
 		if (position > 9) position = 9;
 		return (short)position;
+	}
+
+	// What lights the world. The game's own way is the light that was baked
+	// into the level, with emitters that shine through everything. Then the
+	// same with every emitter casting shadows. Then rooms lit by their own
+	// lamps in place of what was baked from them; outdoors, where there is no
+	// sun yet, that keeps its baked light.
+	enum { LIGHTING_ORIGINAL, LIGHTING_SHADOWS, LIGHTING_LAMPS };
+	static int LightingChosen()
+	{
+		if (!Render_preferred_state.dynamic_shadows || !Render_preferred_state.per_pixel_lighting)
+			return LIGHTING_ORIGINAL;
+		return Render_preferred_state.lamp_lighting ? LIGHTING_LAMPS : LIGHTING_SHADOWS;
+	}
+
+	// The three that follow it say nothing about the game's own way, and are
+	// not shown with it.
+	void UpdateLightingOptionVisibility()
+	{
+		const bool visible = *lighting != LIGHTING_ORIGINAL;
+		sheet->SetGadgetVisible(IDD_SOFT_SHADOWS, visible);
+		sheet->SetGadgetVisible(IDD_BOUNCED_LIGHT, visible);
+		sheet->SetGadgetVisible(IDD_FULL_MIRRORS, visible);
+	}
+
+	void ApplyLighting()
+	{
+		if (*lighting != LightingChosen())
+		{
+			Render_preferred_state.dynamic_shadows = *lighting != LIGHTING_ORIGINAL;
+			Render_preferred_state.lamp_lighting = *lighting == LIGHTING_LAMPS;
+			// Both of the others are worked out for every pixel.
+			if (*lighting != LIGHTING_ORIGINAL)
+				Render_preferred_state.per_pixel_lighting = true;
+		}
+		Render_preferred_state.soft_shadows = *soft_shadows;
+		Render_preferred_state.dynamic_bounce = *dynamic_bounce;
+		Render_preferred_state.mirror_lighting = *mirror_lighting;
+		lighting_applied = *lighting;
+		rend_SetPreferredState(&Render_preferred_state);
+	}
+
+	bool LightingDiffers() const
+	{
+		return *lighting != lighting_applied || Render_preferred_state.soft_shadows != *soft_shadows ||
+			Render_preferred_state.dynamic_bounce != *dynamic_bounce || Render_preferred_state.mirror_lighting != *mirror_lighting;
 	}
 
 	bool UsesModernMotionBlur() const
@@ -2449,27 +2488,17 @@ struct details_menu
 		skyboxes = sheet->AddLongCheckBox("Skyboxes", Render_hires_skies);
 		draw_distance = sheet->AddLongCheckBox("Draw distance", Render_extended_draw_distance);
 
-		// What dynamic lights do beyond lighting: the first four need
-		// per-pixel lighting, and those after the first need the first; the
-		// smoothing is of the angle falloff. A mirror shows the world by
-		// baked light and unshadowed emitters, which is far less work, unless
-		// it is asked to show all the main view does. The last five are tests.
-		// Baked lighting unticked, nothing baked lights anything, and what the
-		// dynamic lights do is seen alone. Lamp lighting ticked, and shadows
-		// with it, a level's own lamps light its rooms in place of what was
-		// baked from them; what is outdoors keeps its baked light.
-		sheet->NewGroup("Dynamic lights", 0, 88);
-		dynamic_shadows = sheet->AddLongCheckBox("Shadows", Render_preferred_state.dynamic_shadows);
-		soft_shadows = sheet->AddLongCheckBox("Soft shadows", Render_preferred_state.soft_shadows);
-		angle_falloff = sheet->AddLongCheckBox("Angle falloff", Render_preferred_state.light_angle_falloff);
-		light_smoothing = sheet->AddLongCheckBox("Smooth falloff", Render_preferred_state.light_smoothing);
-		dynamic_bounce = sheet->AddLongCheckBox("Bounced light", Render_preferred_state.dynamic_bounce);
-		mirror_lighting = sheet->AddLongCheckBox("Full mirror lighting", Render_preferred_state.mirror_lighting);
-		baked_lighting = sheet->AddLongCheckBox("Baked lighting (test)", Render_preferred_state.baked_lighting);
-		lamp_lighting = sheet->AddLongCheckBox("Lamp lighting (test)", Render_preferred_state.lamp_lighting);
-		lamp_cache = sheet->AddLongCheckBox("Lamp cache (test)", Render_preferred_state.lamp_cache);
-		lamp_movers = sheet->AddLongCheckBox("Cache movers (test)", Render_preferred_state.lamp_movers);
-		lamp_response = sheet->AddLongCheckBox("Lamp look (test)", Render_preferred_state.lamp_response);
+		sheet->NewGroup("Lighting", 0, 88);
+		lighting = sheet->AddFirstRadioButton("Original");
+		sheet->AddRadioButton("Shadows");
+		sheet->AddRadioButton("Lamps");
+		*lighting = lighting_applied = LightingChosen();
+		sheet->NewGroup(NULL, 96, 100);
+		soft_shadows = sheet->AddLongCheckBox("Soft shadows", Render_preferred_state.soft_shadows, IDD_SOFT_SHADOWS);
+		dynamic_bounce = sheet->AddLongCheckBox("Bounced light", Render_preferred_state.dynamic_bounce, IDD_BOUNCED_LIGHT);
+		// A mirror otherwise shows the world by its baked light, which is far less work.
+		mirror_lighting = sheet->AddLongCheckBox("Full mirrors", Render_preferred_state.mirror_lighting, IDD_FULL_MIRRORS);
+		UpdateLightingOptionVisibility();
 		return sheet;
 	};
 
@@ -2487,26 +2516,8 @@ struct details_menu
 		Render_enhanced_weather = *weather;
 		Render_hires_skies = *skyboxes;
 		Render_extended_draw_distance = *draw_distance;
-		if (Render_preferred_state.dynamic_shadows != *dynamic_shadows || Render_preferred_state.soft_shadows != *soft_shadows ||
-			Render_preferred_state.dynamic_bounce != *dynamic_bounce || Render_preferred_state.baked_lighting != *baked_lighting ||
-			Render_preferred_state.light_angle_falloff != *angle_falloff || Render_preferred_state.light_smoothing != *light_smoothing ||
-			Render_preferred_state.mirror_lighting != *mirror_lighting || Render_preferred_state.lamp_lighting != *lamp_lighting ||
-			Render_preferred_state.lamp_cache != *lamp_cache || Render_preferred_state.lamp_movers != *lamp_movers ||
-			Render_preferred_state.lamp_response != *lamp_response)
-		{
-			Render_preferred_state.lamp_lighting = *lamp_lighting;
-			Render_preferred_state.lamp_cache = *lamp_cache;
-			Render_preferred_state.lamp_movers = *lamp_movers;
-			Render_preferred_state.lamp_response = *lamp_response;
-			Render_preferred_state.mirror_lighting = *mirror_lighting;
-			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
-			Render_preferred_state.soft_shadows = *soft_shadows;
-			Render_preferred_state.light_angle_falloff = *angle_falloff;
-			Render_preferred_state.light_smoothing = *light_smoothing;
-			Render_preferred_state.dynamic_bounce = *dynamic_bounce;
-			Render_preferred_state.baked_lighting = *baked_lighting;
-			rend_SetPreferredState(&Render_preferred_state);
-		}
+		if (LightingDiffers())
+			ApplyLighting();
 
 		sheet = NULL;
 	};
@@ -2550,23 +2561,10 @@ struct details_menu
 			rend_SetPreferredState(&Render_preferred_state);
 			changed = true;
 		}
-		if (sheet->HasChanged(dynamic_shadows) || sheet->HasChanged(soft_shadows) || sheet->HasChanged(dynamic_bounce) ||
-			sheet->HasChanged(baked_lighting) || sheet->HasChanged(angle_falloff) || sheet->HasChanged(light_smoothing) ||
-			sheet->HasChanged(mirror_lighting) || sheet->HasChanged(lamp_lighting) || sheet->HasChanged(lamp_cache) ||
-			sheet->HasChanged(lamp_movers) || sheet->HasChanged(lamp_response))
+		if (LightingDiffers())
 		{
-			Render_preferred_state.lamp_lighting = *lamp_lighting;
-			Render_preferred_state.lamp_cache = *lamp_cache;
-			Render_preferred_state.lamp_movers = *lamp_movers;
-			Render_preferred_state.lamp_response = *lamp_response;
-			Render_preferred_state.mirror_lighting = *mirror_lighting;
-			Render_preferred_state.dynamic_shadows = *dynamic_shadows;
-			Render_preferred_state.soft_shadows = *soft_shadows;
-			Render_preferred_state.light_angle_falloff = *angle_falloff;
-			Render_preferred_state.light_smoothing = *light_smoothing;
-			Render_preferred_state.dynamic_bounce = *dynamic_bounce;
-			Render_preferred_state.baked_lighting = *baked_lighting;
-			rend_SetPreferredState(&Render_preferred_state);
+			ApplyLighting();
+			UpdateLightingOptionVisibility();
 			changed = true;
 		}
 		if (changed)
@@ -2574,40 +2572,25 @@ struct details_menu
 	};
 };
 
-// Capture-only: the dynamic-light choices are set through the detail page's
-// own checkboxes while the world is up, so that closing the menu must carry
-// them into it. The argument's digits are shadows, soft, bounced and, when
-// there are more, baked lighting, angle falloff and its smoothing.
+// Capture-only: the lighting is chosen through the detail page's own controls
+// while the world is up, so that closing the menu must carry it into it. The
+// argument's digits are the lighting (0 to 2), soft shadows, bounced light
+// and full mirrors.
 static void ConfigCaptureSetDynamicLights()
 {
 	if (!Config_active_details_menu || !Config_active_details_menu->sheet || !Config_active_options_menu ||
 		Config_active_options_menu->GetCurrentOption() != IDV_DCONFIG)
-		Error("Capture dynamic lights choice needs the detail page open");
+		Error("Capture lighting choice needs the detail page open");
 	const char* bits = GetArg(FindArg("-capture-options-lights") + 1);
-	if (!bits || strlen(bits) < 3)
-		Error("Capture dynamic lights choice needs three digits");
+	if (!bits || strlen(bits) != 4 || bits[0] < '0' || bits[0] > '2')
+		Error("Capture lighting choice needs four digits, the first of them 0 to 2");
 	details_menu& details = *Config_active_details_menu;
-	*details.dynamic_shadows = bits[0] == '1';
+	*details.lighting = bits[0] - '0';
 	*details.soft_shadows = bits[1] == '1';
 	*details.dynamic_bounce = bits[2] == '1';
-	if (bits[3])
-		*details.baked_lighting = bits[3] == '1';
-	if (bits[3] && bits[4])
-		*details.angle_falloff = bits[4] == '1';
-	if (bits[3] && bits[4] && bits[5])
-		*details.light_smoothing = bits[5] == '1';
-	if (bits[3] && bits[4] && bits[5] && bits[6])
-		*details.mirror_lighting = bits[6] == '1';
-	if (bits[3] && bits[4] && bits[5] && bits[6] && bits[7])
-		*details.lamp_lighting = bits[7] == '1';
-	if (bits[3] && bits[4] && bits[5] && bits[6] && bits[7] && bits[8])
-		*details.lamp_cache = bits[8] == '1';
-	if (bits[3] && bits[4] && bits[5] && bits[6] && bits[7] && bits[8] && bits[9])
-		*details.lamp_movers = bits[9] == '1';
-	if (strlen(bits) > 10)
-		*details.lamp_response = bits[10] == '1';
+	*details.mirror_lighting = bits[3] == '1';
 	details.sheet->UpdateChanges();
-	AutomatedCaptureLog("detail menu set dynamic lights %s", bits);
+	AutomatedCaptureLog("detail menu set lighting %s", bits);
 }
 
 //////////////////////////////////////////////////////////////////

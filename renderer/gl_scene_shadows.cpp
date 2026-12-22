@@ -156,6 +156,13 @@ bool GL4Renderer::SceneBounceRequested() const {
     return OpenGL_preferred_state.dynamic_bounce && SceneShadowsRequested() && !SceneLampBounceRequested();
 }
 
+// What the shared text is told of the volumes that light an emitter's surroundings give back is held in.
+std::string GL4Renderer::SceneBounceDefinitions(float offset) const {
+    return "#define SCENE_BOUNCE_CELLS "+std::to_string(SceneBounceCells())+".0\n#define SCENE_BOUNCE_SLOTS "+
+        std::to_string(SceneBounceLightCapacity)+".0\n#define SCENE_BOUNCE_ALBEDO "+std::to_string(SceneBounceAlbedo())+
+        "\n#define SCENE_BOUNCE_OFFSET "+std::to_string(offset)+"\n#define SCENE_BOUNCE_GAIN 1.0\n#define SCENE_BOUNCE_DEBUG "+
+        (FindArg("-capture-frame") && FindArg("-scene-bounce-debug") ? "1" : "0")+"\n";
+}
 // The share of light a surface gives back. The maps hold no colour, so every
 // surface is taken to be the same middling grey.
 float GL4Renderer::SceneBounceAlbedo() const {
@@ -197,6 +204,7 @@ void GL4Renderer::DestroySceneShadows() {
     scene_shadow_known_lights.clear(); scene_shadow_codes.clear();
     DestroySceneLampCache();
     DestroySceneMoverShadows();
+    DestroySceneCockpit();
 }
 
 void GL4Renderer::BindSceneShadows() {

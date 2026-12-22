@@ -173,7 +173,7 @@ int sceneLampsFrom() {
     if (scene_lamps_off > 0.0 || (scene_lamps_off < 0.0 && sceneOutdoors())) return int(abs(scene_lamps_off))-1;
     return 2147483647;
 }
-#if SCENE_SHADOW_RECEIVER
+#if SCENE_SHADOW_RECEIVER || SCENE_COCKPIT
 // Where the level's lamps light, light adds up as light does, and is shown as
 // a screen shows it: by about its square root. That is what the baked light
 // was, too: over the retail levels it goes as the root of what the lamps give,
@@ -763,9 +763,12 @@ uniform sampler2DArray scene_bounce_extents;  // each volume's low and high corn
 #if SCENE_BOUNCE_DEBUG
 vec3 scene_bounce_trace = vec3(0.0);
 #endif
+#ifndef SCENE_BOUNCE_RECEIVER
+#define SCENE_BOUNCE_RECEIVER floor(draw_params[21].w)
+#endif
 float sceneEmitterBounce(vec4 position_radius,vec4 traits) {
     float code = traits.w;
-    float receiver = floor(draw_params[21].w);
+    float receiver = SCENE_BOUNCE_RECEIVER;
     if (code < 1.0 || receiver == 0.0) return 0.0;
     vec3 p = scene_shadow_position-position_radius.xyz;
     float fade = clamp((1.0-length(p)/position_radius.w)*5.0,0.0,1.0);
@@ -1447,6 +1450,38 @@ vec3 applySceneFog(vec3 radiance,out float transmission) {
     return radiance;
 }
 )GLSL" + R"GLSL(
+#if SCENE_COCKPIT
+// The ship's own cockpit (gl_scene_cockpit.cpp). It is drawn in the camera's
+// own space. What light reaches it is held at a small grid of points about
+// the pilot: six volumes, three colours of the lamps' and three of the other
+// emitters', one behind another in one texture. Each point holds the way its
+// light leans, in the world's own directions, and its mean.
+uniform sampler3D scene_cockpit_light;
+uniform vec4 scene_cockpit_low;     // the grid's low corner; past it, one where light is shown as a screen shows it
+uniform vec3 scene_cockpit_scale;   // one over its sides
+uniform mat3 scene_cockpit_turn;    // the camera's space to the world's
+uniform vec3 scene_cockpit_ambient; // what was baked where the ship is, or the instruments' own glow
+float sceneCockpitArriving(vec3 at,float volume,vec3 facing) {
+    vec4 held = texture(scene_cockpit_light,vec3(at.xy,(volume*float(COCKPIT_Z)+at.z)/float(COCKPIT_Z*6)));
+    // From one way only it falls off as on a rounded edge, to nothing behind;
+    // from every way alike it is the same whichever way a surface faces.
+    float mean = max(held.w,0.0), lean = length(held.xyz);
+    if (mean <= 1.e-7) return 0.0;
+    float one_way = min(lean/mean,1.0), even = (1.0-one_way)/(1.0+one_way);
+    float turned = lean > 1.e-7 ? .5+.5*dot(facing,held.xyz)/lean : .5;
+    return mean*(even+(1.0-even)*(2.0+2.0*one_way)*pow(max(turned,1.e-4),1.0+2.0*one_way));
+}
+vec3 sceneCockpitLight(vec3 place,vec3 normal,vec3 baked) {
+    vec3 t = clamp((place-scene_cockpit_low.xyz)*scene_cockpit_scale,vec3(0.0),vec3(1.0));
+    vec3 at = vec3((t.xy*vec2(COCKPIT_X-1,COCKPIT_Y-1)+.5)/vec2(COCKPIT_X,COCKPIT_Y),t.z*float(COCKPIT_Z-1)+.5);
+    vec3 facing = scene_cockpit_turn*normal;
+    vec3 emitters = vec3(sceneCockpitArriving(at,3.0,facing),sceneCockpitArriving(at,4.0,facing),sceneCockpitArriving(at,5.0,facing));
+    if (scene_cockpit_low.w == 0.0) return clamp(baked+emitters,vec3(0.0),vec3(1.0));
+    // As sceneDynamicLighting: the squares of what each shows add up.
+    vec3 lamps = sceneLampsShown(vec3(sceneCockpitArriving(at,0.0,facing),sceneCockpitArriving(at,1.0,facing),sceneCockpitArriving(at,2.0,facing)));
+    return sqrt(baked*baked+min(emitters,vec3(1.0))+lamps*lamps);
+}
+#endif
 void main() {
     vec2 material_uv=texcoord*texture_scale+texture_offset;
 #if SCENE_SHADOW_RECEIVER
@@ -1544,6 +1579,13 @@ void main() {
         scene_highlight_sum = reflected;
     }
 #endif
+#if SCENE_COCKPIT
+    if (unlit == 0) {
+        vec3 n = reflection_normal/max(length(reflection_normal),1.e-8);
+        float shade = directional_ambient != 0 ? clamp((1.0-dot(n,ambient_direction/max(length(ambient_direction),1.e-8)))*.5,0.0,1.0) : 1.0;
+        illumination = sceneCockpitLight(world_position,n,scene_cockpit_ambient*shade);
+    }
+#else
     if (unlit == 0) {
         baked = use_lightmap != 0 ? texture(lightmaptexture,lightcoord*light_scale).rgb : vec3(1);
         illumination = use_lightmap != 0 ? baked : ambient;
@@ -1572,6 +1614,7 @@ void main() {
 #endif
         illumination = clamp(illumination+dynamic_color,vec3(0),vec3(1));
     }
+#endif
     color=vec4(base.rgb*color_modulation*authored_color*illumination*lighting_modulation,base.a);
 #if SCENE_HIGHLIGHTS
     if (scene_highlight_wanted) {
@@ -1592,6 +1635,8 @@ void main() {
 #endif
 #if SCENE_SHADOW_RECEIVER
     if (unlit == 0 && multiply_material == 0 && sceneLightResponds()) color.rgb = sceneLightRounded(color.rgb);
+#elif SCENE_COCKPIT
+    if (unlit == 0 && multiply_material == 0 && scene_cockpit_low.w != 0.0) color.rgb = sceneLightRounded(color.rgb);
 #endif
     if (multiply_material != 0) color.rgb = mix(vec3(1),color.rgb,color.a);
     vec3 surface_radiance = unlit != 0 ? vec3(0) : color.rgb;
@@ -2676,12 +2721,12 @@ void GL4Renderer::EnsureSceneLifetime(const d3scene::Presentation& presentation)
         scene_asset_lifetime = presentation.data().scene_lifetime;
     }
 }
-GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass,int shadow_level) {
+GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit_pass,bool layer_interface,bool diffuse_pass,int shadow_level,bool cockpit) {
     // Bounced light is a program of its own, like shadows: either can be
     // switched in the menu while the world is up, and neither costs a thing
     // in the programs that go without.
     const bool shadows = shadow_level > 0, bounce = shadow_level > 1;
-    const size_t index = (uniform_lights ? 16 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 32 : 0)+size_t(shadows ? bounce ? 128 : 64 : 0);
+    const size_t index = (uniform_lights ? 16 : 0)+fog_mode*4+(unlit_pass ? 1 : 0)+(layer_interface ? 2 : 0)+(diffuse_pass ? 32 : 0)+size_t(cockpit ? 192 : shadows ? bounce ? 128 : 64 : 0);
     const bool cached=DisplayFogRequested() && fog_mode==2 && !unlit_pass && !layer_interface;
     auto& program = scene_programs[index];
     if (program.shader.Handle()) return program;
@@ -2749,13 +2794,10 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
             "#define SCENE_SHADOW_DEBUG "+(FindArg("-scene-shadow-debug") ? "1" : "0")+"\n"+
             "#define SCENE_SHADING_DEBUG "+std::to_string(FindArg("-scene-shading-debug") && FindArg("-capture-frame") ?
                 std::atoi(GameArgs[FindArg("-scene-shading-debug")+1]) : 0)+"\n"+
-            "#define SCENE_BOUNCE "+(bounce ? "1" : "0")+"\n#define SCENE_BOUNCE_CELLS "+std::to_string(SceneBounceCells())+
-            ".0\n#define SCENE_BOUNCE_SLOTS "+std::to_string(SceneBounceLightCapacity)+".0\n#define SCENE_BOUNCE_ALBEDO "+
-            std::to_string(SceneBounceAlbedo())+"\n#define SCENE_BOUNCE_OFFSET "+
-            std::to_string(FindArg("-bounce-offset") && FindArg("-bounce-offset")+1 < MAX_ARGS ? float(std::atof(GameArgs[FindArg("-bounce-offset")+1])) : .5f)+
-            "\n#define SCENE_BOUNCE_GAIN 1.0\n#define SCENE_BOUNCE_DEBUG "+
-            (FindArg("-capture-frame") && FindArg("-scene-bounce-debug") ? "1" : "0")+"\n");
+            "#define SCENE_BOUNCE "+(bounce ? "1" : "0")+"\n"+
+            SceneBounceDefinitions(FindArg("-bounce-offset") && FindArg("-bounce-offset")+1 < MAX_ARGS ? float(std::atof(GameArgs[FindArg("-bounce-offset")+1])) : .5f));
     }
+    if (cockpit) fragment.insert(fragment.find('\n')+1,"#define SCENE_COCKPIT 1\n"+SceneCockpitDefinitions()+SceneLightResponseDefinitions());
     if(cached) {
         fragment.replace(0,fragment.find('\n'),"#version 430 core");
         fragment.insert(fragment.find('\n')+1,"#define SCENE_DISPLAY_FOG 1\n");
@@ -2828,6 +2870,12 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_lamp_bounced = scene_shader.FindUniform("scene_lamp_bounced");
     scene_uniforms.scene_mover_lamps = scene_shader.FindUniform("scene_mover_lamps");
     scene_uniforms.scene_mover_grid = scene_shader.FindUniform("scene_mover_grid");
+    if (cockpit) {
+        scene_uniforms.scene_cockpit_low = scene_shader.FindUniform("scene_cockpit_low");
+        scene_uniforms.scene_cockpit_scale = scene_shader.FindUniform("scene_cockpit_scale");
+        scene_uniforms.scene_cockpit_turn = scene_shader.FindUniform("scene_cockpit_turn");
+        scene_uniforms.scene_cockpit_ambient = scene_shader.FindUniform("scene_cockpit_ambient");
+    }
     scene_uniforms.surface_prepass = scene_shader.FindUniform("surface_prepass");
     scene_uniforms.scene_occlusion_enabled = scene_shader.FindUniform("scene_occlusion_enabled");
     scene_uniforms.scene_occlusion = scene_shader.FindUniform("scene_occlusion");
@@ -2860,6 +2908,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     glUniform1i(scene_shader.FindUniform("scene_fog_nodes"),13);
     glUniform1i(scene_uniforms.scene_occlusion,11);
     glUniform1i(scene_uniforms.opaque_depth,7);
+    if (cockpit) glUniform1i(scene_shader.FindUniform("scene_cockpit_light"),SceneCockpitUnit);
     if (shadows) {
         glUniform1i(scene_shader.FindUniform("scene_shadow_maps"),15);
         glUniform1i(scene_shader.FindUniform("scene_shadow_depths"),SceneShadowDepthUnit);
@@ -3013,6 +3062,11 @@ void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
             const int level = SceneBounceRequested() ? 2 : 1;
             SceneRasterProgram(fog_mode,true,false,false,false,level);
             SceneRasterProgram(fog_mode,true,false,false,true,level);
+            if (fog_mode == 0) {
+                SceneRasterProgram(fog_mode,true,false,false,false,0,true);
+                SceneRasterProgram(fog_mode,true,false,false,true,0,true);
+                PrepareSceneCockpitProgram(level > 1);
+            }
         }
     };
     prepare(0);
@@ -3181,6 +3235,17 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     const int shadows = !plain_mirror && SceneShadowsRequested() && scene_shadow_texture && view.dynamic_lighting && !view.collection &&
         presentation.data().has_shadow_focus && presentation.data().lighting_quality == d3scene::LightingQuality::Pixel ?
         SceneBounceRequested() ? 2 : 1 : 0;
+    // The ship's own cockpit is no part of the world, and takes the light
+    // that reaches it from where that has been worked out for the frame.
+    bool cockpit = view.cockpit && presentation.data().cockpit.present && SceneShadowsRequested() && scene_shadow_texture &&
+        presentation.data().has_shadow_focus && presentation.data().lighting_quality == d3scene::LightingQuality::Pixel;
+    if (cockpit) {
+        DrawSceneShadows(presentation);
+        if (OpenGL_preferred_state.lamp_lighting && SceneMoverShadowsRequested()) UpdateSceneMoverShadows(presentation);
+        UpdateSceneCockpit(presentation);
+        check_scene_error("cockpit light");
+        cockpit = scene_cockpit_ready;
+    }
     // The level's lamps light only where they are shadowed: unshadowed, a
     // lamp lights through its room's walls, so a view without shadows keeps
     // to the baked light. Where they light, what is indoors gives up its
@@ -3190,11 +3255,11 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     const float light_response = !lamps_shown || !OpenGL_preferred_state.lamp_response ? 0.f :
         OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : float(scene_lamps_from+1);
     const float lamps_off = !lamps_shown ? float(scene_lamps_from+1) : OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : 0.f;
-    auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse,shadows);
+    auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse,shadows,cockpit);
     auto& volume_program = specialize_volumes ? SceneRasterProgram(fog_mode,uniform_lights,true,true) : view_program;
     auto& unlit_program = specialize_unlit ? SceneRasterProgram(fog_mode,uniform_lights,true,false) : view_program;
     auto& diffuse_program = specialize_diffuse && !primary_diffuse ?
-        SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,true,shadows) : view_program;
+        SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,true,shadows,cockpit) : view_program;
     if (shadows) {
         DrawSceneShadows(presentation);
         check_scene_error("shadow maps");
@@ -3609,6 +3674,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1f(scene_uniforms.scene_shadow_softness,SceneShadowSoftness());
     glUniform1f(scene_uniforms.scene_light_facing,SceneLightFacing());
     glUniform1f(scene_uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
+    if (cockpit) SendSceneCockpit(scene_uniforms,presentation);
     for (auto* program : {specialize_volumes ? &volume_program : nullptr,specialize_unlit ? &unlit_program : nullptr,
         specialize_diffuse && !primary_diffuse ? &diffuse_program : nullptr}) {
         if (!program) continue;
@@ -3627,6 +3693,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1f(program->uniforms.scene_shadow_softness,SceneShadowSoftness());
         glUniform1f(program->uniforms.scene_light_facing,SceneLightFacing());
         glUniform1f(program->uniforms.scene_light_faceted,OpenGL_preferred_state.light_smoothing ? 0.f : 1.f);
+        if (cockpit && program == &diffuse_program) SendSceneCockpit(program->uniforms,presentation);
     }
     scene_shader.Use();
     const auto exteriorRoom = [&](int room) {
@@ -3863,6 +3930,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     }
     glActiveTexture(GL_TEXTURE0);
     if (shadows) BindSceneShadows();
+    if (cockpit) BindSceneCockpit();
     // Diagnostic timestamps are confined to the requested screenshot frame.
     // Queue every marker before reading results so individual passes do not
     // acquire CPU/GPU synchronization points during execution.

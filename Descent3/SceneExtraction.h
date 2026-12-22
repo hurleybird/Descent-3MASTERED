@@ -110,7 +110,8 @@ constexpr uint64_t SceneCloseScreenEffects = 0x5745415448455201ull;
 constexpr uint64_t SceneFrameScreenBlend = 0x53435245454e0001ull;
 constexpr float SceneCockpitZoom = .56f;
 void PrepareGameCockpitGauges(d3scene::FrameData&,const ModelTransforms&,const d3scene::Transform&,bool moving);
-void PrepareGameCockpit(d3scene::FrameData&, bool advance,const d3scene::FrameData* previous = nullptr,bool retain_materials = false);
+void PrepareGameCockpit(d3scene::FrameData&, bool advance,const d3scene::FrameData* previous,bool retain_materials,
+    const d3scene::Transform& camera);
 void PrepareGameReticle(d3scene::FrameData&,const HUDCanvasLayout&);
 void PrepareGameHUD(d3scene::FrameData&,const HUDCanvasLayout&,bool advance,std::vector<d3scene::ViewImageRequest>&);
 void PrepareGameHUDDiagnostics(d3scene::FrameData&,const HUDCanvasLayout&,const GameMainView&,bool advance);

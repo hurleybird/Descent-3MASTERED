@@ -398,8 +398,7 @@ void SaveGameSettings()
 	Database->write("RS_dynamic_shadows", Render_preferred_state.dynamic_shadows);
 	Database->write("RS_soft_shadows", Render_preferred_state.soft_shadows);
 	Database->write("RS_dynamic_bounce", Render_preferred_state.dynamic_bounce);
-	Database->write("RS_light_angle_falloff", Render_preferred_state.light_angle_falloff);
-	Database->write("RS_light_smoothing", Render_preferred_state.light_smoothing);
+	Database->write("RS_lamp_lighting", Render_preferred_state.lamp_lighting);
 	Database->write("RS_mirror_lighting", Render_preferred_state.mirror_lighting);
 	Database->write("RS_bloom_enabled", Render_preferred_state.bloom_enabled);
 	sprintf(tempbuffer, "%f", Render_preferred_state.bloom_threshold);
@@ -888,12 +887,9 @@ void LoadGameSettings()
 	Database->read("RS_soft_shadows", &Render_preferred_state.soft_shadows);
 	if (FindArg("-soft-shadows")) Render_preferred_state.soft_shadows = true;
 	if (FindArg("-hard-shadows")) Render_preferred_state.soft_shadows = false;
-	Database->read("RS_light_angle_falloff", &Render_preferred_state.light_angle_falloff);
-	if (FindArg("-angle-falloff")) Render_preferred_state.light_angle_falloff = true;
-	if (FindArg("-no-angle-falloff")) Render_preferred_state.light_angle_falloff = false;
-	Database->read("RS_light_smoothing", &Render_preferred_state.light_smoothing);
-	if (FindArg("-light-smoothing")) Render_preferred_state.light_smoothing = true;
-	if (FindArg("-no-light-smoothing")) Render_preferred_state.light_smoothing = false;
+	// Part of how shadowed light falls, and no choice of the player's: only a comparison goes without them.
+	Render_preferred_state.light_angle_falloff = !FindArg("-no-angle-falloff");
+	Render_preferred_state.light_smoothing = !FindArg("-no-light-smoothing");
 	Database->read("RS_mirror_lighting", &Render_preferred_state.mirror_lighting);
 	if (FindArg("-mirror-lighting")) Render_preferred_state.mirror_lighting = true;
 	if (FindArg("-no-mirror-lighting")) Render_preferred_state.mirror_lighting = false;
@@ -902,14 +898,15 @@ void LoadGameSettings()
 	Database->read("RS_dynamic_bounce", &Render_preferred_state.dynamic_bounce);
 	if (FindArg("-dynamic-bounce")) Render_preferred_state.dynamic_bounce = true;
 	if (FindArg("-no-dynamic-bounce")) Render_preferred_state.dynamic_bounce = false;
-	// A test, so it is not kept between runs: a game must not start dark
-	// because of a box left unticked the last time.
+	// Only for a test: nothing baked lights anything, indoors or out.
 	Render_preferred_state.baked_lighting = !FindArg("-no-baked-lighting");
-	// A trial, and not kept between runs either: indoors, a level's own
-	// lamps light its rooms in place of what was baked from them.
-	Render_preferred_state.lamp_lighting = FindArg("-lamp-lighting") || FindArg("-fixture-lights");
-	// A trial within that one: the lamps' light on the mine's own surfaces
-	// is worked out once and kept, unless it is asked for pixel by pixel.
+	// Indoors, a level's own lamps light its rooms in place of what was baked from them.
+	Database->read("RS_lamp_lighting", &Render_preferred_state.lamp_lighting);
+	if (FindArg("-lamp-lighting") || FindArg("-fixture-lights")) Render_preferred_state.lamp_lighting = true;
+	if (FindArg("-no-lamp-lighting")) Render_preferred_state.lamp_lighting = false;
+	// The rest are how that is done, and are only for comparison: the lamps'
+	// light on the mine's own surfaces is worked out once and kept, unless it
+	// is asked for pixel by pixel.
 	Render_preferred_state.lamp_cache = !FindArg("-no-lamp-cache");
 	// How that light is shown: as a screen shows light, or straight and cut off at full.
 	Render_preferred_state.lamp_response = !FindArg("-no-lamp-response");

@@ -62,6 +62,22 @@ d3scene::Vec3 Cross(d3scene::Vec3 a,d3scene::Vec3 b) { return {a.y*b.z-a.z*b.y,a
 void Enable(GLenum state,GLboolean on) { if (on) glEnable(state); else glDisable(state); }
 }
 
+std::string GL4Renderer::SceneLightGatherDefinitions(int search,int taps) {
+    return "#extension GL_ARB_gpu_shader5 : require\n#define SCENE_SHADOW_RECEIVER 1\n#define SCENE_SHADOW_NEAR "+
+        std::to_string(SceneShadowNear)+"\n#define SCENE_SHADOW_SPREAD "+std::to_string(SceneShadowSpread)+
+        "\n#define SCENE_SHADOW_EMBEDDED 0.1\n#define SCENE_SHADOW_BIAS_TEXELS 4.0\n"
+        "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n"+
+        "#define SCENE_MOVER_TRIAL "+std::to_string(FindArg(const_cast<char*>("-mover-trial")) ? std::atoi(GameArgs[FindArg(const_cast<char*>("-mover-trial"))+1]) : 0)+"\n"+
+        "#define SCENE_MOVER_GRID_X "+std::to_string(SceneMoverGridX)+"\n#define SCENE_MOVER_GRID_Y "+std::to_string(SceneMoverGridY)+
+        "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n"+
+        Disc("SCENE_SHADOW_SEARCH",search,true)+Disc("SCENE_SHADOW_TAPS",taps,false)+
+        Disc("SCENE_SHADOW_SEARCH_FEW",4,true)+Disc("SCENE_SHADOW_TAPS_FEW",4,false)+
+        // Every emitter is asked in full here, however little it gives: what is
+        // under half a display step shown straight is several as the lamps are shown.
+        SceneLightResponseDefinitions()+
+        "#define SCENE_SHADOW_UNSEEN .00005\n#define SCENE_LAMP_UNSEEN .00005\n#define SCENE_SHADOW_DIM 0.0\n#define SCENE_SHADOW_MID 0.0\n#define SCENE_SHADOW_DEBUG 0\n#define SCENE_SHADING_DEBUG 0\n"
+        "#define SCENE_HIGHLIGHTS 0\n#define SCENE_UNLIT_PASS 0\n";
+}
 std::string GL4Renderer::SceneShadowDisc(const std::string& name,int count,bool search) { return Disc(name,count,search); }
 
 // A trial within a trial: with the lamps lighting, their light on the mine's
@@ -261,20 +277,8 @@ void GL4Renderer::PrepareSceneLampBakeProgram() {
     static const int search = int(CacheSetting("-lamp-cache-search",12,4,64)), taps = int(CacheSetting("-lamp-cache-taps",24,4,64));
     static const int turns = int(CacheSetting("-lamp-cache-turns",2,1,8));
     std::string fragment = SceneLightingSource();
-    fragment.insert(fragment.find('\n')+1,"#extension GL_ARB_gpu_shader5 : require\n#define SCENE_SHADOW_RECEIVER 1\n#define SCENE_SHADOW_NEAR "+
-        std::to_string(SceneShadowNear)+"\n#define SCENE_SHADOW_SPREAD "+std::to_string(SceneShadowSpread)+
-        "\n#define SCENE_SHADOW_EMBEDDED 0.1\n#define SCENE_SHADOW_BIAS_TEXELS 4.0\n"
-        "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n"+
-        "#define SCENE_MOVER_TRIAL "+std::to_string(FindArg(const_cast<char*>("-mover-trial")) ? std::atoi(GameArgs[FindArg(const_cast<char*>("-mover-trial"))+1]) : 0)+"\n"+
-        "#define SCENE_MOVER_GRID_X "+std::to_string(SceneMoverGridX)+"\n#define SCENE_MOVER_GRID_Y "+std::to_string(SceneMoverGridY)+
-        "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n"+
-        Disc("SCENE_SHADOW_SEARCH",search,true)+Disc("SCENE_SHADOW_TAPS",taps,false)+
-        Disc("SCENE_SHADOW_SEARCH_FEW",4,true)+Disc("SCENE_SHADOW_TAPS_FEW",4,false)+
-        // Every lamp is asked in full here, however little it gives: what is
-        // under half a display step shown straight is several as the lamps are shown.
-        SceneLightResponseDefinitions()+
-        "#define SCENE_SHADOW_UNSEEN .00005\n#define SCENE_LAMP_UNSEEN .00005\n#define SCENE_SHADOW_DIM 0.0\n#define SCENE_SHADOW_MID 0.0\n#define SCENE_SHADOW_DEBUG 0\n#define SCENE_SHADING_DEBUG 0\n"
-        "#define SCENE_BOUNCE 0\n#define SCENE_HIGHLIGHTS 0\n#define SCENE_UNLIT_PASS 0\n#define SCENE_LAMP_BAKE 1\n"
+    fragment.insert(fragment.find('\n')+1,SceneLightGatherDefinitions(search,taps)+
+        "#define SCENE_BOUNCE 0\n#define SCENE_LAMP_BAKE 1\n"
         "#define SCENE_LAMP_TURNS "+std::to_string(turns)+"\n");
     fragment += R"GLSL(
 uniform int lamp_record;    // the lamp's place in the table handed over with it

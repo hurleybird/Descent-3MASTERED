@@ -910,6 +910,7 @@ struct View {
     bool exterior_origin = false; // explicit exterior root, not an unknown room fallback
     uint8_t feedback = NoFeedback;
     bool camera_cut = false;
+    bool cockpit = false; // shows the ship's own cockpit, which the frame's light reaches as FrameData::cockpit says
 };
 void validateView(const View& view);
 struct ViewImageRequest {
@@ -1046,6 +1047,18 @@ struct FrameData {
     // The lamps that have gone out, by their own numbers: what was worked out
     // from one of them is taken out again.
     std::vector<uint32_t> lamps_out;
+    // The ship's own cockpit, where one is shown. It is drawn in the camera's
+    // own space, apart from the world; this is where in the world it is, for
+    // the light that reaches it there.
+    struct CockpitPlace {
+        bool present = false, outdoors = false;
+        uint32_t owner = 0;     // the ship, as its lights and its model name it
+        uint64_t ship = 0;
+        Transform view;         // the camera
+        Bounds bounds;          // the cockpit about it, in the camera's space
+        float hull = 0;         // how far from there the ship reaches
+        Vec3 ambient;           // the light baked into the level there
+    } cockpit;
     float afterburner_factor = 0;
     LightingQuality lighting_quality = LightingQuality::Pixel;
     std::vector<RoomState> rooms;

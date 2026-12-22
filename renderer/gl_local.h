@@ -178,6 +178,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
 		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_lamp_bounced = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
+		GLint scene_cockpit_low = -1, scene_cockpit_scale = -1, scene_cockpit_turn = -1, scene_cockpit_ambient = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
 		GLint scene_occlusion = -1;
@@ -193,12 +194,30 @@ class GL4Renderer : public IRenderer
 	};
 	struct SceneProgram { ShaderProgram shader; SceneUniformLocations uniforms; };
 	// shadows: 0 receives none, 1 receives shadows, 2 shadows and bounced light.
-	SceneProgram& SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse = false,int shadows = 0);
+	SceneProgram& SceneRasterProgram(size_t fog_mode,bool uniform_lights,bool unlit,bool layer,bool diffuse = false,int shadows = 0,bool cockpit = false);
 	void DestroyScenePrograms();
 	// Light storage x fog mode x layer interface x lighting contract x shadow
-	// reception. Level loading prepares common combinations; the rest link on
-	// first use.
-	std::array<SceneProgram,192> scene_programs;
+	// reception, or the ship's own cockpit in place of that last. Level loading
+	// prepares common combinations; the rest link on first use.
+	std::array<SceneProgram,256> scene_programs;
+	// The light on the ship's own cockpit (gl_scene_cockpit.cpp): what arrives
+	// at a small grid of points about the pilot, worked out once a frame.
+	static constexpr int SceneCockpitUnit = 30;
+	struct SceneCockpitProgram { ShaderProgram shader;
+		GLint lights = -1, count = -1, lamps_from = -1, body = -1, eye = -1, right = -1, up = -1, forward = -1, low = -1, span = -1, slice = -1,
+			responds = -1, lamp_share = -1, softness = -1, movers = -1, grid = -1; };
+	SceneCockpitProgram scene_cockpit_programs[2];  // without the light emitters' surroundings give back, and with it
+	GLuint scene_cockpit_texture = 0, scene_cockpit_framebuffer = 0, scene_cockpit_draw_buffer = 0, scene_cockpit_array = 0;
+	uint64_t scene_cockpit_lifetime = 0, scene_cockpit_sequence = UINT64_MAX;
+	double scene_cockpit_time = 0;
+	float scene_cockpit_indoors = 0;  // how far the lamps, and not the baked light, light it
+	bool scene_cockpit_ready = false;
+	static std::string SceneCockpitDefinitions();
+	SceneCockpitProgram& PrepareSceneCockpitProgram(bool bounce);
+	void UpdateSceneCockpit(const d3scene::Presentation&);
+	void BindSceneCockpit();
+	void SendSceneCockpit(const SceneUniformLocations&,const d3scene::Presentation&) const;
+	void DestroySceneCockpit();
 	// Shadow maps for a budget of the frame's dynamic emitters. One cube per
 	// emitter, six array layers each, shared by every view of that frame.
 	// The most emitters that may be given maps at once (-shadow-lights, which is 8 unless stated), and the most
@@ -397,6 +416,8 @@ class GL4Renderer : public IRenderer
 	float SceneLampBounceBody(size_t instance) const;
 	void DestroySceneLampBounce();
 	static const char* SceneLightingSource();
+	static std::string SceneLightGatherDefinitions(int search,int taps);  // what that text is told where light is gathered apart from drawing
+	std::string SceneBounceDefinitions(float offset) const;
 	static std::string SceneLightResponseDefinitions(); // how lamp-lit light is shown, wherever that source is compiled for shadows  // the text every program that works light out starts with
 	// The shadows moving things throw of the lamps' light where that light is
 	// kept (gl_scene_mover_shadows.cpp): a small map of each such thing for
