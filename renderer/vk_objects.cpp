@@ -1046,7 +1046,12 @@ static uint64_t ResultOf(Query& query) {
     std::vector<uint64_t> values;
     for (const auto& part : query.parts) {
         uint64_t value = 0;
-        vkGetQueryPoolResults(dev.device,part.pool,part.slot,1,8,&value,8,VK_QUERY_RESULT_64_BIT|(dev.lost ? 0 : VK_QUERY_RESULT_WAIT_BIT));
+        // The work is done, so it is there, or as good as. A card that has gone never tells it: that is found out, not waited for.
+        const ULONGLONG from = GetTickCount64();
+        while (!dev.lost && vkGetQueryPoolResults(dev.device,part.pool,part.slot,1,8,&value,8,VK_QUERY_RESULT_64_BIT) == VK_NOT_READY) {
+            Poll(); if (GetTickCount64()-from > 2000) { Log("ERROR a query was never answered"); value = 0; break; }
+            Sleep(0);
+        }
         if (query.target != GL_SAMPLES_PASSED && dev.timestamp_bits < 64) value &= (1ull<<dev.timestamp_bits)-1;
         values.push_back(value);
     }

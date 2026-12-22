@@ -406,7 +406,10 @@ static VkPipeline PipelineOf(Program& program,PipelineKey key) {
             program.pipelines[hash] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key); ++counts.pipelines;
             RememberPipeline(program.hash,&key,sizeof(key));
         }
-        const VkPipeline pipeline = Stopgap(program,key,hash); const double took = Milliseconds()-from; counts.pipeline_ms += took;
+        const VkPipeline pipeline = Stopgap(program,key,hash);
+        // So long a wait is a level being loaded, or as good as: the parts of the other programs are waited for as well, not each in its turn in flight.
+        if (Milliseconds()-from > 40) FinishPressing();
+        const double took = Milliseconds()-from; counts.pipeline_ms += took;
         if (took > 5) AutomatedCaptureLog("vulkan: a pipeline took %.1f ms to put together, frame=%d program %u",took,AutomatedCaptureFrameIndex(),program.name);
         current_waits = true; if (pipeline) return pipeline;
         return program.pipelines[hash].get();
@@ -1133,8 +1136,12 @@ static std::map<std::string,GLADapiproc> table;
 }
 
 // GLAD asks for hundreds of calls that this renderer does not make: those have no pointer, and a call to one stops at once.
+static uintptr_t Nothing() { return 0; }
+static bool nothing_more = false;
+void vkd::AnswerNothing() { nothing_more = true; gladLoadGL(VK_Load); }
 GLADapiproc VK_Load(const char* name) {
     using namespace vkd;
+    if (nothing_more && std::strcmp(name,"glGetString") && std::strcmp(name,"glGetStringi") && std::strcmp(name,"glGetIntegerv")) return reinterpret_cast<GLADapiproc>(Nothing);
     if (table.empty()) {
         for (const auto& one : draw_entries) table[one.name] = one.call;
         for (size_t i = 0; i < object_entry_count; ++i) table[object_entries[i].name] = object_entries[i].call;

@@ -1,12 +1,12 @@
 include("${CMAKE_CURRENT_LIST_DIR}/dependencies.lock.cmake")
 
-if (NOT PICCU_VULKAN_FILE_MANIFEST_VERSION EQUAL 1)
+if (NOT D3_VULKAN_FILE_MANIFEST_VERSION EQUAL 1)
 	message(FATAL_ERROR
 		"Unsupported Vulkan dependency manifest version: "
-		"${PICCU_VULKAN_FILE_MANIFEST_VERSION}")
+		"${D3_VULKAN_FILE_MANIFEST_VERSION}")
 endif()
 
-set(manifest_relative_path "${PICCU_VULKAN_FILE_MANIFEST}")
+set(manifest_relative_path "${D3_VULKAN_FILE_MANIFEST}")
 set(manifest_path "${CMAKE_CURRENT_LIST_DIR}/${manifest_relative_path}")
 if (NOT EXISTS "${manifest_path}")
 	message(FATAL_ERROR
@@ -42,7 +42,7 @@ foreach(entry IN LISTS manifest_entries)
 			"Unsafe Vulkan dependency manifest path: ${relative_path}")
 	endif()
 	set(in_authenticated_root false)
-	foreach(root IN LISTS PICCU_VULKAN_AUTHENTICATED_ROOTS)
+	foreach(root IN LISTS D3_VULKAN_AUTHENTICATED_ROOTS)
 		if (relative_path MATCHES "^${root}/")
 			set(in_authenticated_root true)
 		endif()
@@ -63,10 +63,10 @@ foreach(entry IN LISTS manifest_entries)
 endforeach()
 
 list(LENGTH manifest_files manifest_file_count)
-if (NOT manifest_file_count EQUAL PICCU_VULKAN_FILE_COUNT)
+if (NOT manifest_file_count EQUAL D3_VULKAN_FILE_COUNT)
 	message(FATAL_ERROR
 		"Vulkan dependency manifest count mismatch\n"
-		"lock:     ${PICCU_VULKAN_FILE_COUNT}\n"
+		"lock:     ${D3_VULKAN_FILE_COUNT}\n"
 		"manifest: ${manifest_file_count}")
 endif()
 
@@ -74,7 +74,7 @@ endif()
 # known extensions. This prevents a newly added source, generated file, or
 # license from bypassing the lock merely because its filename is unfamiliar.
 set(actual_files)
-foreach(root IN LISTS PICCU_VULKAN_AUTHENTICATED_ROOTS)
+foreach(root IN LISTS D3_VULKAN_AUTHENTICATED_ROOTS)
 	file(GLOB_RECURSE root_files
 		LIST_DIRECTORIES false
 		RELATIVE "${CMAKE_CURRENT_LIST_DIR}"

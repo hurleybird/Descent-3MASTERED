@@ -254,6 +254,11 @@ bool CreateDevice(HWND window,std::string& why) {
     VkDeviceCreateInfo info = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     info.pNext = &want; info.queueCreateInfoCount = 1; info.pQueueCreateInfos = &queue;
     info.enabledExtensionCount = uint32_t(names.size()); info.ppEnabledExtensionNames = names.data();
+    // What the device was made with, for the shaders to be marked with (see ModuleOf).
+    dev.features.mark = 0; const auto mark = [](const void* data,size_t bytes) { for (const uint8_t* at = static_cast<const uint8_t*>(data); bytes--; ++at) dev.features.mark = (dev.features.mark^*at)*16777619u; };
+    for (const char* name : names) mark(name,std::strlen(name));
+    mark(&want.features,sizeof(want.features)); mark(&want12.samplerMirrorClampToEdge,sizeof(want12)-offsetof(VkPhysicalDeviceVulkan12Features,samplerMirrorClampToEdge)); mark(&want13.robustImageAccess,sizeof(want13)-offsetof(VkPhysicalDeviceVulkan13Features,robustImageAccess));
+    if (FindArg("-vulkan-driver-anew")) dev.features.mark ^= uint32_t(GetTickCount64())*2654435761u;   // as after a new driver: nothing it kept fits
     const VkResult result = vkCreateDevice(dev.physical,&info,nullptr,&dev.device);
     if (result != VK_SUCCESS) { why = std::string("the Vulkan device ")+NameOf(result); return false; }
     volkLoadDevice(dev.device);
@@ -277,7 +282,11 @@ bool CreateDevice(HWND window,std::string& why) {
     dev.features.mapped_video_memory = reachable && reachable*2 > video && !FindArg("-vulkan-staging");
 
     VmaVulkanFunctions functions = {}; functions.vkGetInstanceProcAddr = vkGetInstanceProcAddr; functions.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
-    VmaAllocatorCreateInfo allocator = {};
+    VmaAllocatorCreateInfo allocator = {}; VkDeviceSize most[VK_MAX_MEMORY_HEAPS];
+    if (const int at = FindArg("-vulkan-memory")) {   // as on a card with so many megabytes
+        for (uint32_t h = 0; h < VK_MAX_MEMORY_HEAPS; ++h) most[h] = dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? VkDeviceSize(std::max(64,atoi(GameArgs[at+1])))<<20 : VK_WHOLE_SIZE;
+        allocator.pHeapSizeLimit = most;
+    }
     allocator.physicalDevice = dev.physical; allocator.device = dev.device; allocator.instance = dev.instance; allocator.vulkanApiVersion = VK_API_VERSION_1_3;
     allocator.pVulkanFunctions = &functions; allocator.flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT|
         (dev.features.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
@@ -297,6 +306,7 @@ void Poll() {
     if (dev.lost) { dev.finished = dev.submitted; return; }
     uint64_t value = 0;
     Check(vkGetSemaphoreCounterValue(dev.device,dev.timeline,&value),"reading the card's progress");
+    if (value == UINT64_MAX) Check(VK_ERROR_DEVICE_LOST,"reading the card's progress");    // how a driver tells of a card that is gone
     if (value > dev.finished) dev.finished = std::min(value,dev.submitted);
 }
 
@@ -578,6 +588,17 @@ static void DestroyBacking(Backing* backing) {
     delete backing;
 }
 
+// Memory has run out: what is kept to be used again is given up, and what has been let go but may still be in use is waited for.
+static void ShelveRetired();
+static bool MakeRoom() {
+    static int told = 0; if (told++ < 3) Log("video memory has run out: what is kept for later is given up (%u MB)",unsigned(shelved_bytes>>20));
+    if (dev.lost) return false;
+    WaitFor(dev.submitted); RunFinished(); ShelveRetired();
+    for (auto& store : shelves) for (auto& shelf : store) { for (Backing* backing : shelf) DestroyBacking(backing); shelf.clear(); }
+    shelved_bytes = 0;
+    return true;
+}
+
 static Backing* Take(Store store,VkDeviceSize size) {
     const int shelf = ShelfOf(std::max<VkDeviceSize>(size,1));
     auto& ready = shelves[store][shelf];
@@ -597,6 +618,7 @@ static Backing* Take(Store store,VkDeviceSize size) {
     if (store == StoreVideo) how.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VmaAllocationInfo got = {};
     VkResult result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
+    if (result < 0 && MakeRoom()) result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
     if (result < 0 && store == StoreVideo) {   // no room within reach on the card: the processor's memory will do
         how.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
@@ -690,7 +712,8 @@ Image* NewImage(const ImageDesc& desc) {
     VmaAllocationCreateInfo how = {}; how.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if ((desc.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && uint64_t(desc.width)*desc.height > 256*256)
         how.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-    const VkResult result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
+    VkResult result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
+    if (result < 0 && MakeRoom()) result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
     if (result < 0) Log("image %ux%ux%u levels %u layers %u samples %u format %d usage %x",desc.width,desc.height,desc.depth,desc.levels,desc.layers,desc.samples,desc.format,desc.usage);
     Check(result,"making an image");
     return image;
@@ -870,6 +893,8 @@ static bool MakeSwapchain() {
 }
 
 static void Present() {
+    static const int lost_at = FindArg("-vulkan-lose") ? atoi(GameArgs[FindArg("-vulkan-lose")+1]) : -1;
+    if (lost_at >= 0 && int(dev.presented) == lost_at) Check(VK_ERROR_DEVICE_LOST,"asked to lose the card here");
     FlushClears();
     if (InPass()) EndPass();
     RECT client = {}; GetClientRect(dev.window,&client);
@@ -929,8 +954,17 @@ void DestroyDevice() {
 
 using namespace vkd;
 
+// The game has ended itself in the middle of things, with an error to tell most often. Its own threads are let go before what they work
+// on is taken away, and whatever is still to be tidied by others finds a renderer that does nothing: the message is what must be seen.
+static void Abandon() {
+    if (!running) return;
+    running = false; dev.lost = true;
+    LeaveRecording(); LeaveWork(); AnswerNothing();
+}
+
 bool VK_Start(void* window,char* why,size_t why_bytes) {
     std::string reason;
+    static const int asked_for = std::atexit(Abandon); (void)asked_for;
     if (!CreateDevice(static_cast<HWND>(window),reason)) {
         Log("not used: %s",reason.c_str());
         if (why && why_bytes) std::snprintf(why,why_bytes,"%s",reason.c_str());

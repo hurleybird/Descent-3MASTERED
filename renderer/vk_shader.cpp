@@ -48,23 +48,30 @@ static std::vector<std::thread> workers;
 static std::deque<std::shared_ptr<Work>> waiting_work[Urgencies];
 static std::mutex work_lock; static std::condition_variable work_there; static bool work_over = false;
 
-static void Worker() {
+static int pressing = 0; static std::condition_variable none_pressing;   // of what a draw may come to wait for, given and not yet done
+
+static void Worker(int least) {   // takes nothing less urgent than that: some are kept free of the long work that no one waits for
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
-        std::shared_ptr<Work> work;
+        std::shared_ptr<Work> work; int urgency;
         {
             std::unique_lock<std::mutex> hold(work_lock);
-            const auto first = [] { int u = 0; while (u < Urgencies && waiting_work[u].empty()) ++u; return u; };
-            work_there.wait(hold,[&first] { return work_over || first() < Urgencies; });
+            const auto first = [least] { int u = 0; while (u <= least && waiting_work[u].empty()) ++u; return u; };
+            work_there.wait(hold,[&first,least] { return work_over || first() <= least; });
             if (work_over) return;
-            auto& from = waiting_work[first()]; work = std::move(from.front()); from.pop_front();
+            urgency = first(); auto& from = waiting_work[urgency]; work = std::move(from.front()); from.pop_front();
         }
         if (!work->taken.exchange(true)) { work->run(); work->run = nullptr; }
+        if (urgency < Whenever) { std::lock_guard<std::mutex> hold(work_lock); if (!--pressing) none_pressing.notify_all(); }
     }
 }
+void FinishPressing() {
+    std::unique_lock<std::mutex> hold(work_lock);
+    none_pressing.wait(hold,[] { return !pressing || work_over; });
+}
 void InBackground(std::shared_ptr<Work> work,Urgency urgency) {
-    { std::lock_guard<std::mutex> hold(work_lock); waiting_work[urgency].push_back(std::move(work)); }
-    work_there.notify_one();
+    { std::lock_guard<std::mutex> hold(work_lock); waiting_work[urgency].push_back(std::move(work)); if (urgency < Whenever) ++pressing; }
+    work_there.notify_all();
 }
 
 // ---- translation -------------------------------------------------------------------------------------------------------
@@ -180,9 +187,10 @@ static void Append(FILE* file,uint64_t a,uint64_t b,const void* data,size_t byte
 
 void OpenCaches() {
     glslang::InitializeProcess();
-    work_over = false;
+    work_over = false; pressing = 0;
     const unsigned cores = std::max(2u,std::thread::hardware_concurrency());
-    for (unsigned i = 0; i < std::max(2u,std::min(cores-1,10u)); ++i) workers.emplace_back(Worker);
+    const unsigned count = std::max(2u,std::min(cores-1,12u));
+    for (unsigned i = 0; i < count; ++i) workers.emplace_back(Worker,i < count/3 ? int(Next) : int(Whenever));
     cache_folder = "vulkan-cache"; CreateDirectoryA(cache_folder.c_str(),nullptr);
     if (FindArg("-vulkan-cache-anew")) for (const char* name : {"/shaders.bin","/pipelines.bin","/driver.bin"}) DeleteFileA((cache_folder+name).c_str());
     store_file = OpenStore(cache_folder+"/shaders.bin",StoreMagic,TranslationVersion,[](const Record& record,const std::vector<uint8_t>& data) {
@@ -192,10 +200,13 @@ void OpenCaches() {
     size_t known = 0;
     pipelines_file = OpenStore(cache_folder+"/pipelines.bin",PipelinesMagic,TranslationVersion<<16|PipelineVersion,[&known](const Record& record,const std::vector<uint8_t>& data) { known += pipelines_known[record.a].insert(data).second; });
     std::vector<uint8_t> data;
-    if (FILE* file = std::fopen((cache_folder+"/driver.bin").c_str(),"rb")) {
+    if (FILE* file = FindArg("-vulkan-driver-anew") ? nullptr : std::fopen((cache_folder+"/driver.bin").c_str(),"rb")) {
         std::fseek(file,0,SEEK_END); data.resize(size_t(std::max(0l,std::ftell(file)))); std::fseek(file,0,SEEK_SET);
         if (std::fread(data.data(),1,data.size(),file) != data.size()) data.clear();
         std::fclose(file);
+        // It ends in a check of the whole: a driver need not bear being given what was damaged.
+        uint64_t check = 0; if (data.size() > 8) { std::memcpy(&check,data.data()+data.size()-8,8); data.resize(data.size()-8); } else data.clear();
+        if (!data.empty() && check != Mix(0x64726976ull,data.data(),data.size())) { Log("the driver's kept pipelines are damaged, and made anew"); data.clear(); }
         VkPipelineCacheHeaderVersionOne head = {};
         if (data.size() >= sizeof(head)) std::memcpy(&head,data.data(),sizeof(head));
         // Another card's, or another driver's: of no use here.
@@ -215,10 +226,18 @@ void SaveCaches() {
     if (vkGetPipelineCacheData(dev.device,driver_cache,&bytes,data.data()) != VK_SUCCESS) return;
     const std::string path = cache_folder+"/driver.bin",fresh = path+".new";
     if (FILE* file = std::fopen(fresh.c_str(),"wb")) {
-        const bool whole = std::fwrite(data.data(),1,bytes,file) == bytes; std::fclose(file);
+        const uint64_t check = Mix(0x64726976ull,data.data(),bytes);
+        const bool whole = std::fwrite(data.data(),1,bytes,file) == bytes && std::fwrite(&check,1,8,file) == 8; std::fclose(file);
         if (whole) MoveFileExA(fresh.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
     }
     driver_cache_bytes = bytes;
+}
+
+void LeaveWork() {
+    { std::lock_guard<std::mutex> hold(work_lock); work_over = true; for (auto& waiting : waiting_work) waiting.clear(); }
+    work_there.notify_all();
+    for (auto& worker : workers) LeaveThread(worker);
+    workers.clear();
 }
 
 void CloseCaches() {
@@ -396,7 +415,10 @@ static Layouts LayoutsFor(const std::vector<Resource>& resources) {
     return layouts_made[key] = made;
 }
 
-static VkShaderModule ModuleOf(const std::vector<uint32_t>& code) {
+// The word that names what wrote the code is marked with what the device was made with. AMD's driver (26.12) keeps the pipelines it
+// has made, on disk too, and gives one made for a device with pipeline libraries to a device without them, which it brings down.
+static VkShaderModule ModuleOf(std::vector<uint32_t> code) {
+    if (code.size() > 2) code[2] ^= dev.features.mark;
     VkShaderModuleCreateInfo info = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO}; info.codeSize = code.size()*4; info.pCode = code.data();
     VkShaderModule module; Check(vkCreateShaderModule(dev.device,&info,nullptr,&module),"making a shader");
     return module;

@@ -23,6 +23,7 @@
 #include "enginebrand.h"
 #include <stdio.h>
 #include <string.h>
+#include <string>
 
 #ifdef SDL3
 #include <SDL3/SDL_video.h>
@@ -369,6 +370,12 @@ int GL4Renderer::Setup(HDC glhdc)
 	// The calls GLAD holds lead to one device or the other: they are looked up
 	// again when the renderer is started on the one it did not run on before.
 	static bool loaded_for_vulkan = false;
+	// The title says which it is, and why it is not the one that was asked for.
+	const auto entitle = [this](const std::string& device) {
+		static std::string title;
+		if (title.empty()) { char now[256] = ""; GetWindowTextA(hOpenGLWnd, now, sizeof(now)); title = now; }
+		SetWindowTextA(hOpenGLWnd, (title + " - " + device).c_str());
+	};
 	if (FindArg("-vulkan"))
 	{
 		char why[256] = "";
@@ -379,6 +386,7 @@ int GL4Renderer::Setup(HDC glhdc)
 				dwglSwapIntervalEXT = VK_SetSwapInterval;
 				dwglGetSwapIntervalEXT = VK_SwapInterval;
 				Already_loaded = loaded_for_vulkan = true;
+				entitle("Vulkan");
 				return 1;
 			}
 			VK_Stop();
@@ -386,6 +394,8 @@ int GL4Renderer::Setup(HDC glhdc)
 			snprintf(why, sizeof(why), "its calls could not be loaded");
 		}
 		mprintf((0, "Vulkan is not used (%s); OpenGL is.\n", why));
+		AutomatedCaptureLog("vulkan: not used (%s); OpenGL is", why);
+		entitle(std::string("OpenGL (no Vulkan: ") + why + ")");
 	}
 	if (loaded_for_vulkan)
 		Already_loaded = loaded_for_vulkan = false;

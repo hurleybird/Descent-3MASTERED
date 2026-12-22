@@ -1,23 +1,27 @@
-# Pinned Vulkan dependencies
+# What the Vulkan device is built with
 
-PiccuEngine vendors the runtime-facing Vulkan dependencies so ordinary builds
-never fetch a mutable branch and the executable does not link to an SDK import
-library.
+Descent 3MASTERED carries these itself: a build fetches nothing, and the game links
+to no Vulkan import library. `vulkan-1.dll` is looked for when `-vulkan` is asked for,
+and without it the game goes on with OpenGL.
 
-| Component | Upstream | Pinned revision | Vendored content |
+| Component | Upstream | Revision | What is here |
 |---|---|---|---|
 | Vulkan-Headers | KhronosGroup/Vulkan-Headers | `8864cdc896bbc2a9b6eb36b3218fc9ef57908d77` (`vulkan-sdk-1.4.350.1`) | `include/`, `LICENSE.md`, `LICENSES/` |
 | Volk | zeux/volk | `3ca312a4f38baa63d8006b6905abbeeb89c8087d` (`1.4.350`) | `volk.h`, `volk.c`, `LICENSE.md` |
 | Vulkan Memory Allocator | GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator | `3aa921224c154a0d2c43912bc88e1c42ce1f7607` (`v3.4.0`) | `vk_mem_alloc.h`, `LICENSE.txt` |
-| glslang | KhronosGroup/glslang | `275822a6261ee689aadb1da5f09a0ec2f058685c` (`16.3.0`) | build-tool revision plus vendored license |
-| SPIRV-Tools | KhronosGroup/SPIRV-Tools | `0539c81f69a3daeb706fd3477dca61435b475156` (`vulkan-sdk-1.4.350.0`) | validator revision plus vendored license |
+| glslang | KhronosGroup/glslang | 15.2.0, as the library itself says; the commit is not known | `../glslang`: headers, `LICENSE.txt` and 64-bit release libraries for MSVC |
 
-The exact revisions live in `dependencies.lock.cmake`. Every regular file
-under the vendored component directories is authenticated by
-`dependency-files.sha256`; `verify_dependencies.cmake` rejects hash changes,
-missing files, and unexpected files in those directories. A dependency update
-must regenerate the manifest and validate all SPIR-V, reflection data, ABI
-tests, and the renderer parity corpus.
+The first three are held to their revisions by `dependencies.lock.cmake` and
+`dependency-files.sha256`. To check that nothing in them has changed:
 
-Volk is instantiated once with `VOLK_IMPLEMENTATION`; VMA is instantiated once
-with `VMA_IMPLEMENTATION`. No other translation unit may define either macro.
+    cmake -P thirdparty/vulkan/verify_dependencies.cmake
+
+glslang is part of the game, not of the build: the renderer writes its shaders as it
+goes, and they are translated to SPIR-V while the game runs and kept in `vulkan-cache`.
+Its libraries came ready made, from a build of ShaderGlass. Whoever has other needs of
+them (another compiler, a debug build, a known commit) can build glslang with
+`ENABLE_OPT=OFF` and put `glslang.lib` and `glslang-default-resource-limits.lib` in
+their place, with the headers that belong to them.
+
+Volk is compiled once, with `VOLK_IMPLEMENTATION`, and the allocator once, with
+`VMA_IMPLEMENTATION`; no other file may define either.

@@ -193,6 +193,16 @@ void StopRecording() {
 #undef GIVE
 }
 
+void LeaveThread(std::thread& thread) {
+    if (!thread.joinable()) return;
+    if (thread.get_id() != std::this_thread::get_id() && WaitForSingleObject(thread.native_handle(),3000) == WAIT_OBJECT_0) thread.join(); else thread.detach();
+}
+void LeaveRecording() {
+    if (!threaded) return;
+    { std::lock_guard<std::mutex> hold(lock); over = true; given.clear(); }
+    there.notify_one(); LeaveThread(recorder); threaded = false;
+}
+
 void InOrder(std::function<void()> work) {
     if (!threaded) { work(); return; }
     auto* const held = new std::function<void()>(std::move(work)); Put([held] { (*held)(); delete held; });

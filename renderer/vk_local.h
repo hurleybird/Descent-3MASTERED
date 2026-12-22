@@ -47,6 +47,7 @@
 #include <memory>
 #include <string>
 #include <map>
+#include <thread>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -131,6 +132,7 @@ struct Submission {
 };
 
 struct Features {
+    uint32_t mark = 0;                            // of all that the device was made with
     bool pipeline_libraries = false;   // a pipeline can be put together at once from parts made ahead
     bool provoking_vertex = false,depth_clip_control = false,wide_lines = false,line_modes = false,anisotropy = false;
     bool memory_budget = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
@@ -191,6 +193,10 @@ void AfterCurrent(std::function<void()> work);
 // The thread that calls the driver: see vk_record.cpp.
 void StartRecording();
 void StopRecording();
+void LeaveThread(std::thread& thread);           // at an exit in the middle of things: waits a little, then goes without it
+void LeaveRecording();
+void LeaveWork();
+void AnswerNothing();                             // from here on the renderer's calls do nothing
 void InOrder(std::function<void()> work);         // done there, once all that was recorded before it has been
 void SendRecording();                             // what was recorded so far need not wait for more
 void FinishRecording();                           // waits until all of it is done
@@ -345,6 +351,7 @@ struct Resource {                                 // one binding of a program
 struct Work { std::function<void()> run; std::atomic<bool> taken{false}; };
 enum Urgency { Soon,Next,Whenever,Urgencies };
 void InBackground(std::shared_ptr<Work> work,Urgency urgency);
+void FinishPressing();                            // waits for all of the first two kinds
 
 template<typename T> struct Later {
     std::shared_future<T> value; std::shared_ptr<Work> work;
