@@ -363,6 +363,8 @@ die:
 	return ret;
 }
 
+extern bool Renderer_recreating;  // renderer.cpp
+
 // Check for OpenGL support, and start er up
 int GL4Renderer::Setup(HDC glhdc)
 {
@@ -389,7 +391,7 @@ int GL4Renderer::Setup(HDC glhdc)
 				entitle("Vulkan");
 				return 1;
 			}
-			VK_Stop();
+			VK_Stop(false);
 			loaded_for_vulkan = true;
 			snprintf(why, sizeof(why), "its calls could not be loaded");
 		}
@@ -967,7 +969,7 @@ void GL4Renderer::Close()
 	}
 #if defined(D3_VULKAN)
 	else
-		VK_Stop();
+		VK_Stop(!Renderer_recreating);
 #endif
 #elif defined(__LINUX__)
 	// SDL_Quit() handles this for us.

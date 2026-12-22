@@ -197,6 +197,7 @@ void StopRecording();
 void LeaveThread(std::thread& thread);           // at an exit in the middle of things: waits a little, then goes without it
 void LeaveRecording();
 void LeaveWork();
+bool EndWork(unsigned milliseconds);              // whether what the other threads had begun was over by then
 void AnswerNothing();                             // from here on the renderer's calls do nothing
 void InOrder(std::function<void()> work);         // done there, once all that was recorded before it has been
 void SendRecording();                             // what was recorded so far need not wait for more
@@ -521,6 +522,7 @@ Framebuffer* WindowBuffer();                      // what name 0 stands for
 void FitWindowBuffer();
 void ReadImage(Image* image,VkImageAspectFlags aspect,uint32_t level,uint32_t layer,uint32_t layers,VkOffset3D at,VkExtent3D size,std::vector<uint8_t>& into);
 void InitDraw(); void CloseDraw(); void InitObjects(); void CloseObjects(); void ClosePrograms();
+void SweepPrograms();                            // ends those deleted whose pipelines are no longer being made
 void PreparePipelines(Program& program); void ForgetPipelines(Program& program); void ForgetPieces();
 void TidySets();
 // With -vulkan-passes <frame>: what each pass, copy and gathering of barriers of that frame took on the card, in the log.

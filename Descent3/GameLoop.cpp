@@ -1016,6 +1016,20 @@ static void EndAutomatedCaptureFrame()
 		!Automated_capture.exit_pending)
 	{
 		++Automated_capture.gameplay_frame;
+		// The window as the options page changes it: another size, then the whole screen, then as it was.
+		if (const int change_arg = FindArg("-capture-window-change")) {
+			static const int width = Game_window_res_width, height = Game_window_res_height; static const bool whole = Game_fullscreen;
+			const char* value = GetArg(change_arg + 1);
+			const int step = Automated_capture.gameplay_frame-(value ? atoi(value) : 0);
+			if (step == 0 || step == 25 || step == 50) {
+				Game_fullscreen = step == 25 || (step == 50 && whole);
+				Game_window_res_width = step ? width : 1000; Game_window_res_height = step ? height : 620;
+				ForceFullGameWindowOnNextGameMode();
+				SetScreenMode(GetScreenMode(), true);
+				AutomatedCaptureLog("window changed frame=%d size=%dx%d fullscreen=%d",Automated_capture.gameplay_frame,
+					Game_window_res_width,Game_window_res_height,Game_fullscreen ? 1 : 0);
+			}
+		}
 		if (!Automated_capture.reload_performed &&
 			Automated_capture.reload_path[0] &&
 			Automated_capture.gameplay_frame >= Automated_capture.reload_frame)

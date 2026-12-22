@@ -269,7 +269,8 @@ bool CreateDevice(HWND window,std::string& why) {
     dev.features.mark = 0; const auto mark = [](const void* data,size_t bytes) { for (const uint8_t* at = static_cast<const uint8_t*>(data); bytes--; ++at) dev.features.mark = (dev.features.mark^*at)*16777619u; };
     for (const char* name : names) mark(name,std::strlen(name));
     mark(&want.features,sizeof(want.features)); mark(&want12.samplerMirrorClampToEdge,sizeof(want12)-offsetof(VkPhysicalDeviceVulkan12Features,samplerMirrorClampToEdge)); mark(&want13.robustImageAccess,sizeof(want13)-offsetof(VkPhysicalDeviceVulkan13Features,robustImageAccess));
-    if (FindArg("-vulkan-driver-anew")) dev.features.mark ^= uint32_t(GetTickCount64())*2654435761u;   // as after a new driver: nothing it kept fits
+    static const uint32_t other = uint32_t(GetTickCount64())*2654435761u;
+    if (FindArg("-vulkan-driver-anew")) dev.features.mark ^= other;   // as after a new driver: nothing it kept fits
     const VkResult result = vkCreateDevice(dev.physical,&info,nullptr,&dev.device);
     if (result != VK_SUCCESS) { why = std::string("the Vulkan device ")+NameOf(result); return false; }
     volkLoadDevice(dev.device);
@@ -1003,14 +1004,22 @@ bool VK_Start(void* window,char* why,size_t why_bytes) {
     return true;
 }
 
-void VK_Stop() {
+void VK_Stop(bool for_good) {
     if (!running) return;
     running = false;
     if (dev.now && !dev.lost) Submit();
     FinishRecording();
     if (!dev.lost) vkDeviceWaitIdle(dev.device);
     dev.finished = dev.submitted; RunFinished();
-    SaveCaches();
+    // Begun anew at once, it asks for the same again: what is being made is waited for then, and kept.
+    if (for_good) SaveCaches();
+    const auto began = std::chrono::steady_clock::now(); const bool over = EndWork(for_good ? 300 : INFINITE);
+    if (!for_good) { Log("closed to be begun anew, after %.0f ms for the driver to end its work",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count()); SaveCaches(); }
+    if (!over) {   // the driver is at its long work: the system takes everything back when the game is gone
+        Log("left with the driver still making pipelines"); if (dev.validating) Log("validation errors %u",validation_errors);
+        LeaveRecording(); LeaveWork(); AnswerNothing(); dev.lost = true;
+        return;
+    }
     ClosePrograms(); CloseDraw(); CloseObjects(); CloseCaches();
     if (dev.validating) Log("validation errors %u",validation_errors);
     DestroyDevice();

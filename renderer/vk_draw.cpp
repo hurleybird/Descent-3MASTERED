@@ -471,7 +471,8 @@ void ForgetSets(uint64_t id) {
     dirty |= DirtyUniforms; TexturesMoved(); BuffersMoved();
 }
 void TidySets() {   // those not used for a thousand frames or so, when there are many
-    static uint64_t last = 0; if (CurrentSerial() < last+256 || held_sets.size() < 8192) return;
+    SweepPrograms(); static uint64_t last = 0; if (CurrentSerial() < last) last = 0;   // the device was begun anew
+    if (CurrentSerial() < last+256 || held_sets.size() < 8192) return;
     last = CurrentSerial();
     for (auto one = held_sets.begin(); one != held_sets.end();) if (one->second.used+1024 < last) { FreeSet(one->second); one = held_sets.erase(one); } else ++one;
     for (auto one = sets_naming.begin(); one != sets_naming.end();) if (!held_sets.count(one->second)) one = sets_naming.erase(one); else ++one;
@@ -525,6 +526,7 @@ static Image* StandIn(const Resource& resource) {
 
 // Finds the sets that name what the program's textures, images and buffers are now, and asks for the barriers they need. The
 // work is done again only when something they are made from has changed, or a new submission has begun.
+static SamplerState stand_ins[3];                                // for a texture whose own sampler will not do
 static std::vector<uint64_t> scratch_key; static std::vector<SetWrite> scratch_writes; static std::vector<uint32_t> scratch_bindings;
 
 static Texture* TextureAt(const Unit& unit,GLenum target) { return target == GL_TEXTURE_2D ? unit.tex_2d : target == GL_TEXTURE_2D_ARRAY ? unit.tex_array : target == GL_TEXTURE_3D ? unit.tex_3d : unit.tex_ms; }
@@ -578,7 +580,7 @@ static void FindTextures(Program& program,uint64_t live) {   // live: which reso
     if (StepTextures(program,live)) return;
     auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
     key.push_back(program.layouts.id<<2|SetTextures|Plain); const uint64_t serial = CurrentSerial();
-    static SamplerState plain,compares,nearest; compares.compare_mode = GL_COMPARE_REF_TO_TEXTURE; compares.min_filter = compares.mag_filter = nearest.min_filter = nearest.mag_filter = GL_NEAREST;
+    SamplerState& plain = stand_ins[0],&compares = stand_ins[1],&nearest = stand_ins[2]; compares.compare_mode = GL_COMPARE_REF_TO_TEXTURE; compares.min_filter = compares.mag_filter = nearest.min_filter = nearest.mag_filter = GL_NEAREST;
     for (const uint32_t r : members) {
         const Resource& resource = program.resources[r]; bindings.push_back(resource.binding); const bool lives = r >= 64 || (live>>r & 1u);
         Unit& unit = gl.units[resource.unit]; ViewRef view; VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1112,7 +1114,7 @@ void InitDraw() {
 void CloseDraw() {
     for (Image** image : {&nothing[0],&nothing[1],&nothing[2],&nothing_whole,&nothing_deep,&nothing_many}) ReleaseImage(*image);
     ReleaseBacking(zeros); ReleaseBacking(constants);
-    held_sets.clear(); sets_naming.clear(); ForgetNear();
+    held_sets.clear(); sets_naming.clear(); ForgetNear(); for (SamplerState& state : stand_ins) state = SamplerState();   // they hold what the device made
     AfterCurrent([] { for (const auto& one : set_pools) vkDestroyDescriptorPool(dev.device,one.pool,nullptr); set_pools.clear(); });
     target = Target(); clears = Clears(); bound = Bound(); pass_open = depth_read_only = false; current_program = nullptr; current_pipeline = VK_NULL_HANDLE; clear_program = 0;
 }

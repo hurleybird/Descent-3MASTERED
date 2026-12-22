@@ -12,7 +12,7 @@
 #if defined(D3_VULKAN)
 // Starts Vulkan on the window (an HWND) and returns true, or leaves nothing behind and says why not.
 bool VK_Start(void* window,char* why,size_t why_bytes);
-void VK_Stop();
+void VK_Stop(bool for_good);                      // for good: the game ends, and what the driver is still making is not waited for
 bool VK_Active();
 GLADapiproc VK_Load(const char* name);
 void VK_Present();

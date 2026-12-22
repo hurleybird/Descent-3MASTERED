@@ -150,6 +150,8 @@ static bool rend_PreferredStateRequiresFreshRenderer(const renderer_preferred_st
 		old_state.fullscreen != new_state.fullscreen;
 }
 
+bool Renderer_recreating = false;  // the renderer is closed to be opened again at once, and not because the game ends
+
 static int rend_RecreateRenderer(renderer_preferred_state* pref_state)
 {
 	if (!pref_state)
@@ -161,7 +163,9 @@ static int rend_RecreateRenderer(renderer_preferred_state* pref_state)
 	{
 		RenderThread_Stop();
 		rend_ReleaseRegisteredRendererResources();
+		Renderer_recreating = true;
 		renderer_inst->Close();
+		Renderer_recreating = false;
 		delete renderer_real;
 		renderer_real = nullptr;
 	}

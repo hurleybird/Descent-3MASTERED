@@ -193,7 +193,8 @@ void OpenCaches() {
     const unsigned count = std::max(2u,std::min(cores-1,12u));
     for (unsigned i = 0; i < count; ++i) workers.emplace_back(Worker,i < count/3 ? int(Next) : int(Whenever));
     cache_folder = "vulkan-cache"; CreateDirectoryA(cache_folder.c_str(),nullptr);
-    if (FindArg("-vulkan-cache-anew")) for (const char* name : {"/shaders.bin","/pipelines.bin","/driver.bin"}) DeleteFileA((cache_folder+name).c_str());
+    static bool first = true; const bool starts = first; first = false;   // and is not the device begun anew for another window
+    if (starts && FindArg("-vulkan-cache-anew")) for (const char* name : {"/shaders.bin","/pipelines.bin","/driver.bin"}) DeleteFileA((cache_folder+name).c_str());
     store_file = OpenStore(cache_folder+"/shaders.bin",StoreMagic,TranslationVersion,[](const Record& record,const std::vector<uint8_t>& data) {
         auto one = std::make_shared<Translated>(); one->code.resize(data.size()/4); std::memcpy(one->code.data(),data.data(),one->code.size()*4); one->ok = true;
         store[{record.a,record.b}] = one;
@@ -201,7 +202,7 @@ void OpenCaches() {
     size_t known = 0;
     pipelines_file = OpenStore(cache_folder+"/pipelines.bin",PipelinesMagic,TranslationVersion<<16|PipelineVersion,[&known](const Record& record,const std::vector<uint8_t>& data) { known += pipelines_known[record.a].insert(data).second; });
     std::vector<uint8_t> data;
-    if (FILE* file = FindArg("-vulkan-driver-anew") ? nullptr : std::fopen((cache_folder+"/driver.bin").c_str(),"rb")) {
+    if (FILE* file = starts && FindArg("-vulkan-driver-anew") ? nullptr : std::fopen((cache_folder+"/driver.bin").c_str(),"rb")) {
         std::fseek(file,0,SEEK_END); data.resize(size_t(std::max(0l,std::ftell(file)))); std::fseek(file,0,SEEK_SET);
         if (std::fread(data.data(),1,data.size(),file) != data.size()) data.clear();
         std::fclose(file);
@@ -237,16 +238,22 @@ void SaveCaches() {
     driver_cache_bytes = bytes;
 }
 
-void LeaveWork() {
+// What no one has begun is let be; what is being made cannot be called off, and is waited for only so long. Whether all of it is over.
+bool EndWork(unsigned milliseconds) {
     { std::lock_guard<std::mutex> hold(work_lock); work_over = true; for (auto& waiting : waiting_work) waiting.clear(); }
-    work_there.notify_all();
-    for (auto& worker : workers) LeaveThread(worker);
+    work_there.notify_all(); none_pressing.notify_all();
+    std::vector<HANDLE> threads; for (auto& worker : workers) if (worker.get_id() != std::this_thread::get_id()) threads.push_back(worker.native_handle());
+    if (threads.size() < workers.size()) return false;
+    return threads.empty() || WaitForMultipleObjects(DWORD(threads.size()),threads.data(),TRUE,milliseconds) == WAIT_OBJECT_0;
+}
+void LeaveWork() {
+    const bool over = EndWork(1000);
+    for (auto& worker : workers) if (over) worker.join(); else worker.detach();
     workers.clear();
 }
 
 void CloseCaches() {
-    { std::lock_guard<std::mutex> hold(work_lock); work_over = true; for (auto& waiting : waiting_work) waiting.clear(); }
-    work_there.notify_all();
+    EndWork(INFINITE);
     for (auto& worker : workers) worker.join();
     workers.clear();
     if (driver_cache) vkDestroyPipelineCache(dev.device,driver_cache,nullptr);
@@ -695,8 +702,28 @@ void DestroyProgram(Program& program) {
     program.shaders.clear();
 }
 
+// A program deleted while other threads are still at its pipelines is set aside until they are done: they cannot be called off, and a
+// level's change or the game's end need not wait for what no one will draw with.
+static std::vector<std::unique_ptr<Program>> leaving;
+static bool Unbusy(Program& program) {
+    bool over = true;
+    for (auto* some : {&program.pipelines,&program.pieces}) for (auto one = some->begin(); one != some->end();)
+        if (one->second.ready()) ++one; else if (one->second.drop()) one = some->erase(one); else { over = false; ++one; }
+    return over;
+}
+void SweepPrograms() {
+    for (size_t i = 0; i < leaving.size();) if (Unbusy(*leaving[i])) { DestroyProgram(*leaving[i]); leaving.erase(leaving.begin()+ptrdiff_t(i)); } else ++i;
+}
+static void Retire(GLuint name) {
+    if (programs.get(name)->pending) FinishLink(*programs.get(name));
+    leaving.push_back(std::move(programs.held[name])); programs.free.push_back(name);
+    SweepPrograms();
+}
+
 void ClosePrograms() {
     for (auto& program : programs.held) if (program) DestroyProgram(*program);
+    for (auto& program : leaving) DestroyProgram(*program);
+    leaving.clear();
     programs = Names<Program>(); shaders = Names<Shader>(); ForgetPieces();
     for (const auto& one : layouts_made) { for (VkDescriptorSetLayout set : one.second.sets) vkDestroyDescriptorSetLayout(dev.device,set,nullptr); vkDestroyPipelineLayout(dev.device,one.second.pipeline,nullptr); }
     layouts_made.clear();
@@ -736,7 +763,7 @@ static void GLAD_API_PTR Link(GLuint name) { if (Program* program = programs.get
 static void GLAD_API_PTR DeleteProgram(GLuint name) {
     Program* program = programs.get(name); if (!program) return;
     if (gl.program == program) { program->doomed = true; return; }
-    DestroyProgram(*program); programs.drop(name);
+    Retire(name);
 }
 static void GLAD_API_PTR GetProgramiv(GLuint name,GLenum what,GLint* value) {
     Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return; }
@@ -750,7 +777,7 @@ static void GLAD_API_PTR UseProgram(GLuint name) {
     if (program == gl.program) return;
     if (program) FinishLink(*program);
     Program* const before = gl.program; gl.program = program; dirty |= DirtyPipeline|DirtyUniforms|DirtyVertex;
-    if (before && before->doomed) { DestroyProgram(*before); programs.drop(before->name); }
+    if (before && before->doomed) Retire(before->name);
 }
 static GLint GLAD_API_PTR GetUniformLocation(GLuint name,const GLchar* called) {
     Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return -1; }
