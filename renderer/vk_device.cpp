@@ -115,7 +115,7 @@ static bool CreateInstance(std::string& why) {
     std::vector<VkExtensionProperties> extensions(count); vkEnumerateInstanceExtensionProperties(nullptr,&count,extensions.data());
     std::vector<const char*> names = {VK_KHR_SURFACE_EXTENSION_NAME,VK_KHR_WIN32_SURFACE_EXTENSION_NAME},layers;
     for (const char* name : names) if (!Has(extensions,name)) { why = std::string(name)+" is missing"; return false; }
-    dev.validating = FindArg("-vulkan-validate") != 0;
+    dev.validating = FindArg("-vulkan-validate") || FindArg("-vulkan-validate-sync");
     std::vector<VkValidationFeatureEnableEXT> checks;
     VkValidationFeaturesEXT validation = {VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
     if (dev.validating) {
@@ -212,7 +212,7 @@ bool CreateDevice(HWND window,std::string& why) {
         {&VkPhysicalDeviceFeatures::samplerAnisotropy,false,"samplerAnisotropy"},{&VkPhysicalDeviceFeatures::wideLines,false,"wideLines"},{&VkPhysicalDeviceFeatures::largePoints,false,"largePoints"},
         {&VkPhysicalDeviceFeatures::occlusionQueryPrecise,false,"occlusionQueryPrecise"},{&VkPhysicalDeviceFeatures::shaderImageGatherExtended,false,"shaderImageGatherExtended"},
         {&VkPhysicalDeviceFeatures::shaderStorageImageExtendedFormats,false,"shaderStorageImageExtendedFormats"},{&VkPhysicalDeviceFeatures::shaderCullDistance,false,"shaderCullDistance"},
-        {&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat,false,"shaderStorageImageWriteWithoutFormat"},{&VkPhysicalDeviceFeatures::shaderInt16,false,"shaderInt16"}};
+        {&VkPhysicalDeviceFeatures::shaderStorageImageWriteWithoutFormat,false,"shaderStorageImageWriteWithoutFormat"},{&VkPhysicalDeviceFeatures::shaderInt16,false,"shaderInt16"},{&VkPhysicalDeviceFeatures::pipelineStatisticsQuery,false,"pipelineStatisticsQuery"}};
     for (const auto& need : needs) {
         if (need.must && !(have.features.*need.which)) { why = std::string("the card has no ")+need.name; return false; }
         want.features.*need.which = have.features.*need.which;
@@ -377,6 +377,7 @@ static std::vector<VkImageMemoryBarrier2> image_barriers;
 static VkMemoryBarrier2 memory_barrier; static bool memory_waiting = false;
 
 struct Stamped { std::string label; };
+static VkQueryPool pass_pool = VK_NULL_HANDLE; static int stamped_passes = 0;
 static std::vector<Stamped> stamps; static VkQueryPool stamp_pool = VK_NULL_HANDLE; static uint64_t stamp_serial = 0;
 bool Stamping() {
     static const int frame = FindArg("-vulkan-passes") ? atoi(GameArgs[FindArg("-vulkan-passes")+1]) : -1;
@@ -392,11 +393,26 @@ void Stamp(const char* format,...) {   // names what was recorded since the last
     char text[512]; va_list list; va_start(list,format); std::vsnprintf(text,sizeof(text),format,list); va_end(list);
     vkCmdWriteTimestamp2(dev.now->main,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,stamp_pool,uint32_t(stamps.size())); stamps.push_back({text}); stamp_serial = CurrentSerial();
 }
+void StampPass(bool begins) {   // counts what a pass has shaded
+    if (!Stamping() || stamped_passes >= 512) return;
+    if (!pass_pool) {
+        VkQueryPoolCreateInfo info = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO}; info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS; info.queryCount = 512;
+        info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT|VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+        if (vkCreateQueryPool(dev.device,&info,nullptr,&pass_pool) != VK_SUCCESS) return;
+        vkResetQueryPool(dev.device,pass_pool,0,512);
+    }
+    if (begins) vkCmdBeginQuery(dev.now->main,pass_pool,uint32_t(stamped_passes),0); else vkCmdEndQuery(dev.now->main,pass_pool,uint32_t(stamped_passes++));
+}
 static void TellStamps() {
     if (stamps.empty() || Stamping()) return;
     WaitFor(stamp_serial); std::vector<uint64_t> times(stamps.size());
     vkGetQueryPoolResults(dev.device,stamp_pool,0,uint32_t(times.size()),times.size()*8,times.data(),8,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
-    for (size_t i = 1; i < stamps.size(); ++i) Log("pass %4u %8.3f ms  %s",unsigned(i),double(times[i]-times[i-1])*dev.properties.limits.timestampPeriod*1e-6,stamps[i].label.c_str());
+    std::vector<uint64_t> shaded(size_t(stamped_passes)*2+2);
+    if (stamped_passes) vkGetQueryPoolResults(dev.device,pass_pool,0,uint32_t(stamped_passes),shaded.size()*8,shaded.data(),16,VK_QUERY_RESULT_64_BIT|VK_QUERY_RESULT_WAIT_BIT);
+    for (size_t i = 1,pass = 0; i < stamps.size(); ++i) {
+        std::string more; if (!stamps[i].label.compare(0,4,"PASS") && pass < size_t(stamped_passes)) { more = " triangles "+std::to_string(shaded[pass*2])+" pixels shaded "+std::to_string(shaded[pass*2+1]); ++pass; }
+        Log("pass %4u %8.3f ms  %s%s",unsigned(i),double(times[i]-times[i-1])*dev.properties.limits.timestampPeriod*1e-6,stamps[i].label.c_str(),more.c_str());
+    }
     stamps.clear();
 }
 
@@ -549,7 +565,7 @@ static Backing* Take(Store store,VkDeviceSize size) {
     auto& ready = shelves[store][shelf];
     if (!ready.empty()) {
         Backing* const backing = ready.back(); ready.pop_back(); shelved_bytes -= backing->size;
-        backing->written_by_card = false;
+        backing->written_by_card = false; backing->stored = backing->looked = 0;
         return backing;
     }
     Backing* backing = new Backing;
@@ -738,6 +754,20 @@ void UseStorage(Image* image,VkPipelineStageFlags2 stages,bool written) {
     image->stored = written ? ordered : 0;
 }
 
+// The same for buffers. A memory barrier the renderer asks for is made only when something that was written before it is about to be
+// used: until then whatever does not touch that goes on beside the writing.
+static uint64_t settled = 0; static VkPipelineStageFlags2 storing_stages = 0;
+bool WritesUnsettled() { return storing_stages != 0; }
+void UseBuffer(Backing* backing,VkPipelineStageFlags2 stages,bool written) {
+    const auto open = [](uint64_t when) { return when && when < ordered && when >= settled; };
+    if (open(backing->stored) || (written && open(backing->looked))) {
+        constexpr VkPipelineStageFlags2 shaders = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        MemoryBarrierNow(open(backing->stored) ? storing_stages : shaders,VK_ACCESS_2_SHADER_WRITE_BIT,shaders,VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT);
+        settled = ordered; storing_stages = 0;
+    }
+    if (written) { backing->stored = ordered; storing_stages |= stages; } else backing->looked = ordered;
+}
+
 void MemoryBarrierNow(VkPipelineStageFlags2 from,VkAccessFlags2 from_access,VkPipelineStageFlags2 to,VkAccessFlags2 to_access) {
     if (!memory_waiting) { memory_barrier = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2}; memory_waiting = true; }
     memory_barrier.srcStageMask |= from; memory_barrier.srcAccessMask |= from_access; memory_barrier.dstStageMask |= to; memory_barrier.dstAccessMask |= to_access;
@@ -857,6 +887,7 @@ void DestroyDevice() {
         dev.submissions.clear(); dev.now = nullptr;
         image_barriers.clear(); memory_waiting = false; stamps.clear();
         if (stamp_pool) { vkDestroyQueryPool(dev.device,stamp_pool,nullptr); stamp_pool = VK_NULL_HANDLE; }
+        if (pass_pool) { vkDestroyQueryPool(dev.device,pass_pool,nullptr); pass_pool = VK_NULL_HANDLE; }
         ReleaseBacking(ring); ReleaseBacking(staging); ring_at = staging_at = 0;
         ShelveRetired();
         for (auto& store : shelves) for (auto& shelf : store) { for (Backing* backing : shelf) DestroyBacking(backing); shelf.clear(); }

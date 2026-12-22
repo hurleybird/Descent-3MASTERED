@@ -81,6 +81,7 @@ struct Backing {
     uint64_t used = 0;            // the last submission that names it
     uint64_t used_in_main = 0;    // the last submission whose drawing, not only its uploads, names it
     bool written_by_card = false;
+    uint64_t stored = 0,looked = 0;   // how many memory barriers had been asked for when shaders last wrote it, and last read it
     int shelf = 0;
     struct View { VkFormat format; VkDeviceSize offset,range; VkBufferView view; uint64_t id; };
     std::vector<View> views;
@@ -208,6 +209,8 @@ void Use(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccess
 bool ReadyFor(const Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages);
 void UseTarget(Image* image,VkImageLayout layout,VkPipelineStageFlags2 stages,VkAccessFlags2 access,int level,int layer);
 void UseStorage(Image* image,VkPipelineStageFlags2 stages,bool written);
+void UseBuffer(Backing* backing,VkPipelineStageFlags2 stages,bool written);
+bool WritesUnsettled();
 extern uint64_t ordered;                          // how many memory barriers the renderer has asked for
 void FlushBarriers();                             // records the gathered barriers into Main
 void MemoryBarrierNow(VkPipelineStageFlags2 from,VkAccessFlags2 from_access,VkPipelineStageFlags2 to,VkAccessFlags2 to_access);
@@ -469,7 +472,7 @@ void InitDraw(); void CloseDraw(); void InitObjects(); void CloseObjects(); void
 void PreparePipelines(Program& program); void ForgetPipelines(Program& program);
 void TidySets();
 // With -vulkan-passes <frame>: what each pass, copy and gathering of barriers of that frame took on the card, in the log.
-bool Stamping(); void Stamp(const char* format,...);
+bool Stamping(); void Stamp(const char* format,...); void StampPass(bool begins);
 VkCompareOp CompareOf(GLenum func);
 void CompileText(GLenum type,const std::string& source,bool points,std::vector<uint32_t>& code,std::string& log);
 // What is kept on disk of the pipelines a program was drawn with, so that the next run can make them before they are needed.

@@ -54,6 +54,7 @@ bool InPass() { return pass_open; }
 void EndPass() {
     if (!pass_open) return;
     EndQueriesInPass();
+    if (Stamping()) StampPass(false);
     vkCmdEndRendering(MainInPass());
     pass_open = false;
     if (Stamping()) {
@@ -93,7 +94,7 @@ static void OpenPass() {
     info.colorAttachmentCount = target.count; info.pColorAttachments = colors;
     if (target.depth) { info.pDepthAttachment = &depth; if (target.depth->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) info.pStencilAttachment = &stencil; }
     vkCmdBeginRendering(MainInPass(),&info);
-    pass_open = true; ++counts.passes; clears = Clears(); pass_draws = counts.draws;
+    pass_open = true; ++counts.passes; clears = Clears(); pass_draws = counts.draws; if (Stamping()) StampPass(true);
     BeginQueriesInPass();
 }
 
@@ -528,7 +529,7 @@ static void FindBuffers(Program& program) {
             const VkDeviceSize texel = as == VK_FORMAT_R32G32B32_SFLOAT ? 12 : FormatOf(as) ? FormatOf(as)->bytes : 16;
             // All of the memory, whatever part of it holds something now: the view serves again when the length has changed.
             const VkDeviceSize range = std::min<VkDeviceSize>(backing->size/texel,dev.properties.limits.maxTexelBufferElements)*texel;
-            TouchBacking(backing,true);
+            TouchBacking(backing,true); UseBuffer(backing,resource.waits,false);
             write.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; write.view = TexelView(backing,as,0,range,id);
             key.push_back(id);
         } else if (resource.kind == Kind::Image) {
@@ -543,7 +544,7 @@ static void FindBuffers(Program& program) {
             const bool storage = resource.kind == Kind::Storage;
             Range& range = storage ? gl.storage[resource.unit < int(MaxStorageBindings) ? resource.unit : 0] : gl.uniforms[resource.unit];
             range.in_sets = true; if (range.buffer) range.buffer->read_as |= Buffer::InSets;
-            Backing* const backing = range.buffer ? BackingOf(*range.buffer) : zeros; TouchBacking(backing,true); if (storage && resource.written) backing->written_by_card = true;
+            Backing* const backing = range.buffer ? BackingOf(*range.buffer) : zeros; TouchBacking(backing,true); UseBuffer(backing,resource.waits,storage && resource.written); if (storage && resource.written) backing->written_by_card = true;
             const VkDeviceSize size = !range.buffer ? zeros->size : range.size ? VkDeviceSize(range.size) : VkDeviceSize(std::max<GLsizeiptr>(range.buffer->size-range.offset,16));
             write.type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.buffer = {backing->buffer,VkDeviceSize(range.offset),(size+3)/4*4};
             key.push_back(backing->id); key.push_back((uint64_t(range.offset)<<32^uint64_t(size))|Plain);
@@ -763,8 +764,8 @@ static void GLAD_API_PTR MemoryBarrierBits(GLbitfield bits) {
     ++ordered;
     // What reads by way of an image's layout waits for it there; this is for buffers.
     const GLbitfield shaders = GL_SHADER_STORAGE_BARRIER_BIT|GL_TEXTURE_FETCH_BARRIER_BIT|GL_UNIFORM_BARRIER_BIT|GL_SHADER_IMAGE_ACCESS_BARRIER_BIT; const bool only = !(bits & ~shaders);
-    MemoryBarrierNow(ReadingStages,VK_ACCESS_2_SHADER_WRITE_BIT,only ? ReadingStages : VkPipelineStageFlags2(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT),
-        only ? VK_ACCESS_2_SHADER_READ_BIT|VK_ACCESS_2_SHADER_WRITE_BIT|VK_ACCESS_2_UNIFORM_READ_BIT : VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
+    if (only) { if (WritesUnsettled()) BuffersMoved(); return; }   // made by what first uses something written before it
+    MemoryBarrierNow(ReadingStages,VK_ACCESS_2_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT|VK_ACCESS_2_MEMORY_WRITE_BIT);
 }
 static void GLAD_API_PTR TextureBarrier() {}   // what it promises is kept by the layouts
 
