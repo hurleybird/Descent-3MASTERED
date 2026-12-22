@@ -198,10 +198,12 @@ bool CreateDevice(HWND window,std::string& why) {
     void* tail = nullptr;
     const auto chain = [&tail](auto& one) { one.pNext = tail; tail = &one; };
     const bool has_provoking = Has(extensions,VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME),has_clip = Has(extensions,VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME),
-        has_lines = Has(extensions,VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+        has_lines = Has(extensions,VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME),has_libraries = Has(extensions,VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) && Has(extensions,VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT libraries = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     if (has_provoking) chain(provoking);
     if (has_clip) chain(clip);
     if (has_lines) chain(lines);
+    if (has_libraries) chain(libraries);
     chain(have12); chain(have13); have.pNext = tail;
     vkGetPhysicalDeviceFeatures2(dev.physical,&have);
 
@@ -237,6 +239,9 @@ bool CreateDevice(HWND window,std::string& why) {
         const VkBool32 bresenham = lines.bresenhamLines; void* const next = lines.pNext;
         lines = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT}; lines.bresenhamLines = bresenham; lines.pNext = next;
         names.push_back(VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME); chain(lines); dev.features.bresenham = true;
+    }
+    if (has_libraries && libraries.graphicsPipelineLibrary && !FindArg("-vulkan-no-libraries")) {
+        names.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME); names.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME); chain(libraries); dev.features.pipeline_libraries = true;
     }
     if (Has(extensions,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { names.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); dev.features.memory_budget = true; }
     if (FindArg("-vulkan-shader-info") && Has(extensions,VK_AMD_SHADER_INFO_EXTENSION_NAME)) names.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);

@@ -45,24 +45,25 @@ Names<Shader> shaders;
 // ---- other threads -----------------------------------------------------------------------------------------------------
 
 static std::vector<std::thread> workers;
-static std::deque<std::function<void()>> waiting_work;
+static std::deque<std::shared_ptr<Work>> waiting_work[Urgencies];
 static std::mutex work_lock; static std::condition_variable work_there; static bool work_over = false;
 
 static void Worker() {
     SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
-        std::function<void()> work;
+        std::shared_ptr<Work> work;
         {
             std::unique_lock<std::mutex> hold(work_lock);
-            work_there.wait(hold,[] { return work_over || !waiting_work.empty(); });
-            if (waiting_work.empty()) return;
-            work = std::move(waiting_work.front()); waiting_work.pop_front();
+            const auto first = [] { int u = 0; while (u < Urgencies && waiting_work[u].empty()) ++u; return u; };
+            work_there.wait(hold,[&first] { return work_over || first() < Urgencies; });
+            if (work_over) return;
+            auto& from = waiting_work[first()]; work = std::move(from.front()); from.pop_front();
         }
-        work();
+        if (!work->taken.exchange(true)) { work->run(); work->run = nullptr; }
     }
 }
-void InBackground(std::function<void()> work) {
-    { std::lock_guard<std::mutex> hold(work_lock); waiting_work.push_back(std::move(work)); }
+void InBackground(std::shared_ptr<Work> work,Urgency urgency) {
+    { std::lock_guard<std::mutex> hold(work_lock); waiting_work[urgency].push_back(std::move(work)); }
     work_there.notify_one();
 }
 
@@ -115,6 +116,8 @@ void CompileText(GLenum type,const std::string& source,bool points,std::vector<u
     glslang::TProgram program; program.addShader(&shader);
     if (!program.link(messages) || !program.mapIO()) { log = std::string(program.getInfoLog())+shader.getInfoLog(); return; }
     glslang::GlslangToSpv(*program.getIntermediate(stage),code);
+    // Asked to begin anew: marked, in the word that names what wrote the code, so that the driver's own store does not know it either.
+    static const uint32_t mark = FindArg("-vulkan-cache-anew") ? uint32_t(GetTickCount64()) : 0; if (mark && code.size() > 2) code[2] = mark;
 }
 
 // ---- the store of translated shaders -----------------------------------------------------------------------------------
@@ -134,7 +137,7 @@ static Key KeyOf(GLenum type,const std::string& source,bool points) {
 struct Translated { std::vector<uint32_t> code; std::string log; bool ok = false; };
 static std::mutex store_lock;
 static std::map<Key,std::shared_ptr<Translated>> store;               // from the disk, and made since
-static std::map<Key,std::shared_future<std::shared_ptr<Translated>>> under_way;
+static std::map<Key,Later<std::shared_ptr<Translated>>> under_way;
 static std::map<uint64_t,std::set<std::vector<uint8_t>>> pipelines_known;
 static std::vector<std::pair<uint64_t,std::vector<uint8_t>>> pipelines_new;
 static FILE* store_file = nullptr,*pipelines_file = nullptr;
@@ -219,7 +222,7 @@ void SaveCaches() {
 }
 
 void CloseCaches() {
-    { std::lock_guard<std::mutex> hold(work_lock); work_over = true; waiting_work.clear(); }
+    { std::lock_guard<std::mutex> hold(work_lock); work_over = true; for (auto& waiting : waiting_work) waiting.clear(); }
     work_there.notify_all();
     for (auto& worker : workers) worker.join();
     workers.clear();
@@ -250,23 +253,19 @@ static std::shared_ptr<Translated> TranslateHere(GLenum type,const std::string& 
     return one;
 }
 
-static std::shared_future<std::shared_ptr<Translated>> Translate(GLenum type,const std::string& source,bool points) {
+static Later<std::shared_ptr<Translated>> Translate(GLenum type,const std::string& source,bool points) {
     const Key key = KeyOf(type,source,points);
     std::lock_guard<std::mutex> hold(store_lock);
     const auto known = store.find(key);
-    if (known != store.end()) { std::promise<std::shared_ptr<Translated>> ready; ready.set_value(known->second); return ready.get_future().share(); }
+    if (known != store.end()) return Later<std::shared_ptr<Translated>>::of(known->second);
     const auto going = under_way.find(key);
     if (going != under_way.end()) return going->second;
-    auto promise = std::make_shared<std::promise<std::shared_ptr<Translated>>>();
-    const auto future = promise->get_future().share();
-    under_way[key] = future;
-    InBackground([type,source,points,key,promise] {
+    return under_way[key] = Later<std::shared_ptr<Translated>>::start(Soon,[type,source,points,key] {
         auto one = std::make_shared<Translated>();
         CompileText(type,source,points,one->code,one->log); one->ok = !one->code.empty();
         if (one->ok) { std::lock_guard<std::mutex> hold(store_lock); store[key] = one; Append(store_file,key.a,key.b,one->code.data(),one->code.size()*4); }
-        promise->set_value(one);
+        return one;
     });
-    return future;
 }
 
 // ---- reading a translated shader ---------------------------------------------------------------------------------------
@@ -551,7 +550,7 @@ void MakeVariant(const Program& program,Variant& variant) {
     variant.live = live; variant.module = ModuleOf(code);
 }
 
-struct Pending { std::shared_future<std::shared_ptr<Translated>> parts[2]; std::string sources[2]; int count = 0; };
+struct Pending { Later<std::shared_ptr<Translated>> parts[2]; std::string sources[2]; int count = 0; };
 
 void ShaderSource(Shader& shader) { shader.compiled = true; shader.ok = true; shader.log.clear(); Translate(shader.type,shader.source,false); }
 
@@ -648,7 +647,7 @@ void DestroyProgram(Program& program) {
 
 void ClosePrograms() {
     for (auto& program : programs.held) if (program) DestroyProgram(*program);
-    programs = Names<Program>(); shaders = Names<Shader>();
+    programs = Names<Program>(); shaders = Names<Shader>(); ForgetPieces();
     for (const auto& one : layouts_made) { for (VkDescriptorSetLayout set : one.second.sets) vkDestroyDescriptorSetLayout(dev.device,set,nullptr); vkDestroyPipelineLayout(dev.device,one.second.pipeline,nullptr); }
     layouts_made.clear();
 }

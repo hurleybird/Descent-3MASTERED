@@ -244,7 +244,10 @@ static void TellShader(VkPipeline pipeline,GLuint program,int samples) {   // -v
     }
 }
 
-static VkPipeline MakePipeline(const PipelineParts& given,const PipelineKey& key) {
+enum Piece { Whole,VertexInput,BeforeRaster,Shading,Output };   // a pipeline, or one of the four parts it can be put together from
+constexpr VkGraphicsPipelineLibraryFlagsEXT PieceFlags[] = {0,VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT,VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT};
+
+static VkPipeline MakePipeline(const PipelineParts& given,const PipelineKey& key,Piece piece = Whole) {
     VkPipeline pipeline = VK_NULL_HANDLE; PipelineParts parts = given;
     if (parts.variant) {
         std::call_once(parts.variant->once,[&parts] { MakeVariant(*parts.whole,*parts.variant); });
@@ -296,9 +299,18 @@ static VkPipeline MakePipeline(const PipelineParts& given,const PipelineKey& key
     rendering.depthAttachmentFormat = VkFormat(key.depth_format); rendering.stencilAttachmentFormat = VkFormat(key.stencil_format);
     VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; info.pNext = &rendering; info.stageCount = 2; info.pStages = stages; info.layout = parts.layout;
     info.pVertexInputState = &vertex; info.pInputAssemblyState = &assembly; info.pViewportState = &viewport; info.pRasterizationState = &raster; info.pMultisampleState = &samples; info.pDepthStencilState = &depth; info.pColorBlendState = &blend; info.pDynamicState = &dynamic;
+    VkGraphicsPipelineLibraryCreateInfoEXT library = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
+    if (piece != Whole) {
+        library.flags = PieceFlags[piece]; library.pNext = info.pNext; info.pNext = &library; info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        info.stageCount = piece == BeforeRaster || piece == Shading ? 1 : 0; info.pStages = piece == Shading ? stages+1 : stages; if (!info.stageCount) info.layout = VK_NULL_HANDLE;
+        if (piece != VertexInput) { info.pVertexInputState = nullptr; info.pInputAssemblyState = nullptr; }
+        if (piece != BeforeRaster) { info.pViewportState = nullptr; info.pRasterizationState = nullptr; }
+        if (piece != Shading) info.pDepthStencilState = nullptr;
+        if (piece != Output) { info.pColorBlendState = nullptr; if (piece != Shading || !key.sample_shading) info.pMultisampleState = nullptr; }
+    }
     const VkResult result = vkCreateGraphicsPipelines(dev.device,DriverCache(),1,&info,nullptr,&pipeline);
     if (result < 0) { Log("ERROR a pipeline could not be made (%d)",int(result)); return VK_NULL_HANDLE; }
-    if (vkGetShaderInfoAMD) TellShader(pipeline,parts.program,key.samples);
+    if (vkGetShaderInfoAMD && piece == Whole) TellShader(pipeline,parts.program,key.samples);
     return pipeline;
 }
 
@@ -309,11 +321,46 @@ static uint64_t HashOf(const void* data,size_t bytes) {
     return hash;
 }
 
-static std::shared_future<VkPipeline> StartPipeline(const PipelineParts& parts,const PipelineKey& key) {
-    auto promise = std::make_shared<std::promise<VkPipeline>>();
-    InBackground([promise,parts,key] { promise->set_value(MakePipeline(parts,key)); });
-    return promise->get_future().share();
+static Later<VkPipeline> StartPipeline(const PipelineParts& parts,const PipelineKey& key,Piece piece = Whole) {
+    return Later<VkPipeline>::start(piece != Whole || parts.compute ? Next : Whenever,[parts,key,piece] { return MakePipeline(parts,key,piece); });
 }
+// What of a pipeline's state one of its parts hangs on.
+static PipelineKey PieceOf(const PipelineKey& key,Piece piece) {
+    PipelineKey part; std::memset(&part,0,sizeof(part));
+    if (piece == VertexInput) {
+        part.kind = key.kind; part.attribute_count = key.attribute_count; part.binding_count = key.binding_count;
+        std::memcpy(part.attributes,key.attributes,sizeof(part.attributes)); std::memcpy(part.strides,key.strides,sizeof(part.strides));
+    } else if (piece == BeforeRaster) {
+        part.kind = key.kind == 1 ? 1 : 2; part.lines_only = key.lines_only; part.clip = key.clip; if (part.kind == 1 || part.lines_only) part.samples = key.samples;
+    } else if (piece == Shading) { if (key.sample_shading) { part.sample_shading = key.sample_shading; part.samples = key.samples; } }
+    else {
+        std::memcpy(part.formats,key.formats,sizeof(part.formats)); part.depth_format = key.depth_format; part.stencil_format = key.stencil_format;
+        part.samples = key.samples; part.sample_shading = key.sample_shading; part.color_count = key.color_count; std::memcpy(part.blends,key.blends,sizeof(part.blends));
+    }
+    return part;
+}
+static uint64_t PieceHash(const PipelineKey& part,Piece piece) { return HashOf(&part,sizeof(part))*31+uint64_t(piece); }
+static std::unordered_map<uint64_t,VkPipeline> plain_pieces;    // those without a shader, which every program shares
+void ForgetPieces() { for (const auto& one : plain_pieces) vkDestroyPipeline(dev.device,one.second,nullptr); plain_pieces.clear(); }
+
+// A pipeline to draw with now, put together from its parts: those with the shaders were made as the program was linked. The card
+// draws a little slower with it than with one made whole, which takes its place when another thread has made that.
+static VkPipeline Stopgap(Program& program,const PipelineKey& key,uint64_t hash) {
+    const auto known = program.stopgaps.find(hash); if (known != program.stopgaps.end()) return known->second;
+    const PipelineParts parts = {program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr};
+    VkPipeline libraries[4];
+    for (Piece piece : {VertexInput,BeforeRaster,Shading,Output}) {
+        const PipelineKey part = PieceOf(key,piece); const uint64_t at = PieceHash(part,piece); VkPipeline& made = libraries[int(piece)-1];
+        if (piece == VertexInput || piece == Output) { VkPipeline& held = plain_pieces[at]; if (!held) held = MakePipeline(parts,part,piece); made = held; }
+        else { auto& held = program.pieces[at]; if (!held.valid()) held = StartPipeline(parts,part,piece); made = held.get(); }
+        if (!made) return VK_NULL_HANDLE;
+    }
+    VkPipelineLibraryCreateInfoKHR from = {VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR}; from.libraryCount = 4; from.pLibraries = libraries;
+    VkGraphicsPipelineCreateInfo info = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO}; info.pNext = &from; info.layout = parts.layout;
+    VkPipeline pipeline = VK_NULL_HANDLE; if (vkCreateGraphicsPipelines(dev.device,VK_NULL_HANDLE,1,&info,nullptr,&pipeline) < 0) { Log("ERROR a pipeline could not be put together"); pipeline = VK_NULL_HANDLE; }
+    return program.stopgaps[hash] = pipeline;
+}
+
 // The pipelines this program was drawn with on earlier runs are made now, by other threads, before anything asks for them.
 void PreparePipelines(Program& program) {
     if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name,nullptr,nullptr},PipelineKey{}); return; }
@@ -323,10 +370,17 @@ void PreparePipelines(Program& program) {
         if (key.kind == 0 || (key.fixed && program.fragment_source.empty())) continue;
         program.pipelines[HashOf(&key,sizeof(key))] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,&program,key.fixed ? VariantFor(program,key.fixed) : nullptr},key);
     }
+    if (dev.features.pipeline_libraries) for (int clip = 0; clip <= int(program.clips); ++clip) for (Piece piece : {BeforeRaster,Shading}) {
+        PipelineKey key; std::memset(&key,0,sizeof(key)); key.kind = 2; key.clip = uint8_t(clip); key = PieceOf(key,piece); auto& held = program.pieces[PieceHash(key,piece)];
+        if (!held.valid()) held = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key,piece);
+    }
 }
 void ForgetPipelines(Program& program) {
-    for (auto& one : program.pipelines) if (const VkPipeline pipeline = one.second.get()) AfterCurrent([pipeline] { vkDestroyPipeline(dev.device,pipeline,nullptr); });
+    for (auto& one : program.pipelines) if (one.second.drop()) {} else if (const VkPipeline pipeline = one.second.get()) AfterCurrent([pipeline] { vkDestroyPipeline(dev.device,pipeline,nullptr); });
     program.pipelines.clear();
+    for (auto& one : program.pieces) if (one.second.drop()) {} else if (const VkPipeline pipeline = one.second.get()) vkDestroyPipeline(dev.device,pipeline,nullptr);
+    for (auto& one : program.stopgaps) if (const VkPipeline pipeline = one.second) AfterCurrent([pipeline] { vkDestroyPipeline(dev.device,pipeline,nullptr); });
+    program.pieces.clear(); program.stopgaps.clear();
 }
 
 static double Milliseconds() { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -340,20 +394,30 @@ static VkPipeline PipelineOf(Program& program,PipelineKey key) {
         if (known == program.pipelines.end()) {
             program.pipelines[hash] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,&program,variant},key); ++counts.pipelines;
             RememberPipeline(program.hash,&key,sizeof(key)); current_waits = true;
-        } else if (known->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) current_waits = true;
+        } else if (!known->second.ready()) current_waits = true;
         else if (const VkPipeline pipeline = known->second.get()) { current_live = variant->live; return pipeline; }
         key.fixed = 0;
     }
     const uint64_t hash = HashOf(&key,sizeof(key));
-    const auto known = program.pipelines.find(hash);
+    const auto known = program.pipelines.find(hash); const bool pieces = dev.features.pipeline_libraries && key.kind != 0;
+    if (pieces && (known == program.pipelines.end() || !known->second.ready())) {
+        const double from = Milliseconds();
+        if (known == program.pipelines.end()) {
+            program.pipelines[hash] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key); ++counts.pipelines;
+            RememberPipeline(program.hash,&key,sizeof(key));
+        }
+        const VkPipeline pipeline = Stopgap(program,key,hash); const double took = Milliseconds()-from; counts.pipeline_ms += took;
+        if (took > 5) AutomatedCaptureLog("vulkan: a pipeline took %.1f ms to put together, frame=%d program %u",took,AutomatedCaptureFrameIndex(),program.name);
+        current_waits = true; if (pipeline) return pipeline;
+        return program.pipelines[hash].get();
+    }
     if (known != program.pipelines.end()) {
-        if (known->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready) return known->second.get();
+        if (known->second.ready()) return known->second.get();
         const double from = Milliseconds(); const VkPipeline pipeline = known->second.get(); counts.pipeline_ms += Milliseconds()-from; return pipeline;
     }
     const double from = Milliseconds();
-    std::promise<VkPipeline> made;
-    made.set_value(MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key));
-    const VkPipeline pipeline = (program.pipelines[hash] = made.get_future().share()).get();
+    const VkPipeline pipeline = MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key);
+    program.pipelines[hash] = Later<VkPipeline>::of(pipeline);
     const double took = Milliseconds()-from; counts.pipeline_ms += took; ++counts.pipelines;
     if (took > 5) AutomatedCaptureLog("vulkan: a pipeline took %.1f ms to make, frame=%d program %u",took,AutomatedCaptureFrameIndex(),program.name);
     RememberPipeline(program.hash,&key,sizeof(key));

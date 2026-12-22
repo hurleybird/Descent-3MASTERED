@@ -39,6 +39,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -130,6 +131,7 @@ struct Submission {
 };
 
 struct Features {
+    bool pipeline_libraries = false;   // a pipeline can be put together at once from parts made ahead
     bool provoking_vertex = false,depth_clip_control = false,wide_lines = false,line_modes = false,anisotropy = false;
     bool memory_budget = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
     bool subgroup_size = false,push_descriptor = false,texel_alignment = false,maintenance5 = false,feedback_layout = false;
@@ -335,6 +337,27 @@ struct Resource {                                 // one binding of a program
     int loose = -1;                               // the stage whose loose uniforms it holds, or -1
 };
 
+// ---- other threads -----------------------------------------------------------------------------------------------------
+
+// Work for other threads, the most urgent first. Whoever comes to need it before any of them has begun does it itself.
+struct Work { std::function<void()> run; std::atomic<bool> taken{false}; };
+enum Urgency { Soon,Next,Whenever,Urgencies };
+void InBackground(std::shared_ptr<Work> work,Urgency urgency);
+
+template<typename T> struct Later {
+    std::shared_future<T> value; std::shared_ptr<Work> work;
+    bool valid() const { return value.valid(); }
+    bool ready() const { return value.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+    T get() const { if (work && !work->taken.exchange(true)) { work->run(); work->run = nullptr; } return value.get(); }
+    bool drop() const { return work && !work->taken.exchange(true); }     // true: it had not been begun, and now never will be
+    static Later of(const T& there) { std::promise<T> promise; promise.set_value(there); Later later; later.value = promise.get_future().share(); return later; }
+    static Later start(Urgency urgency,std::function<T()> make) {
+        Later later; auto promise = std::make_shared<std::promise<T>>(); later.value = promise->get_future().share();
+        later.work = std::make_shared<Work>(); later.work->run = [promise,make] { promise->set_value(make()); };
+        InBackground(later.work,urgency); return later;
+    }
+};
+
 struct LooseUniform {
     std::string name;
     char base = 'f';                              // f, i, u or b
@@ -387,7 +410,9 @@ struct Program {
     bool stores = false;                          // writes images or storage buffers
     Layouts layouts;
     uint64_t hash = 0;                            // of its code: what pipelines kept on disk know it by
-    std::unordered_map<uint64_t,std::shared_future<VkPipeline>> pipelines; // by a hash of their state; made by other threads or here
+    std::unordered_map<uint64_t,Later<VkPipeline>> pipelines; // by a hash of their state; made by other threads or here
+    // Parts holding the shaders, made ahead, and what was put together from them to draw with while the whole is being made.
+    std::unordered_map<uint64_t,Later<VkPipeline>> pieces; std::unordered_map<uint64_t,VkPipeline> stopgaps;
 };
 
 void ShaderSource(Shader& shader);                // checks and keeps
@@ -483,7 +508,7 @@ Framebuffer* WindowBuffer();                      // what name 0 stands for
 void FitWindowBuffer();
 void ReadImage(Image* image,VkImageAspectFlags aspect,uint32_t level,uint32_t layer,uint32_t layers,VkOffset3D at,VkExtent3D size,std::vector<uint8_t>& into);
 void InitDraw(); void CloseDraw(); void InitObjects(); void CloseObjects(); void ClosePrograms();
-void PreparePipelines(Program& program); void ForgetPipelines(Program& program);
+void PreparePipelines(Program& program); void ForgetPipelines(Program& program); void ForgetPieces();
 void TidySets();
 // With -vulkan-passes <frame>: what each pass, copy and gathering of barriers of that frame took on the card, in the log.
 bool Stamping(); void Stamp(const char* format,...); void StampPass(bool begins);
@@ -493,7 +518,6 @@ void CompileText(GLenum type,const std::string& source,bool points,std::vector<u
 void RememberPipeline(uint64_t program_hash,const void* key,size_t bytes);
 std::vector<std::vector<uint8_t>> RememberedPipelines(uint64_t program_hash);
 VkPipelineCache DriverCache();
-void InBackground(std::function<void()> work);
 VkShaderModule PointsModule(Program& program);
 
 // Counts, for the log and the tests.
