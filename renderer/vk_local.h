@@ -45,6 +45,8 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -341,6 +343,7 @@ struct LooseUniform {
     int resource = -1;                            // for a sampler or an image: which
     struct Place { bool used = false; uint32_t offset = 0,array_stride = 0,matrix_stride = 0; } places[2]; // vertex or compute, fragment
     GLint location = 0;
+    int switch_at = -1;                           // among the switches that a variant of the program may settle
 };
 
 struct Shader { GLuint name = 0; GLenum type = 0; std::string source; bool compiled = false; bool ok = false; std::string log; bool doomed = false; int uses = 0; };
@@ -350,12 +353,20 @@ struct Shader { GLuint name = 0; GLenum type = 0; std::string source; bool compi
 enum { SetUniforms,SetBuffers,SetTextures,SetCount };
 struct Layouts { VkDescriptorSetLayout sets[SetCount] = {}; VkPipelineLayout pipeline = VK_NULL_HANDLE; uint64_t id = 0; };
 
+// The fragment shader made again with some of the renderer's switches settled: what they leave out is not there to be read, nor
+// to have registers kept for it. The program as it was written draws until this is ready.
+struct Variant { uint32_t fixed = 0; std::once_flag once; VkShaderModule module = VK_NULL_HANDLE; uint64_t live = ~0ull; };  // live: the resources that are still read
+
 struct Program {
     GLuint name = 0;
     std::vector<Shader*> shaders;
     struct Stage { std::vector<uint32_t> code; uint64_t hash = 0; VkShaderModule module = VK_NULL_HANDLE; };
     Stage stages[2];                              // vertex or compute, fragment
     std::string vertex_source;                    // for the drawing of points, which needs a size said
+    std::string fragment_source;                  // for variants, if it has switches
+    std::map<std::string,uint32_t> varyings;      // places of what goes from stage to stage
+    std::map<uint32_t,std::shared_ptr<Variant>> variants;
+    uint32_t fixed = 0; bool fixed_stale = true;  // how the switches stand, two bits each: 0 as the uniform says, else its value and one
     VkShaderModule points = VK_NULL_HANDLE;
     bool compute = false,linked = false,doomed = false,clips = false;
     std::string log;
@@ -363,7 +374,7 @@ struct Program {
     std::vector<Resource> resources;
     std::vector<uint32_t> members[SetCount];      // resources by the set they are in, in order of binding
     // The descriptor sets it was last drawn with, and how things stood when they were found.
-    struct Found { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t hash = 0,moment = 0,layouts = 0,serial = 0; } found[SetCount];
+    struct Found { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t hash = 0,moment = 0,layouts = 0,serial = 0,live = 0; } found[SetCount];
     std::vector<LooseUniform> uniforms;
     std::unordered_map<std::string,GLint> locations;
     std::vector<std::pair<int,int>> by_location;  // uniform and element
@@ -383,6 +394,9 @@ void ShaderSource(Shader& shader);                // checks and keeps
 void LinkProgram(Program& program);               // starts it; FinishLink waits and lays the bindings out
 void FinishLink(Program& program);
 void DestroyProgram(Program& program);
+uint32_t SwitchesOf(Program& program);
+std::shared_ptr<Variant> VariantFor(Program& program,uint32_t fixed);
+void MakeVariant(const Program& program,Variant& variant);
 void OpenCaches();
 void SaveCaches();
 void CloseCaches();

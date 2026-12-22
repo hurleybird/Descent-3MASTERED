@@ -199,6 +199,7 @@ struct PipelineKey {
     struct { uint8_t enabled,source,target,equation,source_alpha,target_alpha,equation_alpha,mask; } blends[MaxColors];
     struct { uint8_t location,binding; uint16_t offset; uint32_t format; } attributes[MaxAttributes];
     uint32_t strides[MaxAttributes];
+    uint32_t fixed;               // the switches that are settled: SwitchesOf
 };
 
 VkCompareOp CompareOf(GLenum func) {
@@ -228,7 +229,7 @@ static VkFormat AttributeFormat(const Attribute& attribute) {
     return VK_FORMAT_UNDEFINED;
 }
 
-struct PipelineParts { VkShaderModule vertex,fragment,compute; VkPipelineLayout layout; GLuint program; };
+struct PipelineParts { VkShaderModule vertex,fragment,compute; VkPipelineLayout layout; GLuint program; const Program* whole; std::shared_ptr<Variant> variant; };
 
 static void TellShader(VkPipeline pipeline,GLuint program,int samples) {   // -vulkan-shader-info: what the driver made of it
     for (VkShaderStageFlagBits stage : {VK_SHADER_STAGE_FRAGMENT_BIT,VK_SHADER_STAGE_COMPUTE_BIT}) {
@@ -243,8 +244,12 @@ static void TellShader(VkPipeline pipeline,GLuint program,int samples) {   // -v
     }
 }
 
-static VkPipeline MakePipeline(const PipelineParts& parts,const PipelineKey& key) {
-    VkPipeline pipeline = VK_NULL_HANDLE;
+static VkPipeline MakePipeline(const PipelineParts& given,const PipelineKey& key) {
+    VkPipeline pipeline = VK_NULL_HANDLE; PipelineParts parts = given;
+    if (parts.variant) {
+        std::call_once(parts.variant->once,[&parts] { MakeVariant(*parts.whole,*parts.variant); });
+        parts.fragment = parts.variant->module; if (!parts.fragment) return pipeline;
+    }
     if (parts.compute) {
         VkComputePipelineCreateInfo info = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO}; info.layout = parts.layout;
         info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}; info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; info.stage.module = parts.compute; info.stage.pName = "main";
@@ -311,12 +316,12 @@ static std::shared_future<VkPipeline> StartPipeline(const PipelineParts& parts,c
 }
 // The pipelines this program was drawn with on earlier runs are made now, by other threads, before anything asks for them.
 void PreparePipelines(Program& program) {
-    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name},PipelineKey{}); return; }
+    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name,nullptr,nullptr},PipelineKey{}); return; }
     for (const auto& held : RememberedPipelines(program.hash)) {
         PipelineKey key; if (held.size() != sizeof(key)) continue;
         std::memcpy(&key,held.data(),sizeof(key));
-        if (key.kind == 0) continue;
-        program.pipelines[HashOf(&key,sizeof(key))] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name},key);
+        if (key.kind == 0 || (key.fixed && program.fragment_source.empty())) continue;
+        program.pipelines[HashOf(&key,sizeof(key))] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,&program,key.fixed ? VariantFor(program,key.fixed) : nullptr},key);
     }
 }
 void ForgetPipelines(Program& program) {
@@ -326,7 +331,19 @@ void ForgetPipelines(Program& program) {
 
 static double Milliseconds() { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-static VkPipeline PipelineOf(Program& program,const PipelineKey& key) {
+static uint64_t current_live = ~0ull; static bool current_waits = false;   // the resources the pipeline reads; a better one is being made
+
+static VkPipeline PipelineOf(Program& program,PipelineKey key) {
+    current_live = ~0ull; current_waits = false;
+    if (key.fixed) {
+        const uint64_t hash = HashOf(&key,sizeof(key)); const auto known = program.pipelines.find(hash); const auto variant = VariantFor(program,key.fixed);
+        if (known == program.pipelines.end()) {
+            program.pipelines[hash] = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,&program,variant},key); ++counts.pipelines;
+            RememberPipeline(program.hash,&key,sizeof(key)); current_waits = true;
+        } else if (known->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) current_waits = true;
+        else if (const VkPipeline pipeline = known->second.get()) { current_live = variant->live; return pipeline; }
+        key.fixed = 0;
+    }
     const uint64_t hash = HashOf(&key,sizeof(key));
     const auto known = program.pipelines.find(hash);
     if (known != program.pipelines.end()) {
@@ -335,7 +352,7 @@ static VkPipeline PipelineOf(Program& program,const PipelineKey& key) {
     }
     const double from = Milliseconds();
     std::promise<VkPipeline> made;
-    made.set_value(MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name},key));
+    made.set_value(MakePipeline({key.kind == 0 ? PointsModule(program) : program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key));
     const VkPipeline pipeline = (program.pipelines[hash] = made.get_future().share()).get();
     const double took = Milliseconds()-from; counts.pipeline_ms += took; ++counts.pipelines;
     if (took > 5) AutomatedCaptureLog("vulkan: a pipeline took %.1f ms to make, frame=%d program %u",took,AutomatedCaptureFrameIndex(),program.name);
@@ -437,14 +454,14 @@ static std::vector<uint64_t> scratch_key; static std::vector<SetWrite> scratch_w
 
 static Texture* TextureAt(const Unit& unit,GLenum target) { return target == GL_TEXTURE_2D ? unit.tex_2d : target == GL_TEXTURE_2D_ARRAY ? unit.tex_array : target == GL_TEXTURE_3D ? unit.tex_3d : unit.tex_ms; }
 
-static void Keep(Program& program,int which) {
+static void Keep(Program& program,int which,uint64_t live) {
     auto& found = program.found[which];
     if (!found.set || found.key != scratch_key) { found.set = SetFor(scratch_key,found.hash,program.layouts.sets[which],scratch_writes,scratch_bindings); found.key = scratch_key; }
-    found.moment = moments.now; found.layouts = moments.layouts; found.serial = CurrentSerial();
+    found.moment = moments.now; found.layouts = moments.layouts; found.serial = CurrentSerial(); found.live = live;
 }
-static bool Stands(const Program& program,int which,uint64_t changed) {
+static bool Stands(const Program& program,int which,uint64_t changed,uint64_t live) {
     const auto& found = program.found[which];
-    if (!found.set || found.serial != CurrentSerial() || changed > found.moment) return false;
+    if (!found.set || (live & ~found.live) || found.serial != CurrentSerial() || changed > found.moment) return false;
     for (uint64_t units = program.units[which]; units; units &= units-1) { unsigned long unit; _BitScanForward64(&unit,units); if (moments.units[unit] > found.moment) return false; }
     return true;
 }
@@ -458,9 +475,9 @@ static void See(Texture& texture,Image* image) {
 }
 
 // From one draw to the next most often one or two textures are bound anew, and all the rest stands: then only those are looked at.
-static bool StepTextures(Program& program) {
+static bool StepTextures(Program& program,uint64_t live) {
     auto& found = program.found[SetTextures]; const uint64_t serial = CurrentSerial();
-    if (!found.set || found.serial != serial || found.layouts != moments.layouts || moments.textures > found.moment) return false;
+    if (!found.set || (live & ~found.live) || found.serial != serial || found.layouts != moments.layouts || moments.textures > found.moment) return false;
     const auto& members = program.members[SetTextures]; auto& key = scratch_key; key = found.key; uint64_t hash = found.hash;
     for (size_t i = 0; i < members.size(); ++i) {
         const Resource& resource = program.resources[members[i]]; if (moments.units[resource.unit] <= found.moment) continue;
@@ -478,15 +495,15 @@ static bool StepTextures(Program& program) {
     return true;
 }
 
-static void FindTextures(Program& program) {
+static void FindTextures(Program& program,uint64_t live) {   // live: which resources the pipeline reads; nothing is asked for the others
     const auto& members = program.members[SetTextures]; if (members.empty()) return;
-    if (program.found[SetTextures].layouts == moments.layouts && Stands(program,SetTextures,moments.textures)) return;
-    if (StepTextures(program)) return;
+    if (program.found[SetTextures].layouts == moments.layouts && Stands(program,SetTextures,moments.textures,live)) return;
+    if (StepTextures(program,live)) return;
     auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
     key.push_back(program.layouts.id<<2|SetTextures|Plain); const uint64_t serial = CurrentSerial();
     static SamplerState plain,compares,nearest; compares.compare_mode = GL_COMPARE_REF_TO_TEXTURE; compares.min_filter = compares.mag_filter = nearest.min_filter = nearest.mag_filter = GL_NEAREST;
     for (const uint32_t r : members) {
-        const Resource& resource = program.resources[r]; bindings.push_back(resource.binding);
+        const Resource& resource = program.resources[r]; bindings.push_back(resource.binding); const bool lives = r >= 64 || (live>>r & 1u);
         Unit& unit = gl.units[resource.unit]; ViewRef view; VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         Texture* const texture = TextureAt(unit,resource.target);
         Image* image = texture ? texture->image : nullptr;
@@ -500,7 +517,7 @@ static void FindTextures(Program& program) {
         }
         if (resource.shadow && sampler->compare_mode != GL_COMPARE_REF_TO_TEXTURE) sampler = &compares;
         if (resource.integer && (sampler->mag_filter == GL_LINEAR || sampler->min_filter != GL_NEAREST)) sampler = &nearest;
-        if (image->targeted && !program.compute) {
+        if (!lives) {} else if (image->targeted && !program.compute) {
             if (image == target.depth) {
                 // Read while it is drawn against: the pass must hold it so that both may be done.
                 layout = ReadOnlyDepth(image);
@@ -512,16 +529,16 @@ static void FindTextures(Program& program) {
         SetWrite write = {}; uint64_t sampler_id = 0; write.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; write.image = {SamplerOf(*sampler,sampler_id),view.view,layout}; writes.push_back(write);
         key.push_back(view.id); key.push_back(sampler_id|uint64_t(layout)<<32|Plain);
     }
-    Keep(program,SetTextures);
+    Keep(program,SetTextures,live);
 }
 
-static void FindBuffers(Program& program) {
+static void FindBuffers(Program& program,uint64_t live) {
     const auto& members = program.members[SetBuffers]; if (members.empty()) return;
-    if (!program.compute && !program.stores && Stands(program,SetBuffers,moments.buffers)) return;
+    if (!program.compute && !program.stores && Stands(program,SetBuffers,moments.buffers,live)) return;
     auto& key = scratch_key; auto& writes = scratch_writes; auto& bindings = scratch_bindings; key.clear(); writes.clear(); bindings.clear();
     key.push_back(program.layouts.id<<2|SetBuffers|Plain);
     for (const uint32_t r : members) {
-        const Resource& resource = program.resources[r]; SetWrite write = {};
+        const Resource& resource = program.resources[r]; SetWrite write = {}; const bool lives = r >= 64 || (live>>r & 1u);
         if (resource.kind == Kind::Texel) {
             Texture* const texture = gl.units[resource.unit].tex_buffer; Buffer* const buffer = texture ? texture->buffer : nullptr; uint64_t id = 0;
             if (buffer) buffer->read_as |= Buffer::InSets; Backing* backing = buffer && buffer->size ? BackingOf(*buffer) : zeros; VkFormat as = texture ? texture->buffer_format : VK_FORMAT_UNDEFINED;
@@ -529,7 +546,7 @@ static void FindBuffers(Program& program) {
             const VkDeviceSize texel = as == VK_FORMAT_R32G32B32_SFLOAT ? 12 : FormatOf(as) ? FormatOf(as)->bytes : 16;
             // All of the memory, whatever part of it holds something now: the view serves again when the length has changed.
             const VkDeviceSize range = std::min<VkDeviceSize>(backing->size/texel,dev.properties.limits.maxTexelBufferElements)*texel;
-            TouchBacking(backing,true); UseBuffer(backing,resource.waits,false);
+            TouchBacking(backing,true); if (lives) UseBuffer(backing,resource.waits,false);
             write.type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER; write.view = TexelView(backing,as,0,range,id);
             key.push_back(id);
         } else if (resource.kind == Kind::Image) {
@@ -537,21 +554,21 @@ static void FindBuffers(Program& program) {
             Image* const image = unit.texture ? ImageOf(*unit.texture,VK_IMAGE_USAGE_STORAGE_BIT) : nullptr;
             if (!image) { Unsupported("no image at unit %d for \"%s\"",resource.unit,resource.name.c_str()); key.push_back(Plain); continue; }
             const ViewRef view = ViewOf(image,resource.view,VK_IMAGE_ASPECT_COLOR_BIT,uint32_t(unit.level),1,unit.layered || image->type == VK_IMAGE_TYPE_3D ? 0 : uint32_t(unit.layer),resource.view == VK_IMAGE_VIEW_TYPE_2D_ARRAY ? image->layers : 1);
-            UseStorage(image,resource.waits,resource.written);
+            if (lives) UseStorage(image,resource.waits,resource.written);
             write.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; write.image = {VK_NULL_HANDLE,view.view,VK_IMAGE_LAYOUT_GENERAL};
             key.push_back(view.id);
         } else {
             const bool storage = resource.kind == Kind::Storage;
             Range& range = storage ? gl.storage[resource.unit < int(MaxStorageBindings) ? resource.unit : 0] : gl.uniforms[resource.unit];
             range.in_sets = true; if (range.buffer) range.buffer->read_as |= Buffer::InSets;
-            Backing* const backing = range.buffer ? BackingOf(*range.buffer) : zeros; TouchBacking(backing,true); UseBuffer(backing,resource.waits,storage && resource.written); if (storage && resource.written) backing->written_by_card = true;
+            Backing* const backing = range.buffer ? BackingOf(*range.buffer) : zeros; TouchBacking(backing,true); if (lives) UseBuffer(backing,resource.waits,storage && resource.written); if (storage && resource.written) backing->written_by_card = true;
             const VkDeviceSize size = !range.buffer ? zeros->size : range.size ? VkDeviceSize(range.size) : VkDeviceSize(std::max<GLsizeiptr>(range.buffer->size-range.offset,16));
             write.type = storage ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; write.buffer = {backing->buffer,VkDeviceSize(range.offset),(size+3)/4*4};
             key.push_back(backing->id); key.push_back((uint64_t(range.offset)<<32^uint64_t(size))|Plain);
         }
         writes.push_back(write); bindings.push_back(resource.binding);
     }
-    Keep(program,SetBuffers);
+    Keep(program,SetBuffers,live);
 }
 
 static void FindUniforms(Program& program,uint32_t* offsets) {
@@ -590,7 +607,7 @@ static void FindUniforms(Program& program,uint32_t* offsets) {
         SetWrite write = {}; write.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC; write.buffer = {backings[i]->buffer,0,ranges[i]}; writes.push_back(write); bindings.push_back(program.resources[members[i]].binding);
         key.push_back(backings[i]->id); key.push_back(ranges[i]|Plain);
     }
-    Keep(program,SetUniforms);
+    Keep(program,SetUniforms,~0ull);
 }
 
 static void BindSets(Program& program,VkPipelineBindPoint point) {
@@ -642,7 +659,7 @@ static void FillVertexKey(const Program& program,PipelineKey& key) {
 }
 
 static void FillKey(const Program& program,int kind,PipelineKey& key) {
-    std::memset(&key,0,sizeof(key));
+    std::memset(&key,0,sizeof(key)); if (kind) key.fixed = SwitchesOf(const_cast<Program&>(program));
     key.color_count = uint8_t(target.count); key.samples = uint8_t(target.samples); key.kind = uint8_t(kind); key.lines_only = kind == 2 && gl.polygon_mode == GL_LINE;
     key.clip = program.clips && gl.clip_distance; key.point_size = kind == 0 ? gl.point_size : 0;
     if (gl.sample_shading && target.samples > 1) key.sample_shading = uint8_t(std::max(1.f,std::min(gl.min_sample_shading,1.f)*255.f));
@@ -675,18 +692,19 @@ static bool Ready(GLenum mode) {
     default: Unsupported("drawing of kind %x",mode); return false;
     }
     // Barriers asked for by one texture do not disturb another's; but making images may have moved the target itself.
-    FindBuffers(*program); FindTextures(*program);
-    if ((dirty & DirtyTarget) && !ResolveTarget()) return false;
+    const auto choose = [program,kind] {
+        if (!(dirty & (DirtyPipeline|DirtyVertex)) && program == current_program && current_key.kind == kind && current_pipeline && !current_waits) return;
+        PipelineKey key; FillKey(*program,kind,key);
+        if (program != current_program || !current_pipeline || current_waits || std::memcmp(&key,&current_key,sizeof(key))) { current_key = key; current_program = program; current_pipeline = PipelineOf(*program,key); }
+        dirty = (dirty & ~DirtyPipeline)|DirtyVertex;
+    };
+    choose(); if (!current_pipeline) return false;
+    FindBuffers(*program,current_live); FindTextures(*program,current_live);
+    if (dirty & DirtyTarget) { if (!ResolveTarget()) return false; choose(); if (!current_pipeline) return false; }
     if (depth_read_only && gl.depth_test && gl.depth_mask) { EndPass(); depth_read_only = false; }
     if (BarriersWaiting()) EndPass();
     OpenPass();
     const VkCommandBuffer commands = MainInPass();
-    if ((dirty & (DirtyPipeline|DirtyVertex)) || program != current_program || current_key.kind != kind || !current_pipeline) {
-        PipelineKey key; FillKey(*program,kind,key);
-        if (program != current_program || !current_pipeline || std::memcmp(&key,&current_key,sizeof(key))) { current_key = key; current_program = program; current_pipeline = PipelineOf(*program,key); }
-        dirty = (dirty & ~DirtyPipeline)|DirtyVertex;
-    }
-    if (!current_pipeline) return false;
     if (bound.pipeline != current_pipeline) { vkCmdBindPipeline(commands,VK_PIPELINE_BIND_POINT_GRAPHICS,current_pipeline); bound.pipeline = current_pipeline; }
     if (bound.topology != topology) { vkCmdSetPrimitiveTopology(commands,VkPrimitiveTopology(topology)); bound.topology = topology; }
     if (dirty & DirtyVertex) {
@@ -749,7 +767,7 @@ static void GLAD_API_PTR DispatchCompute(GLuint x,GLuint y,GLuint z) {
     Program* const program = gl.program; if (!program || !program->linked || !program->compute) { RaiseError(GL_INVALID_OPERATION); return; }
     if (!x || !y || !z) return;
     FlushClears(); EndPass();
-    FindBuffers(*program); FindTextures(*program); FlushBarriers();
+    FindBuffers(*program,~0ull); FindTextures(*program,~0ull); FlushBarriers();
     const VkCommandBuffer commands = Main(); const VkPipeline pipeline = program->pipelines[0].get(); if (!pipeline) return;
     vkCmdBindPipeline(commands,VK_PIPELINE_BIND_POINT_COMPUTE,pipeline);
     uint32_t offsets[MaxDynamicUniforms]; const uint32_t n = uint32_t(program->members[SetUniforms].size());
