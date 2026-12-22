@@ -1434,6 +1434,9 @@ int GL4Renderer::SetPreferredState(renderer_preferred_state* pref_state)
 
 		const bool old_motion_vectors_needed = GL4StateWantsPixelMotionVectors(old_state);
 		const bool new_motion_vectors_needed = GL4StateWantsPixelMotionVectors(*pref_state);
+		// Occlusion decides which pass writes the motion records and at what
+		// size, so switching it has them made anew even where blur wants them
+		// before and after. Its resolution alone changes only its own buffers.
 		bool framebuffer_state_changed =
 			pref_state->width != old_state.width || pref_state->height != old_state.height
 			|| pref_state->window_width != old_state.window_width || pref_state->window_height != old_state.window_height
@@ -1441,6 +1444,7 @@ int GL4Renderer::SetPreferredState(renderer_preferred_state* pref_state)
 			|| pref_state->supersampling_factor != old_state.supersampling_factor
 			|| pref_state->msaa_samples != old_state.msaa_samples
 			|| pref_state->bloom_enabled != old_state.bloom_enabled
+			|| pref_state->ao_enabled != old_state.ao_enabled
 			|| GL4OverscanPercent(*pref_state) != GL4OverscanPercent(old_state)
 			|| new_motion_vectors_needed != old_motion_vectors_needed;
 		if (pref_state->msaa_samples != old_state.msaa_samples ||
@@ -1465,9 +1469,7 @@ int GL4Renderer::SetPreferredState(renderer_preferred_state* pref_state)
 			mprintf((0, "GL4 MSAA transition: forcing preferred %d->0->%d for %d presented frames.\n",
 				old_msaa_samples, new_msaa_samples, msaa_downshift_release_frames));
 		}
-		bool ao_buffers_changed =
-			pref_state->ao_enabled != old_state.ao_enabled ||
-			pref_state->ao_resolution != old_state.ao_resolution;
+		const bool ao_buffers_changed = pref_state->ao_resolution != old_state.ao_resolution;
 		if (pref_state->bloom_texture_protection != old_state.bloom_texture_protection ||
 			pref_state->bloom_texture_protection_range != old_state.bloom_texture_protection_range)
 		{

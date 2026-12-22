@@ -3066,6 +3066,15 @@ void GameRenderFrame(void)
 			AutomatedCaptureLog("scene bloom transition frame=%d enabled=%d",index,state.bloom_enabled ? 1 : 0);
 		}
 	}
+	if (SceneGeometryInspection() && FindArg("-scene-ao-resource-probe") && AutomatedCaptureFrameIndex() == 40) {
+		// AO alone changes who writes the motion records. The game reads this
+		// setting for its view margin too, so change its copy, as the menu does.
+		// Run with -ao-overscan 100: a margin changes the picture's size as
+		// well, which has every target made anew whatever AO asks for.
+		Render_preferred_state.ao_enabled = !Render_preferred_state.ao_enabled;
+		if (!rend_SetPreferredState(&Render_preferred_state)) Error("AO resource transition failed");
+		AutomatedCaptureLog("scene AO transition frame=40 enabled=%d",Render_preferred_state.ao_enabled ? 1 : 0);
+	}
 	if (SceneGeometryInspection() && FindArg("-scene-resource-probe")) {
 		const int index = AutomatedCaptureFrameIndex();
 		if (index >= 10 && index <= 50 && index % 10 == 0) {
