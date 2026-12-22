@@ -543,6 +543,19 @@ static void Submit(const Show& show) {
 }
 void Submit() { Submit(Show()); }
 
+static bool Early() { static const bool early = !FindArg("-vulkan-late"); return early; }
+void HandOverEarly() { if (Early() && dev.now && dev.now->anything) Submit(); }
+
+// Called between passes: a card that has done all it was given gets what there is of the frame, once that is worth the handing over.
+void FeedCard() {
+    static uint64_t drawn = 0,serial = 0; constexpr uint64_t Worth = 100;
+    if (!Early() || !dev.now || !dev.now->anything) return;
+    if (serial != CurrentSerial()) { serial = CurrentSerial(); drawn = counts.draws; }
+    if (counts.draws-drawn < Worth) return;
+    if (dev.finished < dev.submitted) Poll();
+    if (dev.finished >= dev.submitted) Submit();
+}
+
 // ---- buffers' memory ---------------------------------------------------------------------------------------------------
 
 enum Store { StoreVideo,StoreReadback,StoreStaging,StoreCount };

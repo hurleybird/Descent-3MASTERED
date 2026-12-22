@@ -812,7 +812,7 @@ static void GLAD_API_PTR BindFramebuffer(GLenum target,GLuint name) {
     Framebuffer* const framebuffer = name ? framebuffers.get(name) : WindowBuffer();
     if (!framebuffer) { RaiseError(GL_INVALID_OPERATION); return; }
     framebuffer->ever_bound = true;
-    if (target != GL_READ_FRAMEBUFFER && gl.draw != framebuffer) { gl.draw = framebuffer; dirty |= DirtyTarget; }
+    if (target != GL_READ_FRAMEBUFFER && gl.draw != framebuffer) { FeedCard(); gl.draw = framebuffer; dirty |= DirtyTarget; }
     if (target != GL_DRAW_FRAMEBUFFER) gl.read = framebuffer;
 }
 static Framebuffer* Target(GLenum target) { return target == GL_READ_FRAMEBUFFER ? gl.read : gl.draw; }
@@ -1085,6 +1085,8 @@ static GLenum GLAD_API_PTR ClientWaitSync(GLsync handle,GLbitfield,GLuint64 time
     // Nothing was recorded since the last work handed over: that is what the fence stands behind.
     const uint64_t serial = std::min(sync->serial,dev.submitted);
     if (serial <= dev.finished) return GL_ALREADY_SIGNALED;
+    // The renderer waits for the last frame with this one drawn and not yet shown. The card is given it first, to go straight on with.
+    if (timeout) HandOverEarly();
     return WaitFor(serial,timeout) ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
 }
 

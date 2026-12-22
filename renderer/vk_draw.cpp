@@ -432,6 +432,14 @@ struct HeldSet { std::vector<uint64_t> key; VkDescriptorSet set; size_t pool; ui
 static std::unordered_map<uint64_t,HeldSet> held_sets;
 static std::unordered_multimap<uint64_t,uint64_t> sets_naming;    // from what a set names to the set
 constexpr uint32_t SetsInPool = 1024;
+// The sets asked for again and again, found by their hash at one look. Its 64 bits are taken for the key they were made from.
+struct Near { uint64_t hash; HeldSet* held; }; constexpr size_t NearCount = 4096; static Near near_sets[NearCount] = {};
+static HeldSet* Held(uint64_t hash) {
+    Near& at = near_sets[hash%NearCount]; if (at.held && at.hash == hash) return at.held;
+    const auto known = held_sets.find(hash); if (known == held_sets.end()) return nullptr;
+    at = {hash,&known->second}; return at.held;
+}
+static void ForgetNear() { std::memset(near_sets,0,sizeof(near_sets)); }
 
 static VkDescriptorSet NewSet(VkDescriptorSetLayout layout,size_t& pool) {
     VkDescriptorSetAllocateInfo info = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO}; info.descriptorSetCount = 1; info.pSetLayouts = &layout;
@@ -456,7 +464,7 @@ static void FreeSet(const HeldSet& held) {
 void ForgetSets(uint64_t id) {
     const auto range = sets_naming.equal_range(id); if (range.first == range.second) return;
     for (auto one = range.first; one != range.second; ++one) { const auto held = held_sets.find(one->second); if (held != held_sets.end()) { FreeSet(held->second); held_sets.erase(held); } }
-    sets_naming.erase(range.first,range.second);
+    sets_naming.erase(range.first,range.second); ForgetNear();
     dirty |= DirtyUniforms; TexturesMoved(); BuffersMoved();
 }
 void TidySets() {   // those not used for a thousand frames or so, when there are many
@@ -464,7 +472,7 @@ void TidySets() {   // those not used for a thousand frames or so, when there ar
     last = CurrentSerial();
     for (auto one = held_sets.begin(); one != held_sets.end();) if (one->second.used+1024 < last) { FreeSet(one->second); one = held_sets.erase(one); } else ++one;
     for (auto one = sets_naming.begin(); one != sets_naming.end();) if (!held_sets.count(one->second)) one = sets_naming.erase(one); else ++one;
-    TexturesMoved(); BuffersMoved(); dirty |= DirtyUniforms;
+    TexturesMoved(); BuffersMoved(); ForgetNear(); dirty |= DirtyUniforms;
     for (auto& program : programs.held) if (program) for (auto& found : program->found) found = Program::Found();
 }
 
@@ -542,18 +550,20 @@ static void See(Texture& texture,Image* image) {
 static bool StepTextures(Program& program,uint64_t live) {
     auto& found = program.found[SetTextures]; const uint64_t serial = CurrentSerial();
     if (!found.set || (live & ~found.live) || found.serial != serial || found.layouts != moments.layouts || moments.textures > found.moment) return false;
-    const auto& members = program.members[SetTextures]; auto& key = scratch_key; key = found.key; uint64_t hash = found.hash;
-    for (size_t i = 0; i < members.size(); ++i) {
-        const Resource& resource = program.resources[members[i]]; if (moments.units[resource.unit] <= found.moment) continue;
-        const Unit& unit = gl.units[resource.unit]; Texture* const texture = TextureAt(unit,resource.target); if (!texture || resource.shadow || resource.integer) return false;
+    const auto& slots = program.slots[SetTextures]; auto& key = found.key; uint64_t hash = found.hash;
+    const VkDescriptorSet before = found.set; found.set = VK_NULL_HANDLE;    // the key is altered where it stands: without a set it is nobody's until this is through
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const Program::Slot& resource = slots[i]; if (moments.units[resource.unit] <= found.moment) continue;
+        const Unit& unit = gl.units[resource.unit]; Texture* const texture = TextureAt(unit,resource.target); if (!texture || !resource.simple) return false;
         Image* const image = texture->image; if (!image || texture->seen_version != texture->version || image->targeted || texture->seen_whole || !ReadyFor(image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,resource.waits)) return false;
         uint64_t sampler = 0; SamplerOf(unit.sampler ? unit.sampler->state : texture->sampler,sampler); image->used = image->used_in_main = serial;
         const uint64_t parts[2] = {texture->seen.id,sampler|uint64_t(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)<<32|Plain};
         for (size_t p = 0; p < 2; ++p) if (key[1+2*i+p] != parts[p]) { hash += PartOf(1+2*i+p,parts[p])-PartOf(1+2*i+p,key[1+2*i+p]); key[1+2*i+p] = parts[p]; }
     }
-    if (hash != found.hash) {
-        const auto known = held_sets.find(hash); if (known == held_sets.end() || known->second.key != key) return false;
-        known->second.used = serial; found.set = known->second.set; found.key.swap(key); found.hash = hash;
+    if (hash == found.hash) found.set = before;
+    else {
+        HeldSet* const known = Held(hash); if (!known) return false;
+        known->used = serial; found.set = known->set; found.hash = hash;
     }
     found.moment = moments.now;
     return true;
@@ -638,8 +648,8 @@ static void FindBuffers(Program& program,uint64_t live) {
 static void FindUniforms(Program& program,uint32_t* offsets) {
     const auto& members = program.members[SetUniforms]; if (members.empty()) return;
     Backing* backings[MaxDynamicUniforms]; VkDeviceSize ranges[MaxDynamicUniforms]; size_t n = 0;
-    for (const uint32_t r : members) {
-        const Resource& resource = program.resources[r]; Backing* backing; VkDeviceSize offset,bytes = resource.bytes;
+    for (const Program::Slot& resource : program.slots[SetUniforms]) {
+        Backing* backing; VkDeviceSize offset,bytes = resource.bytes;
         if (resource.loose >= 0) {
             const int s = resource.loose;
             if (program.loose_dirty[s] || program.loose_serial[s] != CurrentSerial()) {
@@ -1099,7 +1109,7 @@ void InitDraw() {
 void CloseDraw() {
     for (Image** image : {&nothing[0],&nothing[1],&nothing[2],&nothing_whole,&nothing_deep,&nothing_many}) ReleaseImage(*image);
     ReleaseBacking(zeros); ReleaseBacking(constants);
-    held_sets.clear(); sets_naming.clear();
+    held_sets.clear(); sets_naming.clear(); ForgetNear();
     AfterCurrent([] { for (const auto& one : set_pools) vkDestroyDescriptorPool(dev.device,one.pool,nullptr); set_pools.clear(); });
     target = Target(); clears = Clears(); bound = Bound(); pass_open = depth_read_only = false; current_program = nullptr; current_pipeline = VK_NULL_HANDLE; clear_program = 0;
 }

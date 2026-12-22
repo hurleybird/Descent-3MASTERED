@@ -177,6 +177,8 @@ void DestroyDevice();
 
 uint64_t NewId();
 uint64_t CurrentSerial();
+void HandOverEarly();                             // what is recorded, before a wait for something else
+void FeedCard();
 void Poll();                                      // learn how far the card has come
 void WaitFor(uint64_t serial);
 bool WaitFor(uint64_t serial,uint64_t nanoseconds);
@@ -396,6 +398,8 @@ struct Program {
     std::shared_ptr<void> pending;                // the work of another thread, until it is asked after
     std::vector<Resource> resources;
     std::vector<uint32_t> members[SetCount];      // resources by the set they are in, in order of binding
+    // What each draw asks of them, close together; laid out again (LaySlots) whenever one is given another unit.
+    struct Slot { int unit,loose; uint32_t bytes; GLenum target; VkPipelineStageFlags2 waits; bool simple; }; std::vector<Slot> slots[SetCount];
     // The descriptor sets it was last drawn with, and how things stood when they were found.
     struct Found { VkDescriptorSet set = VK_NULL_HANDLE; std::vector<uint64_t> key; uint64_t hash = 0,moment = 0,layouts = 0,serial = 0,live = 0; } found[SetCount];
     std::vector<LooseUniform> uniforms;
@@ -418,6 +422,7 @@ struct Program {
 void ShaderSource(Shader& shader);                // checks and keeps
 void LinkProgram(Program& program);               // starts it; FinishLink waits and lays the bindings out
 void FinishLink(Program& program);
+void LaySlots(Program& program);
 void DestroyProgram(Program& program);
 uint32_t SwitchesOf(Program& program);
 std::shared_ptr<Variant> VariantFor(Program& program,uint32_t fixed);

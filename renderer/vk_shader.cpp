@@ -567,6 +567,13 @@ void LinkProgram(Program& program) {
     program.pending = pending;
 }
 
+void LaySlots(Program& program) {
+    for (int s = 0; s < SetCount; ++s) {
+        program.slots[s].clear();
+        for (const uint32_t r : program.members[s]) { const Resource& one = program.resources[r]; program.slots[s].push_back({one.unit,one.loose,one.bytes,one.target,one.waits,!one.shadow && !one.integer}); }
+    }
+}
+
 void FinishLink(Program& program) {
     if (!program.pending) return;
     const auto pending = std::static_pointer_cast<Pending>(program.pending); program.pending.reset();
@@ -611,7 +618,7 @@ void FinishLink(Program& program) {
     static const bool plain = FindArg("-vulkan-no-variants") != 0;
     if (!program.compute && !plain && program.resources.size() <= 64) for (auto& uniform : program.uniforms) if (uniform.places[1].used && uniform.count == 1 && uniform.rows == 1 && uniform.columns == 1)
         for (int s = 0; s < SwitchCount; ++s) if (uniform.name == Switches[s].name) { uniform.switch_at = s; program.fragment_source = pending->sources[1]; }
-    program.linked = true;
+    LaySlots(program); program.linked = true;
     PreparePipelines(program);
 }
 
@@ -715,7 +722,8 @@ static GLuint GLAD_API_PTR GetUniformBlockIndex(GLuint name,const GLchar* called
 }
 static void GLAD_API_PTR UniformBlockBinding(GLuint name,GLuint index,GLuint binding) {
     Program* program = programs.get(name); if (!program || index >= program->resources.size() || binding >= MaxUniformBindings) { RaiseError(GL_INVALID_VALUE); return; }
-    program->resources[index].unit = int(binding); dirty |= DirtyUniforms;
+    int& unit = program->resources[index].unit; if (unit == int(binding)) return;
+    unit = int(binding); LaySlots(*program); BuffersMoved(); dirty |= DirtyUniforms;
 }
 
 // Values for a uniform, put where each stage keeps it. The components of one element stand together in the source.
@@ -730,7 +738,7 @@ static void Set(GLint location,GLsizei count,int rows,int columns,char given,con
             if (source[0] >= MaxUnits) { Unsupported("texture unit %u",source[0]); return; }
             resource.unit = int(source[0]); for (auto& units : program->units) units = 0;
             for (const auto& one : program->resources) if (one.kind == Kind::Sampler || one.kind == Kind::Texel) program->units[one.set] |= 1ull<<one.unit;
-            for (auto& found : program->found) found.moment = 0;
+            LaySlots(*program); for (auto& found : program->found) found.moment = 0;
         }
         return;
     }
