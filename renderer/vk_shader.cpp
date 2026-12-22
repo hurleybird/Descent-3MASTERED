@@ -148,6 +148,7 @@ static std::map<Key,Later<std::shared_ptr<Translated>>> under_way;
 static std::map<uint64_t,std::set<std::vector<uint8_t>>> pipelines_known;
 static std::vector<std::pair<uint64_t,std::vector<uint8_t>>> pipelines_new;
 static FILE* store_file = nullptr,*pipelines_file = nullptr;
+constexpr size_t DriverStoreMost = size_t(256)<<20;
 static VkPipelineCache driver_cache = VK_NULL_HANDLE; static uint64_t driver_cache_bytes = 0;
 static std::string cache_folder;
 
@@ -204,9 +205,12 @@ void OpenCaches() {
         std::fseek(file,0,SEEK_END); data.resize(size_t(std::max(0l,std::ftell(file)))); std::fseek(file,0,SEEK_SET);
         if (std::fread(data.data(),1,data.size(),file) != data.size()) data.clear();
         std::fclose(file);
-        // It ends in a check of the whole: a driver need not bear being given what was damaged.
-        uint64_t check = 0; if (data.size() > 8) { std::memcpy(&check,data.data()+data.size()-8,8); data.resize(data.size()-8); } else data.clear();
-        if (!data.empty() && check != Mix(0x64726976ull,data.data(),data.size())) { Log("the driver's kept pipelines are damaged, and made anew"); data.clear(); }
+        // It ends in the mark of the device it was made with and a check of the whole: a driver need not bear being given what was damaged.
+        // What was made with a device set up otherwise is never asked for again, and would only be carried along.
+        uint64_t end[2] = {}; if (data.size() > sizeof(end)) { std::memcpy(end,data.data()+data.size()-sizeof(end),sizeof(end)); data.resize(data.size()-sizeof(end)); } else data.clear();
+        if (!data.empty() && end[0] == uint64_t(dev.features.mark) && data.size() > DriverStoreMost) { Log("the driver's kept pipelines have grown to %u MB, and are begun anew",unsigned(data.size()>>20)); data.clear(); }
+        if (!data.empty() && end[1] == Mix(0x64726976ull,data.data(),data.size())) { if (end[0] != uint64_t(dev.features.mark)) { Log("the driver's kept pipelines are for a device set up otherwise, and made anew"); data.clear(); } }
+        else if (!data.empty()) { Log("the driver's kept pipelines are damaged, and made anew"); data.clear(); }
         VkPipelineCacheHeaderVersionOne head = {};
         if (data.size() >= sizeof(head)) std::memcpy(&head,data.data(),sizeof(head));
         // Another card's, or another driver's: of no use here.
@@ -226,8 +230,8 @@ void SaveCaches() {
     if (vkGetPipelineCacheData(dev.device,driver_cache,&bytes,data.data()) != VK_SUCCESS) return;
     const std::string path = cache_folder+"/driver.bin",fresh = path+".new";
     if (FILE* file = std::fopen(fresh.c_str(),"wb")) {
-        const uint64_t check = Mix(0x64726976ull,data.data(),bytes);
-        const bool whole = std::fwrite(data.data(),1,bytes,file) == bytes && std::fwrite(&check,1,8,file) == 8; std::fclose(file);
+        const uint64_t end[2] = {uint64_t(dev.features.mark),Mix(0x64726976ull,data.data(),bytes)};
+        const bool whole = std::fwrite(data.data(),1,bytes,file) == bytes && std::fwrite(end,sizeof(end),1,file) == 1; std::fclose(file);
         if (whole) MoveFileExA(fresh.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING);
     }
     driver_cache_bytes = bytes;
@@ -425,7 +429,18 @@ static VkShaderModule ModuleOf(std::vector<uint32_t> code) {
 }
 
 // Gives the vertex shader's outputs their places by name, so that the fragment shader's inputs of the same names meet them.
-struct Varyings { std::map<std::string,uint32_t> places; uint32_t next = 0; };
+struct Varyings { std::map<std::string,uint32_t> places; uint32_t next = 0; std::set<std::string> ungiven; std::vector<uint32_t> unread; };
+
+// What is declared and never read need not be given, but may then not be told of as read either. To be done last: it moves what follows.
+static void Untell(std::vector<uint32_t>& code,const std::vector<uint32_t>& ids) {
+    if (!ids.empty()) for (size_t at = 5; at < code.size() && code[at]>>16; at += code[at]>>16) if ((code[at] & 0xffffu) == spv::OpEntryPoint) {
+        size_t from = at+3; const size_t end = at+(code[at]>>16);
+        const auto last = [](uint32_t word) { return !(word & 0xffu) || !(word & 0xff00u) || !(word & 0xff0000u) || !(word & 0xff000000u); };
+        while (from < end && !last(code[from])) ++from;
+        const auto keep = std::remove_if(code.begin()+ptrdiff_t(std::min(from+1,end)),code.begin()+ptrdiff_t(end),[&ids](uint32_t id) { return std::find(ids.begin(),ids.end(),id) != ids.end(); });
+        const size_t gone = size_t(code.begin()+ptrdiff_t(end)-keep); code.erase(keep,code.begin()+ptrdiff_t(end)); code[at] -= uint32_t(gone)<<16; return;
+    }
+}
 
 static void Bind(Program& program,int stage,VkShaderStageFlagBits flag,const std::string& source,Read& read,Varyings& varyings) {
     for (const uint32_t variable : read.variables) {
@@ -439,7 +454,12 @@ static void Bind(Program& program,int stage,VkShaderStageFlagBits flag,const std
             } else {
                 const auto known = varyings.places.find(id.name);
                 uint32_t place;
-                if (known != varyings.places.end()) place = known->second; else { place = varyings.next; varyings.next += read.slots(type); varyings.places[id.name] = place; }
+                if (known != varyings.places.end()) place = known->second; else {
+                    if (flag == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                        varyings.ungiven.insert(id.name);
+                        if (id.used) Log("program %u reads \"%s\", which its vertex shader does not give",program.name,id.name.c_str()); else varyings.unread.push_back(variable);
+                    }
+                    place = varyings.next; varyings.next += read.slots(type); varyings.places[id.name] = place; }
                 read.code[id.location] = place;
             }
             continue;
@@ -548,13 +568,14 @@ std::shared_ptr<Variant> VariantFor(Program& program,uint32_t fixed) {
 void MakeVariant(const Program& program,Variant& variant) {
     const auto done = TranslateHere(GL_FRAGMENT_SHADER,Settled(program,variant.fixed));
     if (!done->ok) { Log("ERROR a variant of program %u could not be translated: %.600s",program.name,done->log.c_str()); return; }
-    std::vector<uint32_t> code = done->code; Read read(code); uint64_t live = 0;
+    std::vector<uint32_t> code = done->code,unread; Read read(code); uint64_t live = 0;
     for (size_t r = 0; r < program.resources.size(); ++r) if (program.resources[r].stages & VK_SHADER_STAGE_VERTEX_BIT) live |= 1ull<<r;
     for (const uint32_t variable : read.variables) {
         const auto& id = read.ids[variable]; const uint32_t storage = read.storage(variable),type = read.pointed(variable);
         if (storage == spv::StorageClassInput && id.builtin < 0 && id.location) {
             const auto known = program.varyings.find(id.name); if (known == program.varyings.end()) { Log("ERROR a variant of program %u reads \"%s\", which nothing gives it",program.name,id.name.c_str()); return; }
-            code[id.location] = known->second; continue;
+            code[id.location] = known->second; if (!id.used && program.ungiven.count(id.name)) unread.push_back(variable);
+            continue;
         }
         if (storage != spv::StorageClassUniformConstant && storage != spv::StorageClassUniform && storage != spv::StorageClassStorageBuffer) continue;
         if (!id.used) continue;
@@ -569,7 +590,7 @@ void MakeVariant(const Program& program,Variant& variant) {
         }
         if (!placed) { Log("ERROR a variant of program %u uses \"%s\", which it does not have",program.name,name.c_str()); return; }
     }
-    variant.live = live; variant.module = ModuleOf(code);
+    Untell(code,unread); variant.live = live; variant.module = ModuleOf(code);
 }
 
 struct Pending { Later<std::shared_ptr<Translated>> parts[2]; std::string sources[2]; int count = 0; };
@@ -624,7 +645,7 @@ void FinishLink(Program& program) {
     }
     program.hash = 0x70726f67ull;
     for (int s = 0; s < pending->count; ++s) {
-        Place(program,*read[size_t(s)]);
+        Place(program,*read[size_t(s)]); if (s) Untell(program.stages[s].code,varyings.unread);
         program.stages[s].hash = Mix(0x7374616765ull+uint64_t(s),program.stages[s].code.data(),program.stages[s].code.size()*4);
         program.hash = Mix(program.hash,&program.stages[s].hash,8);
         program.stages[s].module = ModuleOf(program.stages[s].code);
@@ -636,7 +657,7 @@ void FinishLink(Program& program) {
         for (int e = 0; e < uniform.count; ++e) { program.by_location.push_back({int(u),e}); program.locations[uniform.name+"["+std::to_string(e)+"]"] = uniform.location+e; }
         program.locations[uniform.name] = uniform.location;
     }
-    program.varyings = varyings.places;
+    program.varyings = varyings.places; program.ungiven = varyings.ungiven;
     static const bool plain = FindArg("-vulkan-no-variants") != 0;
     if (!program.compute && !plain && program.resources.size() <= 64) for (auto& uniform : program.uniforms) if (uniform.places[1].used && uniform.count == 1 && uniform.rows == 1 && uniform.columns == 1)
         for (int s = 0; s < SwitchCount; ++s) if (uniform.name == Switches[s].name) { uniform.switch_at = s; program.fragment_source = pending->sources[1]; }

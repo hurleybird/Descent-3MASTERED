@@ -195,6 +195,10 @@ bool CreateDevice(HWND window,std::string& why) {
     VkPhysicalDeviceProvokingVertexFeaturesEXT provoking = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceLineRasterizationFeaturesEXT lines = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LINE_RASTERIZATION_FEATURES_EXT};
+    // The card's memory is shared with everything on the screen. Where the driver allows it, what does not fit is moved out by the system
+    // and back, as OpenGL has it, and is not refused: the images drawn into are the last to go.
+    VkPhysicalDeviceMemoryPriorityFeaturesEXT priorities = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+    VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pageable = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
     void* tail = nullptr;
     const auto chain = [&tail](auto& one) { one.pNext = tail; tail = &one; };
     const bool has_provoking = Has(extensions,VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME),has_clip = Has(extensions,VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME),
@@ -204,6 +208,8 @@ bool CreateDevice(HWND window,std::string& why) {
     if (has_clip) chain(clip);
     if (has_lines) chain(lines);
     if (has_libraries) chain(libraries);
+    const bool has_paging = Has(extensions,VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME) && Has(extensions,VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME) && !FindArg("-vulkan-no-paging");
+    if (has_paging) { chain(priorities); chain(pageable); }
     chain(have12); chain(have13); have.pNext = tail;
     vkGetPhysicalDeviceFeatures2(dev.physical,&have);
 
@@ -243,6 +249,11 @@ bool CreateDevice(HWND window,std::string& why) {
     if (has_libraries && libraries.graphicsPipelineLibrary && !FindArg("-vulkan-no-libraries")) {
         names.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME); names.push_back(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME); chain(libraries); dev.features.pipeline_libraries = true;
     }
+    if (has_paging && priorities.memoryPriority && pageable.pageableDeviceLocalMemory) {
+        names.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME); names.push_back(VK_EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION_NAME); chain(priorities); chain(pageable); dev.features.memory_priority = true;
+    }
+    VkDeviceMemoryOverallocationCreateInfoAMD beyond = {VK_STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD}; beyond.overallocationBehavior = VK_MEMORY_OVERALLOCATION_BEHAVIOR_ALLOWED_AMD;
+    if (Has(extensions,VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME) && !FindArg("-vulkan-no-paging")) { names.push_back(VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME); chain(beyond); }
     if (Has(extensions,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { names.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); dev.features.memory_budget = true; }
     if (FindArg("-vulkan-shader-info") && Has(extensions,VK_AMD_SHADER_INFO_EXTENSION_NAME)) names.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     chain(want12); chain(want13); want.pNext = tail;
@@ -289,8 +300,17 @@ bool CreateDevice(HWND window,std::string& why) {
     }
     allocator.physicalDevice = dev.physical; allocator.device = dev.device; allocator.instance = dev.instance; allocator.vulkanApiVersion = VK_API_VERSION_1_3;
     allocator.pVulkanFunctions = &functions; allocator.flags = VMA_ALLOCATOR_CREATE_EXTERNALLY_SYNCHRONIZED_BIT|
-        (dev.features.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0);
+        (dev.features.memory_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0)|(dev.features.memory_priority ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT : 0);
+    allocator.preferredLargeHeapBlockSize = VkDeviceSize(64)<<20;
     if (vmaCreateAllocator(&allocator,&dev.allocator) != VK_SUCCESS) { why = "video memory could not be managed"; return false; }
+    if (const int hold = FindArg("-vulkan-hold")) {   // for testing: so many MB of the card are taken and never used, as another program would
+        int held = 0; const int wanted = GetArg(hold+1) ? std::atoi(GetArg(hold+1)) : 0;
+        for (; held < wanted; held += 64) {
+            VkMemoryAllocateInfo ask = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO}; ask.allocationSize = VkDeviceSize(64)<<20; ask.memoryTypeIndex = 0; VkDeviceMemory memory;
+            if (vkAllocateMemory(dev.device,&ask,nullptr,&memory) != VK_SUCCESS) break;
+        }
+        Log("holding %d MB of the card's memory",held);
+    }
     VkSemaphoreTypeCreateInfo type = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO}; type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     VkSemaphoreCreateInfo semaphore = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO}; semaphore.pNext = &type;
     if (vkCreateSemaphore(dev.device,&semaphore,nullptr,&dev.timeline) != VK_SUCCESS) { why = "a timeline could not be made"; return false; }
@@ -590,7 +610,10 @@ static void DestroyBacking(Backing* backing) {
 
 // Memory has run out: what is kept to be used again is given up, and what has been let go but may still be in use is waited for.
 static void ShelveRetired();
-static bool MakeRoom() {
+// Others' programs come and go, and Windows makes its page file longer when it must: it is tried again for some seconds before it is given up.
+static bool MakeRoom(int tries) {
+    if (tries > 30) return false;
+    if (tries) Sleep(100);
     static int told = 0; if (told++ < 3) Log("video memory has run out: what is kept for later is given up (%u MB)",unsigned(shelved_bytes>>20));
     if (dev.lost) return false;
     WaitFor(dev.submitted); RunFinished(); ShelveRetired();
@@ -615,13 +638,14 @@ static Backing* Take(Store store,VkDeviceSize size) {
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT;
     VmaAllocationCreateInfo how = {}; how.usage = store == StoreVideo ? VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE : VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
     how.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT|(store == StoreReadback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
-    if (store == StoreVideo) how.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    how.priority = 0.5f; if (store == StoreVideo) how.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VmaAllocationInfo got = {};
     VkResult result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
-    if (result < 0 && MakeRoom()) result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
+    if (result < 0 && MakeRoom(0)) result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
     if (result < 0 && store == StoreVideo) {   // no room within reach on the card: the processor's memory will do
         how.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
         result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
+        for (int tries = 1; result < 0 && MakeRoom(tries); ++tries) result = vmaCreateBuffer(dev.allocator,&info,&how,&backing->buffer,&backing->allocation,&got);
     }
     Check(result,"making a buffer");
     backing->mapped = static_cast<uint8_t*>(got.pMappedData);
@@ -711,9 +735,9 @@ Image* NewImage(const ImageDesc& desc) {
     if (desc.type == VK_IMAGE_TYPE_3D && (desc.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) info.flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     VmaAllocationCreateInfo how = {}; how.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
     if ((desc.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && uint64_t(desc.width)*desc.height > 256*256)
-        how.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        { how.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; how.priority = 1; } else how.priority = 0.5f;
     VkResult result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
-    if (result < 0 && MakeRoom()) result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
+    for (int tries = 0; result < 0 && MakeRoom(tries); ++tries) result = vmaCreateImage(dev.allocator,&info,&how,&image->image,&image->allocation,nullptr);
     if (result < 0) Log("image %ux%ux%u levels %u layers %u samples %u format %d usage %x",desc.width,desc.height,desc.depth,desc.levels,desc.layers,desc.samples,desc.format,desc.usage);
     Check(result,"making an image");
     return image;

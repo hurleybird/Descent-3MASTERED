@@ -47,6 +47,7 @@
 #include <memory>
 #include <string>
 #include <map>
+#include <set>
 #include <thread>
 #include <mutex>
 #include <unordered_map>
@@ -135,7 +136,7 @@ struct Features {
     uint32_t mark = 0;                            // of all that the device was made with
     bool pipeline_libraries = false;   // a pipeline can be put together at once from parts made ahead
     bool provoking_vertex = false,depth_clip_control = false,wide_lines = false,line_modes = false,anisotropy = false;
-    bool memory_budget = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
+    bool memory_budget = false,memory_priority = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
     bool subgroup_size = false,push_descriptor = false,texel_alignment = false,maintenance5 = false,feedback_layout = false;
     bool mapped_video_memory = false;             // the processor can write all of the card's memory
 };
@@ -396,7 +397,7 @@ struct Program {
     Stage stages[2];                              // vertex or compute, fragment
     std::string vertex_source;                    // for the drawing of points, which needs a size said
     std::string fragment_source;                  // for variants, if it has switches
-    std::map<std::string,uint32_t> varyings;      // places of what goes from stage to stage
+    std::map<std::string,uint32_t> varyings; std::set<std::string> ungiven;      // places of what goes from stage to stage
     std::map<uint32_t,std::shared_ptr<Variant>> variants;
     uint32_t fixed = 0; bool fixed_stale = true;  // how the switches stand, two bits each: 0 as the uniform says, else its value and one
     VkShaderModule points = VK_NULL_HANDLE;
