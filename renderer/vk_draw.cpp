@@ -321,8 +321,8 @@ static uint64_t HashOf(const void* data,size_t bytes) {
     return hash;
 }
 
-static Later<VkPipeline> StartPipeline(const PipelineParts& parts,const PipelineKey& key,Piece piece = Whole) {
-    return Later<VkPipeline>::start(piece != Whole || parts.compute ? Next : Whenever,[parts,key,piece] { return MakePipeline(parts,key,piece); });
+static Later<VkPipeline> StartPipeline(const PipelineParts& parts,const PipelineKey& key,Piece piece = Whole,bool ahead = false) {
+    return Later<VkPipeline>::start(piece == Whole && !parts.compute ? Whenever : ahead ? Ahead : Next,[parts,key,piece] { return MakePipeline(parts,key,piece); });
 }
 // What of a pipeline's state one of its parts hangs on.
 static PipelineKey PieceOf(const PipelineKey& key,Piece piece) {
@@ -363,7 +363,7 @@ static VkPipeline Stopgap(Program& program,const PipelineKey& key,uint64_t hash)
 
 // The pipelines this program was drawn with on earlier runs are made now, by other threads, before anything asks for them.
 void PreparePipelines(Program& program) {
-    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name,nullptr,nullptr},PipelineKey{}); return; }
+    if (program.compute) { program.pipelines[0] = StartPipeline({VK_NULL_HANDLE,VK_NULL_HANDLE,program.stages[0].module,program.layouts.pipeline,program.name,nullptr,nullptr},PipelineKey{},Whole,program.ahead); return; }
     for (const auto& held : RememberedPipelines(program.hash)) {
         PipelineKey key; if (held.size() != sizeof(key)) continue;
         std::memcpy(&key,held.data(),sizeof(key));
@@ -372,8 +372,13 @@ void PreparePipelines(Program& program) {
     }
     if (dev.features.pipeline_libraries) for (int clip = 0; clip <= int(program.clips); ++clip) for (Piece piece : {BeforeRaster,Shading}) {
         PipelineKey key; std::memset(&key,0,sizeof(key)); key.kind = 2; key.clip = uint8_t(clip); key = PieceOf(key,piece); auto& held = program.pieces[PieceHash(key,piece)];
-        if (!held.valid()) held = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key,piece);
+        if (!held.valid()) held = StartPipeline({program.stages[0].module,program.stages[1].module,VK_NULL_HANDLE,program.layouts.pipeline,program.name,nullptr,nullptr},key,piece,program.ahead);
     }
+}
+bool PartsAreReady(const Program& program) {
+    if (program.compute) { const auto made = program.pipelines.find(0); return made == program.pipelines.end() || made->second.ready(); }
+    for (const auto& one : program.pieces) if (!one.second.ready()) return false;
+    return true;
 }
 void ForgetPipelines(Program& program) {
     for (auto& one : program.pipelines) if (one.second.drop()) {} else if (const VkPipeline pipeline = one.second.get()) AfterCurrent([pipeline] { vkDestroyPipeline(dev.device,pipeline,nullptr); });

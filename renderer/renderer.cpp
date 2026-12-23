@@ -1374,6 +1374,10 @@ void rend_RetireScene()
 {
 	if (Renderer_initted) renderer_inst->RetireScene();
 }
+bool rend_LampsShown()
+{
+	return Renderer_initted && renderer_inst->LampsShown();
+}
 void rend_PrepareLevelPrograms(bool has_fog)
 {
 	if (Renderer_initted) renderer_inst->PrepareLevelPrograms(has_fog);

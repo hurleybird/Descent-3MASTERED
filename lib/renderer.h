@@ -771,7 +771,7 @@ int rend_GetMaxAnisotropy();
 
 // Whether the screen the game is on can be sent more than white now, and the
 // brightness of white and of the brightest that Windows gives for it, in nits.
-enum { HDR_DISPLAY_NEEDS_VULKAN, HDR_DISPLAY_OFF, HDR_DISPLAY_READY };
+enum { HDR_DISPLAY_NEEDS_VULKAN, HDR_DISPLAY_OFF, HDR_DISPLAY_READY, HDR_DISPLAY_REFUSED };
 struct renderer_hdr_display { int state; float white, peak; };
 void rend_GetHdrDisplay(renderer_hdr_display* display);
 
@@ -817,6 +817,8 @@ void rend_ResetCache ();
 // End the world-resource lifetime without discarding the displayed UI/backdrop.
 void rend_RetireScene();
 void rend_PrepareLevelPrograms(bool has_fog);
+// Whether the lamps still light the world: a choice of lighting can wait a moment for the programs it needs.
+bool rend_LampsShown();
 
 void rend_UpdateCommon(float* projection, float* modelview, int depth = 0);
 void rend_SetCommonDepth(int depth);

@@ -487,6 +487,7 @@ int GL4Renderer::Setup(HDC glhdc)
 	mprintf((0, "Making context current\n"));
 	if (!wglMakeCurrent((HDC)glhdc, ResourceContext))
 		Int3();
+	ShaderProgram::AheadFor(glhdc);
 
 	dwglCreateContextAttribsARB = (PFNWGLCREATECONTEXTATTRIBSARBPROC)opengl_GLADLoad("wglCreateContextAttribsARB");
 	if (!dwglCreateContextAttribsARB)
@@ -949,6 +950,8 @@ void GL4Renderer::Close()
 	motionblurshader.Destroy();
 	bloom.DestroyShaders();
 	ao.Destroy();
+
+	ShaderProgram::StopAhead(!Renderer_recreating);
 
 	FreeImages();
 	DestroyFontBatchResources();

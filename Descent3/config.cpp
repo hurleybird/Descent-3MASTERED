@@ -680,6 +680,17 @@ void config_gamma()
 static constexpr ushort AO_OVERSCAN_DISABLED_PERCENT = 100;
 static constexpr ushort AO_OVERSCAN_ENABLED_PERCENT = 107;
 
+static const char* ConfigHdrTitle(int state)
+{
+	switch (state)
+	{
+	case HDR_DISPLAY_READY: return "HDR";
+	case HDR_DISPLAY_OFF: return "HDR (off in Windows)";
+	case HDR_DISPLAY_REFUSED: return "HDR (refused)";
+	default: return "HDR (Vulkan only)";
+	}
+}
+
 static const char* ConfigFilteringCheckboxTitle(bool mipmapping)
 {
 	return mipmapping ? "Trilinear Filtering" : TXT_BILINEAR;
@@ -1348,6 +1359,7 @@ struct video_menu
 	bool* mipmapping;
 	bool* bloom_enabled;
 	bool* hdr_output;
+	int hdr_state;				// what its title says of the screen
 	bool* screen_sync;
 	bool* refined_cockpits;
 	bool* perf_markers;
@@ -1395,6 +1407,19 @@ struct video_menu
 		const int maximum = rend_GetMaxAnisotropy();
 		const bool usable = mipmapping && *mipmapping && maximum >= 2;
 		sheet->SetGadgetEnabled(IDV_ANISOTROPY, usable);
+	}
+
+	// Windows can have HDR switched on and off while the page is open, and the window can go to another screen.
+	void update_hdr_title()
+	{
+		if (!sheet || !hdr_output)
+			return;
+		renderer_hdr_display display;
+		rend_GetHdrDisplay(&display);
+		if (display.state == hdr_state)
+			return;
+		hdr_state = display.state;
+		sheet->SetGadgetTitle(IDV_HDR, ConfigHdrTitle(hdr_state));
 	}
 
 	void update_draw_call_title()
@@ -1498,6 +1523,7 @@ struct video_menu
 		bool display_changed = fullscreen && sheet->HasChanged(fullscreen);
 		bool fov_changed = false;
 		bool ui_changed = false;
+		bool hdr_asked = false;
 		bool filtering_prerequisites_changed = false;
 
 		if (filtering && sheet->HasChanged(filtering))
@@ -1536,6 +1562,7 @@ struct video_menu
 		if (hdr_output && sheet->HasChanged(hdr_output))
 		{
 			Render_preferred_state.hdr_output = *hdr_output;
+			hdr_asked = *hdr_output;
 			changed = true;
 		}
 		if (refined_cockpits && sheet->HasChanged(refined_cockpits))
@@ -1621,6 +1648,14 @@ struct video_menu
 		bool display_applied = apply_display_settings(display_changed, display_changed);
 		if (changed || fov_changed || display_applied || ui_changed)
 			sheet->UpdateChanges();
+		update_hdr_title();
+		// Said outright: the switch by itself changes nothing then.
+		if (hdr_asked && hdr_state == HDR_DISPLAY_OFF)
+			DoMessageBox("HDR", "HDR is off in Windows.\nPress Win+Alt+B to turn it on. The game follows.", MSGBOX_OK);
+		else if (hdr_asked && hdr_state == HDR_DISPLAY_REFUSED)
+			DoMessageBox("HDR", "The graphics driver refused HDR on this screen.", MSGBOX_OK);
+		else if (hdr_asked && hdr_state == HDR_DISPLAY_NEEDS_VULKAN)
+			DoMessageBox("HDR", "HDR needs the game to run on Vulkan. This is OpenGL.", MSGBOX_OK);
 	}
 
 	void update_ao_preset_control()
@@ -1732,9 +1767,8 @@ struct video_menu
 		refined_cockpits = sheet->AddLongCheckBox("Refined cockpits (test)", CockpitRefinementEnabled());
 		renderer_hdr_display hdr_display;
 		rend_GetHdrDisplay(&hdr_display);
-		hdr_output = sheet->AddLongCheckBox(hdr_display.state == HDR_DISPLAY_READY ? "HDR" :
-			hdr_display.state == HDR_DISPLAY_OFF ? "HDR (off in Windows)" : "HDR (Vulkan only)",
-			Render_preferred_state.hdr_output, IDV_HDR);
+		hdr_state = hdr_display.state;
+		hdr_output = sheet->AddLongCheckBox(ConfigHdrTitle(hdr_state), Render_preferred_state.hdr_output, IDV_HDR);
 		screen_sync = sheet->AddLongCheckBox(hdr_display.state == HDR_DISPLAY_NEEDS_VULKAN ? "VSync (Vulkan only)" : "VSync",
 			Render_preferred_state.vsync);
 
@@ -2016,6 +2050,13 @@ static void ConfigOptionsUICallback()
 	}
 	if (Config_options_capture_output && Config_options_capture_frames == 3 && FindArg("-capture-options-lights"))
 		ConfigCaptureSetDynamicLights();
+	// As if the box, on already, had just been ticked: its value is behind what it shows, as after a click.
+	static bool tick_hdr = AutomatedCaptureFrameIndex() >= 0 && FindArg("-capture-options-hdr") != 0;
+	if (tick_hdr && Config_active_video_menu)
+	{
+		tick_hdr = false;
+		*Config_active_video_menu->hdr_output = false;
+	}
 	if (Config_options_capture_output && Config_options_capture_frames >= 5)
 	{
 		// Capture after this UI frame has been drawn and composited. Modal UI
@@ -2028,6 +2069,7 @@ static void ConfigOptionsUICallback()
 		Config_active_video_menu)
 	{
 		Config_active_video_menu->update_draw_call_title();
+		Config_active_video_menu->update_hdr_title();
 	}
 }
 
@@ -2457,19 +2499,19 @@ struct details_menu
 	// same with every emitter casting shadows. Then rooms lit by their own
 	// lamps in place of what was baked from them; outdoors, where there is no
 	// sun yet, that keeps its baked light.
-	enum { LIGHTING_ORIGINAL, LIGHTING_SHADOWS, LIGHTING_LAMPS };
+	enum { LIGHTING_BAKED, LIGHTING_BAKED_SHADOWS, LIGHTING_REAL_TIME };
 	static int LightingChosen()
 	{
 		if (!Render_preferred_state.dynamic_shadows || !Render_preferred_state.per_pixel_lighting)
-			return LIGHTING_ORIGINAL;
-		return Render_preferred_state.lamp_lighting ? LIGHTING_LAMPS : LIGHTING_SHADOWS;
+			return LIGHTING_BAKED;
+		return Render_preferred_state.lamp_lighting ? LIGHTING_REAL_TIME : LIGHTING_BAKED_SHADOWS;
 	}
 
 	// The three that follow it say nothing about the game's own way, and are
 	// not shown with it.
 	void UpdateLightingOptionVisibility()
 	{
-		const bool visible = *lighting != LIGHTING_ORIGINAL;
+		const bool visible = *lighting != LIGHTING_BAKED;
 		sheet->SetGadgetVisible(IDD_SOFT_SHADOWS, visible);
 		sheet->SetGadgetVisible(IDD_BOUNCED_LIGHT, visible);
 		sheet->SetGadgetVisible(IDD_FULL_MIRRORS, visible);
@@ -2479,10 +2521,10 @@ struct details_menu
 	{
 		if (*lighting != LightingChosen())
 		{
-			Render_preferred_state.dynamic_shadows = *lighting != LIGHTING_ORIGINAL;
-			Render_preferred_state.lamp_lighting = *lighting == LIGHTING_LAMPS;
+			Render_preferred_state.dynamic_shadows = *lighting != LIGHTING_BAKED;
+			Render_preferred_state.lamp_lighting = *lighting == LIGHTING_REAL_TIME;
 			// Both of the others are worked out for every pixel.
-			if (*lighting != LIGHTING_ORIGINAL)
+			if (*lighting != LIGHTING_BAKED)
 				Render_preferred_state.per_pixel_lighting = true;
 		}
 		Render_preferred_state.soft_shadows = *soft_shadows;
@@ -2554,15 +2596,17 @@ struct details_menu
 		draw_distance = sheet->AddLongCheckBox("Draw distance", Render_extended_draw_distance);
 
 		sheet->NewGroup("Lighting", 0, 88);
-		lighting = sheet->AddFirstRadioButton("Original");
-		sheet->AddRadioButton("Shadows");
-		sheet->AddRadioButton("Lamps");
+		// By what lights the rooms: the light baked into the level; that, with weapons and headlights casting shadows;
+		// or the level's own light fixtures, worked out as the game runs.
+		lighting = sheet->AddFirstLongRadioButton("Baked (original)");
+		sheet->AddLongRadioButton("Baked + live shadows");
+		sheet->AddLongRadioButton("Real-time lights");
 		*lighting = lighting_applied = LightingChosen();
-		sheet->NewGroup(NULL, 96, 100);
+		sheet->NewGroup(NULL, 0, 146);
 		soft_shadows = sheet->AddLongCheckBox("Soft shadows", Render_preferred_state.soft_shadows, IDD_SOFT_SHADOWS);
 		dynamic_bounce = sheet->AddLongCheckBox("Bounced light", Render_preferred_state.dynamic_bounce, IDD_BOUNCED_LIGHT);
 		// A mirror otherwise shows the world by its baked light, which is far less work.
-		mirror_lighting = sheet->AddLongCheckBox("Full mirrors", Render_preferred_state.mirror_lighting, IDD_FULL_MIRRORS);
+		mirror_lighting = sheet->AddLongCheckBox("Real-time mirrors", Render_preferred_state.mirror_lighting, IDD_FULL_MIRRORS);
 		UpdateLightingOptionVisibility();
 		return sheet;
 	};
@@ -2719,11 +2763,12 @@ void OptionsMenu()
 			Config_options_old_ui_callback = GetUICallback();
 			Config_options_capture_output = capture_options ? options_capture_output : NULL;
 			Config_options_capture_frames = 0;
-			const bool capture_gamma = capture_options && FindArg("-capture-options-gamma");
-			if (capture_gamma)
+			const bool capture_hdr = capture_options && FindArg("-capture-options-hdr");
+			const bool capture_gamma = capture_options && !capture_hdr && FindArg("-capture-options-gamma");
+			if (capture_gamma || capture_hdr)
 			{
-				// Pictures of this page, of the brightness window it opens, and of the page after that is cancelled.
-				static const int presses[3] = { IDV_AUTOGAMMA, UID_CANCEL, UID_CANCEL };
+				// Pictures of this page, of the brightness window or the message it opens, and of the page after that is closed.
+				const int presses[3] = { capture_hdr ? IDV_HDR : IDV_AUTOGAMMA, capture_hdr ? UID_OK : UID_CANCEL, UID_CANCEL };
 				Config_options_capture_output = NULL;
 				ui_BeginCaptureResults(options_capture_output, presses, 3);
 			}
@@ -2767,7 +2812,7 @@ void OptionsMenu()
 				PerfMarkersEndFrame();
 			} while (1);
 
-			if (capture_gamma)
+			if (capture_gamma || capture_hdr)
 				ui_EndCaptureResults();
 			SetUICallback(Config_options_old_ui_callback);
 			Config_options_old_ui_callback = NULL;

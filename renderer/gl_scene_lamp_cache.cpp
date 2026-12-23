@@ -273,7 +273,7 @@ bool GL4Renderer::LayoutSceneLampCache(const d3scene::FrameData& data) {
 }
 
 void GL4Renderer::PrepareSceneLampBakeProgram() {
-    if (scene_lamp_bake_program.Handle()) return;
+    if (scene_lamp_bake_program.Settled()) return;
     static const int search = int(CacheSetting("-lamp-cache-search",12,4,64)), taps = int(CacheSetting("-lamp-cache-taps",24,4,64));
     static const int turns = int(CacheSetting("-lamp-cache-turns",2,1,8));
     std::string fragment = SceneLightingSource();
@@ -317,7 +317,7 @@ void main() {
     lamp_light = vec4(sum*lamp_scale,0.0);
 }
 )GLSL";
-    scene_lamp_bake_program.AttachSource(R"GLSL(#version 330 core
+    if (!scene_lamp_bake_program.AttachSource(R"GLSL(#version 330 core
 layout(location=0) in vec3 position;
 layout(location=4) in vec3 normal;
 layout(location=7) in uint polygon;
@@ -334,7 +334,7 @@ void main() {
     vec2 at = vec2(dot(from,across.xyz)+across.w,dot(from,up.xyz)+up.w);
     // A face of some other sheet, or of none, is put where nothing is drawn.
     gl_Position = origin.w == lamp_sheet ? vec4(at*2.0-1.0,0.0,1.0) : vec4(2.0,2.0,2.0,1.0);
-})GLSL",fragment.c_str());
+})GLSL",fragment.c_str())) return;
     const GLuint handle = scene_lamp_bake_program.Handle();
     const GLuint draw = glGetUniformBlockIndex(handle,"SceneDrawBlock"), view = glGetUniformBlockIndex(handle,"SceneViewBlock");
     if (draw != GL_INVALID_INDEX) glUniformBlockBinding(handle,draw,SceneLampDrawBinding);
@@ -383,7 +383,7 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
     if (scene_lamp_cache_sequence == data.sequence && scene_lamp_cache_frame_lifetime == data.scene_lifetime) return;
     scene_lamp_cache_sequence = data.sequence; scene_lamp_cache_frame_lifetime = data.scene_lifetime;
     if (!SceneLampCacheRequested() || !data.has_shadow_focus || data.lighting_quality != d3scene::LightingQuality::Pixel ||
-        !scene_shadow_texture) { scene_lamp_cache_ready = false; return; }
+        !scene_shadow_texture) { scene_lamp_cache_ready = scene_lamp_cache_whole = false; return; }
     const auto clock = [] { return std::chrono::steady_clock::now(); };
     const auto started = clock();
 
@@ -539,7 +539,8 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
         // As many a frame as a sixteenth of what there is, so that a great many, as when the ship is put down somewhere
         // new, are most of them in within a quarter of a second.
         static const int least = int(CacheSetting("-lamp-cache-a-frame",4,1,100000));
-        size_t share = fresh ? bakes : std::max(size_t(least),(bakes+15)/16);
+        // Where the kept light is only being made ready, and nothing shows it yet, so it is from the first.
+        size_t share = fresh ? lighting_rehearses ? 0 : bakes : std::max(size_t(least),(bakes+15)/16);
         if (!fresh) std::sort(wanted.begin(),wanted.end(),[](const Wanted& a,const Wanted& b) { return a.apart < b.apart || (a.apart == b.apart && a.lamp < b.lamp); });
         for (const auto& each : wanted) {
             if (!share) { ++waiting; continue; }
@@ -570,6 +571,7 @@ void GL4Renderer::UpdateSceneLampCache(const d3scene::Presentation& frame) {
                 }
         }
     }
+    scene_lamp_cache_whole = !fresh && !waiting;
     if (work.empty() && !fresh) { scene_lamp_cache_ready = true; return; }
     PERF_MARKER_SCOPE("Scene.LampCache");
     PrepareSceneShadowProgram();

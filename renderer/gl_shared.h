@@ -83,6 +83,14 @@ class ShaderProgram
 	};
 
 	GLuint m_name;
+	GLuint m_begun = 0;  // on its way: given to the driver, and not yet asked after
+	static int s_acts;
+	static bool s_missing;
+	bool Attach(std::initializer_list<std::pair<GLenum, const char*>> shaders);
+	void Begin(std::initializer_list<std::pair<GLenum, const char*>> shaders);
+	bool Arrived() const;
+	void TakeBack(bool wanted);
+	void Finish();
 	GLint m_dynamic_light_count = -1;
 	GLint m_dynamic_face_normal = -1;
 	GLint m_dynamic_light_positions = -1;
@@ -109,8 +117,24 @@ public:
 		m_name = 0;
 	}
 
-	void AttachSource(const char* vertexsource, const char* fragsource);
-	void AttachComputeSource(const char* source);
+	// These say false where the program is only on its way (Ahead): whoever asked leaves it at that, and asks again.
+	bool AttachSource(const char* vertexsource, const char* fragsource);
+	bool AttachComputeSource(const char* source);
+	// Whether there is nothing to be done about it now: it is there, or it is asked for ahead of need and left for later.
+	bool Settled();
+	// Programs asked for ahead of need, for a choice that may be made in the menu. Between Ahead and EndAhead a program that
+	// is not there is given to the driver's own threads and not waited for, and one that has come back is taken up, as many
+	// as are allowed; EndAhead says whether all that were asked for are there. False from CanBeAhead: the driver would do
+	// all of it on the spot.
+	static bool CanBeAhead();
+	static void Ahead(int acts, bool awaited);  // awaited: the choice has been made, and all speed is wanted
+	static bool EndAhead();
+	static void AheadFor(void* window);
+	static void StopAhead(bool for_good);
+	struct Making;
+private:
+	std::shared_ptr<Making> m_making;
+public:
 	void AttachSourceFromDefiniton(ShaderDefinition& def);
 	//Attaches strings with some preprocessor statements.
 	//Defines USE_TEXTURING if textured is true.

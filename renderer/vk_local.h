@@ -353,7 +353,7 @@ struct Resource {                                 // one binding of a program
 
 // Work for other threads, the most urgent first. Whoever comes to need it before any of them has begun does it itself.
 struct Work { std::function<void()> run; std::atomic<bool> taken{false}; };
-enum Urgency { Soon,Next,Whenever,Urgencies };
+enum Urgency { Soon,Next,Ahead,Whenever,Urgencies };   // the first two: what a draw may come to wait for
 void InBackground(std::shared_ptr<Work> work,Urgency urgency);
 void FinishPressing();                            // waits for all of the first two kinds
 
@@ -404,7 +404,7 @@ struct Program {
     std::map<uint32_t,std::shared_ptr<Variant>> variants;
     uint32_t fixed = 0; bool fixed_stale = true;  // how the switches stand, two bits each: 0 as the uniform says, else its value and one
     VkShaderModule points = VK_NULL_HANDLE;
-    bool compute = false,linked = false,doomed = false,clips = false;
+    bool compute = false,linked = false,doomed = false,clips = false,ahead = false;
     std::string log;
     std::shared_ptr<void> pending;                // the work of another thread, until it is asked after
     std::vector<Resource> resources;
@@ -433,6 +433,8 @@ struct Program {
 void ShaderSource(Shader& shader);                // checks and keeps
 void LinkProgram(Program& program);               // starts it; FinishLink waits and lays the bindings out
 void FinishLink(Program& program);
+bool LinkIsDone(Program& program);                // asks, and does not wait: it is linked, and could be drawn with at once
+bool PartsAreReady(const Program& program);
 void LaySlots(Program& program);
 void DestroyProgram(Program& program);
 uint32_t SwitchesOf(Program& program);

@@ -15,6 +15,13 @@
 * You should have received a copy of the GNU General Public License
 * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <string.h>
 #include <string>
 #include <vector>
@@ -707,9 +714,9 @@ static GLuint CompileShaderFromFile(GLenum type, const char* filename)
 	return name;
 }
 
-static GLuint CompileShader(GLenum type, int numstrs, const char** src, GLint* lengths)
+static GLuint CompileShader(GLenum type, int numstrs, const char** src, GLint* lengths, bool wait = true)
 {
-	if (AutomatedCaptureFrameIndex() >= 0)
+	if (wait && AutomatedCaptureFrameIndex() >= 0)
 		AutomatedCaptureLog("shader made in flight frame=%d type=%x size=%d", AutomatedCaptureFrameIndex(), type, lengths ? lengths[0] : 0);
 	GLuint name = glCreateShader(type);
 	// Capture-only: a text no driver has seen before, so that nothing it kept from an earlier run is used again.
@@ -730,6 +737,7 @@ static GLuint CompileShader(GLenum type, int numstrs, const char** src, GLint* l
 	else
 		glShaderSource(name, numstrs, src, lengths);
 	glCompileShader(name);
+	if (!wait) return name;
 	GLint status;
 	glGetShaderiv(name, GL_COMPILE_STATUS, &status);
 	if (status == GL_FALSE)
@@ -811,50 +819,260 @@ void ShaderProgram::CreateCommonBindings(int bindindex)
 	ClearBinding();
 }
 
-void ShaderProgram::AttachComputeSource(const char* source)
+int ShaderProgram::s_acts = -1;  // how many more may be begun or taken up ahead of need; less than none outside of that
+bool ShaderProgram::s_missing = false;
+
+#ifndef GL_COMPLETION_STATUS_KHR
+#define GL_COMPLETION_STATUS_KHR 0x91B1
+#endif
+
+// A program is made by whoever comes to ask after it, and that takes seconds where the driver has not kept it from an
+// earlier run. KHR_parallel_shader_compile is no way out: a driver may have its own threads make the programs and still
+// keep whoever asks whether one is done waiting until it is. So those asked for ahead of need are made by a thread with a
+// context of its own, and handed over as the driver's own code for them. The two contexts share nothing: where they do,
+// AMD's driver has each wait for whatever the other is making. Vulkan has threads for it already.
+struct ShaderProgram::Making
 {
-	GLint size = strlen(source);
-	const GLuint shader = CompileShader(GL_COMPUTE_SHADER, 1, &source, &size);
-	m_name = glCreateProgram();
-	glAttachShader(m_name, shader);
-	glLinkProgram(m_name);
-	glDeleteShader(shader);
-	GLint status;
-	glGetProgramiv(m_name, GL_LINK_STATUS, &status);
-	if (status == GL_FALSE) {
-		char message[4096] = {};
-		glGetProgramInfoLog(m_name, sizeof(message), nullptr, message);
-		Error("Compute program link failed: %s", message);
+	GLuint program = 0;
+	int count = 0;
+	GLenum types[2] = {};
+	std::string texts[2];
+	GLenum format = 0;
+	std::vector<char> code;  // empty: it could not be made, and is tried again where that is told of
+	bool there = false;
+};
+#if defined(WIN32) && !defined(SDL3)
+extern PFNWGLCREATECONTEXTATTRIBSARBPROC dwglCreateContextAttribsARB;
+#endif
+namespace
+{
+using Making = ShaderProgram::Making;
+struct Maker
+{
+	std::thread thread;
+	std::mutex lock;
+	std::condition_variable changed;
+	std::deque<std::shared_ptr<Making>> asked;
+	std::atomic<bool> over{false};
+	bool tried = false, able = false, hurry = false, gone = false;
+#if defined(WIN32) && !defined(SDL3)
+	HDC window = nullptr;
+	HGLRC context = nullptr;
+#endif
+};
+Maker& maker = *new Maker;  // never taken down: when the game ends, its thread may still be at work
+
+void Make(Making& making, bool to_hand_over = false)
+{
+	making.program = glCreateProgram();
+	if (to_hand_over) glProgramParameteri(making.program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+	GLuint shaders[2] = {};
+	for (int i = 0; i < making.count; ++i)
+	{
+		const char* text = making.texts[i].c_str(); GLint length = GLint(making.texts[i].size());
+		shaders[i] = CompileShader(making.types[i], 1, &text, &length, false);
+		glAttachShader(making.program, shaders[i]);
 	}
+	glLinkProgram(making.program);
+	for (int i = 0; i < making.count; ++i) glDeleteShader(shaders[i]);
 }
 
-void ShaderProgram::AttachSource(const char* vertexsource, const char* fragsource)
+#if defined(WIN32) && !defined(SDL3)
+void MakePrograms()
 {
-	GLint vertexsourcelen = strlen(vertexsource);
-	GLint fragsourcelen = strlen(fragsource);
-	GLuint vertexprog = CompileShader(GL_VERTEX_SHADER, 1, &vertexsource, &vertexsourcelen);
-	GLuint fragmentprog = CompileShader(GL_FRAGMENT_SHADER, 1, &fragsource, &fragsourcelen);
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	if (!wglMakeCurrent(maker.window, maker.context)) { std::lock_guard<std::mutex> hold(maker.lock); maker.able = false; }
+	std::unique_lock<std::mutex> hold(maker.lock);
+	maker.tried = true; maker.changed.notify_all();
+	while (maker.able)
+	{
+		maker.changed.wait(hold, [] { return maker.over || !maker.asked.empty(); });
+		if (maker.over) break;
+		// The driver makes several at once if it is given them, and then has less to spare for the game: only when
+		// someone waits for them.
+		std::vector<std::shared_ptr<Making>> now;
+		do { now.push_back(maker.asked.front()); maker.asked.pop_front(); } while (maker.hurry && !maker.asked.empty());
+		hold.unlock();
+		for (const auto& one : now) if (!maker.over) Make(*one, true);
+		for (const auto& one : now)
+		{
+			if (maker.over) break;
+			GLint status = GL_FALSE, size = 0; glGetProgramiv(one->program, GL_LINK_STATUS, &status);
+			if (status) glGetProgramiv(one->program, GL_PROGRAM_BINARY_LENGTH, &size);
+			if (size > 0) { one->code.resize(size_t(size)); GLsizei got = 0; glGetProgramBinary(one->program, size, &got, &one->format, one->code.data()); one->code.resize(size_t(got)); }
+			glDeleteProgram(one->program);
+			hold.lock(); one->there = true; maker.changed.notify_all(); hold.unlock();
+		}
+		hold.lock();
+	}
+	hold.unlock();
+	wglMakeCurrent(nullptr, nullptr);
+	hold.lock(); maker.gone = true; maker.changed.notify_all();
+}
+#endif
+}
 
-	m_name = glCreateProgram();
-	glAttachShader(m_name, vertexprog);
-	glAttachShader(m_name, fragmentprog);
-	glLinkProgram(m_name);
+// With the context the programs are for current on this thread.
+bool ShaderProgram::CanBeAhead()
+{
+	if (VK_Active()) return true;
+#if defined(WIN32) && !defined(SDL3)
+	if (!maker.tried)
+	{
+		maker.over = maker.able = maker.gone = false;
+		const GLint attribs[] = {WGL_CONTEXT_MAJOR_VERSION_ARB, RendererOpenGLMajorVersion, WGL_CONTEXT_MINOR_VERSION_ARB, RendererOpenGLMinorVersion,
+			WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB, 0};
+		GLint formats = 0; glGetIntegerv(GL_NUM_PROGRAM_BINARY_FORMATS, &formats);
+		maker.context = dwglCreateContextAttribsARB && formats > 0 ? dwglCreateContextAttribsARB(maker.window, nullptr, attribs) : nullptr;
+		if (maker.context)
+		{
+			std::unique_lock<std::mutex> hold(maker.lock);
+			maker.able = true; maker.thread = std::thread(MakePrograms);
+			maker.changed.wait(hold, [] { return maker.tried; });
+		}
+		maker.tried = true;
+		AutomatedCaptureLog("programs ahead of need: %s", maker.able ? "made on a thread of their own" : "not possible");
+	}
+	return maker.able;
+#else
+	return false;
+#endif
+}
+
+// The window the programs are for: the context that makes them ahead of need draws nothing, but is made like the window's own.
+void ShaderProgram::AheadFor(void* window)
+{
+#if defined(WIN32) && !defined(SDL3)
+	maker.window = static_cast<HDC>(window);
+#endif
+}
+
+// Before the context goes. What is being made just then is waited for, but not when the game ends: that can take
+// seconds, and nobody will use it.
+void ShaderProgram::StopAhead(bool for_good)
+{
+#if defined(WIN32) && !defined(SDL3)
+	if (maker.thread.joinable())
+	{
+		{ std::lock_guard<std::mutex> hold(maker.lock); maker.over = true; }
+		maker.changed.notify_all();
+		// Below other programs' threads it may not get to run at all, and the game does not go before all its threads have.
+		SetThreadPriority(maker.thread.native_handle(), THREAD_PRIORITY_ABOVE_NORMAL);
+		if (for_good)
+		{
+			std::unique_lock<std::mutex> hold(maker.lock);
+			if (!maker.changed.wait_for(hold, std::chrono::milliseconds(300), [] { return maker.gone; }))
+			{
+				AutomatedCaptureLog("left with the driver still making programs");
+				maker.thread.detach(); maker.able = false;
+				return;
+			}
+		}
+		maker.thread.join();
+	}
+	if (maker.context) wglDeleteContext(maker.context);
+	maker.context = nullptr;
+#endif
+	maker.asked.clear(); maker.tried = maker.able = false;
+}
+
+void ShaderProgram::Ahead(int acts, bool awaited)
+{
+	s_acts = acts; s_missing = false;
+	{ std::lock_guard<std::mutex> hold(maker.lock); maker.hurry = awaited; }
+	VK_LinkAhead(true);
+}
+bool ShaderProgram::EndAhead() { s_acts = -1; VK_LinkAhead(false); return !s_missing; }
+
+// Gives the program to the thread, or makes it here.
+void ShaderProgram::Begin(std::initializer_list<std::pair<GLenum, const char*>> shaders)
+{
+	const auto making = std::make_shared<Making>();
+	for (const auto& shader : shaders) { making->types[making->count] = shader.first; making->texts[making->count++] = shader.second; }
+	if (s_acts < 0 || VK_Active()) { Make(*making); m_begun = making->program; return; }
+	m_making = making;
+	{ std::lock_guard<std::mutex> hold(maker.lock); maker.asked.push_back(making); }
+	maker.changed.notify_all();
+}
+
+bool ShaderProgram::Arrived() const
+{
+	if (m_making) { std::lock_guard<std::mutex> hold(maker.lock); return m_making->there; }
+	GLint there = GL_FALSE;
+	glGetProgramiv(m_begun, GL_COMPLETION_STATUS_KHR, &there);
+	return there != GL_FALSE;
+}
+
+// Waits for one that is being made, and makes one that has not been begun: here if it is wanted, and not at all if not.
+void ShaderProgram::TakeBack(bool wanted)
+{
+	if (!m_making) return;
+	const auto making = std::move(m_making);
+	m_making.reset();
+	{
+		std::unique_lock<std::mutex> hold(maker.lock);
+		const auto at = std::find(maker.asked.begin(), maker.asked.end(), making);
+		if (at != maker.asked.end())
+			maker.asked.erase(at);
+		else if (wanted)
+			maker.changed.wait(hold, [&making] { return making->there; });
+	}
+	if (!wanted) return;
+	if (!making->code.empty())
+	{
+		m_begun = glCreateProgram();
+		glProgramBinary(m_begun, making->format, making->code.data(), GLsizei(making->code.size()));
+		GLint status = GL_FALSE; glGetProgramiv(m_begun, GL_LINK_STATUS, &status);
+		if (status) return;
+		glDeleteProgram(m_begun);
+	}
+	Make(*making); m_begun = making->program;
+}
+
+bool ShaderProgram::Settled()
+{
+	if (m_name) return true;
+	if (s_acts < 0) return false;
+	if (s_acts > 0 && ((!m_begun && !m_making) || Arrived())) return false;
+	s_missing = true;
+	return true;
+}
+
+// Waits for the program if it is still on its way.
+void ShaderProgram::Finish()
+{
+	TakeBack(true);
+	m_name = m_begun; m_begun = 0;
 	GLint status;
 	glGetProgramiv(m_name, GL_LINK_STATUS, &status);
 	if (status == GL_FALSE)
 	{
-		GLint length;
-		glGetProgramiv(m_name, GL_INFO_LOG_LENGTH, &length);
-		char* buf = new char[length];
-		glGetProgramInfoLog(m_name, length, &length, buf);
-
-		Error("ShaderProgram::AttachSource: Failed to link program! This error message needs more context..\n%s", buf);
+		char message[4096] = {};
+		glGetProgramInfoLog(m_name, sizeof(message), nullptr, message);
+		Error("ShaderProgram: Failed to compile or link program! This error message needs more context..\n%s", message);
 	}
+}
 
-	glDeleteShader(vertexprog);
-	glDeleteShader(fragmentprog);
+bool ShaderProgram::AttachComputeSource(const char* source)
+{
+	return Attach({{GL_COMPUTE_SHADER, source}});
+}
 
+bool ShaderProgram::AttachSource(const char* vertexsource, const char* fragsource)
+{
+	if (!Attach({{GL_VERTEX_SHADER, vertexsource}, {GL_FRAGMENT_SHADER, fragsource}})) return false;
 	CreateCommonBindings(COMMON_BINDING);
+	return true;
+}
+
+bool ShaderProgram::Attach(std::initializer_list<std::pair<GLenum, const char*>> shaders)
+{
+	const bool ahead = s_acts >= 0, begun = m_begun || m_making;
+	if (ahead) --s_acts;
+	if (!begun) Begin(shaders);
+	if (ahead && !begun) { s_missing = true; return false; }
+	Finish();
+	return true;
 }
 
 void ShaderProgram::AttachSourceFromDefiniton(ShaderDefinition& def)
@@ -949,7 +1167,9 @@ void ShaderProgram::Destroy()
 {
 	ClearBinding();
 	glDeleteProgram(m_name);
-	m_name = 0;
+	TakeBack(false);
+	if (m_begun) glDeleteProgram(m_begun);
+	m_name = m_begun = 0;
 	m_last_dynamic_light_count = -1;
 	m_last_dynamic_lighting_valid = false;
 }

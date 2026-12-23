@@ -2163,7 +2163,7 @@ void GL4Renderer::DestroyScenePrograms() {
     // to an individual level, save, image target or published scene.
     scene_sample_resolve_verified = false;
     prepared_fog_samples = -1;
-    prepared_level_family = -1;
+    prepared_level_family = -1; lighting_programs_ready = false;
     for (auto& program : scene_programs) program.shader.Destroy();
     display_fog_program.Destroy();
     for (auto& program : scene_fog_field_programs) program.shader.Destroy();
@@ -2940,7 +2940,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     const size_t index = SceneProgramIndex(fog_mode,uniform_lights,unlit_pass,layer_interface,diffuse_pass,shadow_level,cockpit);
     const bool cached=DisplayFogRequested() && fog_mode==2 && !unlit_pass && !layer_interface;
     auto& program = scene_programs[index];
-    if (program.shader.Handle()) return program;
+    if (program.shader.Settled()) return program;
     const bool inline_lights = SceneInlineLightsEnabled();
     auto& scene_shader = program.shader;
     auto& scene_uniforms = program.uniforms;
@@ -3062,7 +3062,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     }();
     if (shadows && !unlit_pass && !cockpit && fine)
         fragment.insert(fragment.find('\n')+1,"#extension GL_ARB_derivative_control : require\n#define SCENE_LAMPS_SHARED 1\n");
-    scene_shader.AttachSource(vertex.c_str(), fragment.c_str());
+    if (!scene_shader.AttachSource(vertex.c_str(), fragment.c_str())) return program;
     if (uniform_lights) {
         const auto block=glGetUniformBlockIndex(scene_shader.Handle(),"SceneLightBlock");
         if (block!=GL_INVALID_INDEX) glUniformBlockBinding(scene_shader.Handle(),block,9);
@@ -3338,11 +3338,10 @@ int GL4Renderer::LevelProgramFamily() const {
     return (SceneShadowsRequested() ? SceneBounceRequested() ? 2 : 1 : 0)+(SupersamplingFactor() > 1 ? 4 : 0)+
         (SceneShadowsRequested() && OpenGL_preferred_state.lamp_lighting ? 8+(SceneLampCacheRequested() ? 16 : 0)+(SceneLampBounceRequested() ? 32 : 0) : 0);
 }
-void GL4Renderer::LinkLevelPrograms(bool has_fog) {
-    // Link the regular world / cockpit / HUD families while the level loads.
-    // Don't multiply this by every diagnostic, high-emitter or AA permutation;
-    // uncommon combinations still resolve through the same cache on first use.
-    auto* previous = ShaderProgram::Current();
+// Asks for the regular world / cockpit / HUD families. Don't multiply this by
+// every diagnostic, high-emitter or AA permutation; uncommon combinations
+// still resolve through the same cache on first use.
+void GL4Renderer::AskLevelPrograms(bool has_fog) {
     const auto prepare = [&](size_t fog_mode) {
         SceneRasterProgram(fog_mode,true,false,false);
         SceneRasterProgram(fog_mode,true,false,false,true);
@@ -3363,13 +3362,7 @@ void GL4Renderer::LinkLevelPrograms(bool has_fog) {
     if (has_fog) {
         const bool field = SceneFogFieldEnabled(d3scene::Camera{});
         prepare(field ? 2 : 1);
-        if(field && !DisplayFogRequested()) prepare(3);
-        if (field) {
-            // Which of these a view takes turns on how many fogs it looks through and of how many colors.
-            PrepareFogTileProgram();
-            FogProgram(true,true,FogKernel::CompactBins); FogProgram(true,true,FogKernel::Repair);
-            if (!DisplayFogRequested()) FogProgram(true,true,FogKernel::Intervals);
-        }
+        if (field && !DisplayFogRequested()) prepare(3);
     }
     // And what works the light out: the shadow maps, the lamps' kept light, and what the walls give one another of it.
     if (SceneShadowsRequested()) {
@@ -3377,14 +3370,87 @@ void GL4Renderer::LinkLevelPrograms(bool has_fog) {
         if (OpenGL_preferred_state.lamp_lighting) {
             if (SceneMoverShadowsRequested()) PrepareSceneMoverProgram();
             if (SceneLampCacheRequested()) PrepareSceneLampBakeProgram();
-            if (SceneLampCacheRequested() && SceneLampBounceRequested())
-                while (scene_lamp_bounce.programs_made < SceneLampBouncePrograms) ReadySceneLampBouncePrograms();
+            if (SceneLampBounceRequested()) for (int which = 0; which < SceneLampBouncePrograms; ++which) PrepareSceneLampBounceProgram(which);
         }
+    }
+}
+// Links the level's programs while it loads, or all at once where a choice in the menu asks for others that are not there.
+void GL4Renderer::LinkLevelPrograms(bool has_fog) {
+    auto* previous = ShaderProgram::Current();
+    const auto began = std::chrono::steady_clock::now();
+    AskLevelPrograms(has_fog);
+    if (has_fog && SceneFogFieldEnabled(d3scene::Camera{})) {
+        // Which of these a view takes turns on how many fogs it looks through and of how many colors.
+        PrepareFogTileProgram();
+        FogProgram(true,true,FogKernel::CompactBins); FogProgram(true,true,FogKernel::Repair);
+        if (!DisplayFogRequested()) FogProgram(true,true,FogKernel::Intervals);
     }
     if (SupersamplingFactor() > 1) PrepareVolumeComposite();
     framebuffers[framebuffer_current_draw].PrepareDepthResolve();
     prepared_level_family = LevelProgramFamily(); prepared_level_fog = has_fog; level_programs_drawn = 0;
+    AutomatedCaptureLog("level programs: family %d linked in %.1f ms",prepared_level_family,
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
     if (previous) previous->Use(); else ShaderProgram::ClearBinding();
+}
+void GL4Renderer::CopyLighting(const renderer_preferred_state& from,renderer_preferred_state& to) {
+    to.dynamic_shadows = from.dynamic_shadows; to.soft_shadows = from.soft_shadows; to.dynamic_bounce = from.dynamic_bounce;
+    to.lamp_lighting = from.lamp_lighting; to.mirror_lighting = from.mirror_lighting;
+}
+// Begins what a choice of lighting needs, or takes up what has come back of it, so many at most. True once all of it is there.
+bool GL4Renderer::ReadyLightingPrograms(const renderer_preferred_state& choice,int acts,bool awaited) {
+    renderer_preferred_state current = OpenGL_preferred_state;
+    CopyLighting(choice,OpenGL_preferred_state);
+    auto* previous = ShaderProgram::Current();
+    ShaderProgram::Ahead(acts,awaited);
+    AskLevelPrograms(prepared_level_fog);
+    const bool ready = ShaderProgram::EndAhead();
+    if (previous) previous->Use(); else ShaderProgram::ClearBinding();
+    CopyLighting(current,OpenGL_preferred_state);
+    return ready;
+}
+// Works out some of the light of lamps that are not shown yet, so that the first frame to show them need not work out all of it.
+void GL4Renderer::RehearseLighting(const d3scene::Presentation& frame) {
+    PERF_MARKER_SCOPE("Scene.LightingToCome");
+    const renderer_preferred_state current = OpenGL_preferred_state;
+    CopyLighting(lighting_wanted,OpenGL_preferred_state);
+    // Maps the lighting still shown reads are left as they are.
+    if (!scene_shadow_texture) MakeSceneShadowMaps();
+    else {
+        UpdateSceneLampCache(frame);
+        if (scene_lamp_cache_ready && SceneLampBounceRequested()) { BindSceneLampCache(); UpdateSceneLampBounce(frame); }
+        lighting_rehearsed = scene_lamp_cache_ready && scene_lamp_cache_whole && (!SceneLampBounceRequested() || scene_lamp_bounce.ready);
+    }
+    CopyLighting(current,OpenGL_preferred_state);
+}
+// Once a frame, when it has been shown.
+void GL4Renderer::AdvanceLighting() {
+    if (prepared_level_family < 0) return;
+    if (lighting_waits) {
+        // The menu is up, and what is asked for is wanted now.
+        if (!lighting_rehearses) {
+            if (!ReadyLightingPrograms(lighting_wanted,4,true)) return;
+            if (LampsToCome(OpenGL_preferred_state,lighting_wanted)) {
+                lighting_rehearses = true; lighting_rehearsed = false; lighting_patience = 90;
+                return;
+            }
+        } else if (!lighting_rehearsed && --lighting_patience > 0) return;
+        CopyLighting(lighting_wanted,OpenGL_preferred_state);
+        lighting_waits = lighting_rehearses = false; lamps_shown = OpenGL_preferred_state.lamp_lighting && SceneShadowsRequested();
+        AutomatedCaptureLog("lighting: what the choice needs is there, frame=%d",AutomatedCaptureFrameIndex());
+        return;
+    }
+    // Once the level's own programs have been drawn with.
+    if (lighting_programs_ready || level_programs_drawn != SIZE_MAX || !ShaderProgram::CanBeAhead()) return;
+    static const bool wanted = !FindArg("-no-lighting-ahead");
+    if (!wanted) return;
+    renderer_preferred_state choice = OpenGL_preferred_state;
+    choice.dynamic_shadows = true;
+    for (const int which : {0,1,2}) {  // with the lamps; without them, and what light the walls give back; and without that
+        choice.lamp_lighting = which == 0; choice.dynamic_bounce = which < 2;
+        if (!ReadyLightingPrograms(choice,1,false)) return;
+    }
+    lighting_programs_ready = true;
+    AutomatedCaptureLog("lighting: every choice's programs are there, frame=%d",AutomatedCaptureFrameIndex());
 }
 void GL4Renderer::PrepareLevelPrograms(bool has_fog) {
     LinkLevelPrograms(has_fog);
@@ -3608,6 +3674,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
             if (scene_lamp_bounce.ready) { BindSceneLampBounce(); lamp_bounced = 1; }
         }
     }
+    if (lighting_rehearses && owns_world_products) { SceneGpuTimer timed(*this,"lamp light to come"); RehearseLighting(presentation); check_scene_error("lamp light to come"); }
     // What moves is then left out of the lamps' own maps, and throws its shadows of their light by maps of its own.
     float mover_lamps = 0;
     if (lamps_shown && SceneMoverShadowsRequested()) {

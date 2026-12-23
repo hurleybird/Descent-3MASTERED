@@ -229,24 +229,8 @@ void GL4Renderer::BindSceneShadows() {
     glActiveTexture(GL_TEXTURE0); Last_texel_unit_set = 0;
 }
 
-void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
-    const auto& data = frame.data();
-    if (scene_shadow_lifetime == data.scene_lifetime && scene_shadow_sequence == data.sequence) return;
-    scene_shadow_lifetime = data.scene_lifetime; scene_shadow_sequence = data.sequence;
-    scene_shadow_codes.assign(data.lights.size(),0.f);
-    scene_shadow_faces_drawn = scene_shadow_faces_kept = scene_shadow_draws = 0;
-    scene_shadow_faces_partial = 0; scene_shadow_vertices = scene_shadow_texels = 0;
-    shadow_gather_ms = shadow_compare_ms = shadow_submit_ms = 0;
-    shadow_fixed_ms = shadow_cover_ms = shadow_push_ms = 0;
-    shadow_instances_seen = shadow_instances_near = shadow_parts_seen = 0;
-    shadow_runs_read = shadow_runs_kept = shadow_batches_spared = 0;
-    shadow_batches_fixed = shadow_batches_models = shadow_groups_fixed = shadow_groups_models = 0;
-    // Only a published game world names a focus. Menus, previews and readiness
-    // scenes pass through without disturbing the world's slots.
-    if (!SceneShadowsRequested() || !data.has_shadow_focus ||
-        data.lighting_quality != d3scene::LightingQuality::Pixel) return;
-    PERF_MARKER_SCOPE("Scene.Shadows");
-
+// The maps themselves, as many and as large as the lighting asks for.
+void GL4Renderer::MakeSceneShadowMaps() {
     // Lit by its lamps, a room has many emitters at once, and they stay where
     // they are: more maps, each of them smaller. A size or a count asked for
     // by name holds whatever lights the rooms. The maps are made again when
@@ -299,6 +283,27 @@ void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
         }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER,GLuint(previous));
     }
+}
+
+void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
+    const auto& data = frame.data();
+    if (scene_shadow_lifetime == data.scene_lifetime && scene_shadow_sequence == data.sequence) return;
+    scene_shadow_lifetime = data.scene_lifetime; scene_shadow_sequence = data.sequence;
+    scene_shadow_codes.assign(data.lights.size(),0.f);
+    scene_shadow_faces_drawn = scene_shadow_faces_kept = scene_shadow_draws = 0;
+    scene_shadow_faces_partial = 0; scene_shadow_vertices = scene_shadow_texels = 0;
+    shadow_gather_ms = shadow_compare_ms = shadow_submit_ms = 0;
+    shadow_fixed_ms = shadow_cover_ms = shadow_push_ms = 0;
+    shadow_instances_seen = shadow_instances_near = shadow_parts_seen = 0;
+    shadow_runs_read = shadow_runs_kept = shadow_batches_spared = 0;
+    shadow_batches_fixed = shadow_batches_models = shadow_groups_fixed = shadow_groups_models = 0;
+    // Only a published game world names a focus. Menus, previews and readiness
+    // scenes pass through without disturbing the world's slots.
+    if (!SceneShadowsRequested() || !data.has_shadow_focus ||
+        data.lighting_quality != d3scene::LightingQuality::Pixel) return;
+    PERF_MARKER_SCOPE("Scene.Shadows");
+
+    MakeSceneShadowMaps();
 
     const double elapsed = data.simulation_time-scene_shadow_time;
     const bool continuous = scene_shadow_state_lifetime == data.scene_lifetime && elapsed >= 0 && elapsed < .5;
@@ -313,6 +318,7 @@ void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
     auto& slots = scene_shadow_slots;
     const auto budget = size_t(scene_shadow_budget);
 
+    const bool lamps = OpenGL_preferred_state.lamp_lighting;
     // Rank emitters by how much their shadows can matter around the watcher.
     // Nothing here depends on a camera's direction or on what it can see.
     struct Candidate { float score; uint32_t light; };
@@ -326,6 +332,8 @@ void GL4Renderer::PrepareSceneShadows(const d3scene::Presentation& frame) {
     for (uint32_t i = 0; i < data.lights.size() && !no_shadows; ++i) {
         const auto& light = data.lights[i];
         if (beam_only && !light.headlight) continue;
+        // Named while a choice of lighting waits, and not lit yet: it takes no map from what is.
+        if (!lamps && light.area > 0) continue;
         const float peak = std::max({std::fabs(light.color.x),std::fabs(light.color.y),std::fabs(light.color.z)});
         if (!(light.radius > 4*SceneShadowNear) || !(peak > .02f)) continue;
         const float distance = Distance(light.position,data.shadow_focus);
@@ -443,8 +451,8 @@ void GL4Renderer::DrawSceneShadows(const d3scene::Presentation& frame) {
 
 // The program a map is drawn with: a caster's place as one face of the cube about an emitter sees it.
 void GL4Renderer::PrepareSceneShadowProgram() {
-    if (scene_shadow_program.Handle()) return;
-    scene_shadow_program.AttachSource(R"GLSL(#version 330 core
+    if (scene_shadow_program.Settled()) return;
+    if (!scene_shadow_program.AttachSource(R"GLSL(#version 330 core
 layout(location=0) in vec3 position;
 uniform vec4 model[4];  // right, up, forward, origin
 uniform vec4 emitter;   // world position, far distance
@@ -461,7 +469,7 @@ void main() {
     gl_Position = vec4(v.xy/lens.y,((f+n)*v.z-2.0*f*n)/(f-n),v.z);
 })GLSL",R"GLSL(#version 330 core
 void main() {}
-)GLSL");
+)GLSL")) return;
     scene_shadow_model = scene_shadow_program.FindUniform("model[0]");
     scene_shadow_light = scene_shadow_program.FindUniform("emitter");
     scene_shadow_face = scene_shadow_program.FindUniform("face");

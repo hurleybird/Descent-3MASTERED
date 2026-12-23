@@ -128,7 +128,8 @@ void build() {
 }
 
 bool GameFixtureLightsWanted() {
-    return Render_preferred_state.lamp_lighting && Render_preferred_state.dynamic_shadows && Render_preferred_state.per_pixel_lighting;
+    // A choice made in the menu may wait for what it needs: until then the lamps still light the world.
+    return Render_preferred_state.per_pixel_lighting && ((Render_preferred_state.lamp_lighting && Render_preferred_state.dynamic_shadows) || rend_LampsShown());
 }
 bool GameFaceEmits(const face& face) {
     if (face.portal_num != -1 || face.tmap < 0 || face.tmap >= MAX_TEXTURES || face.light_multiple == 0) return false;

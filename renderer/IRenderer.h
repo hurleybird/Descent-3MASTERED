@@ -162,6 +162,8 @@ public:
 	// Explicit world retirement. Preserve window/presentation/UI resources.
 	virtual void RetireScene() = 0;
 	virtual void PrepareLevelPrograms(bool has_fog) = 0;
+	// Whether the world is still lit by its lamps: for a moment after another choice, it can be.
+	virtual bool LampsShown() const { return false; }
 	// Prototype GL thread: bind (true) or unbind (false) the context on the calling thread.
 	virtual void ThreadMakeCurrent(bool current) {}
 

@@ -96,10 +96,10 @@ void GL4Renderer::UpdateHdr() {
     hdr.white = named_white > 0 ? named_white : OpenGL_preferred_state.hdr_white > 0 ? OpenGL_preferred_state.hdr_white : usual_white;
     hdr.peak = std::max(hdr.white,named_peak > 0 ? named_peak : OpenGL_preferred_state.hdr_peak > 0 ? OpenGL_preferred_state.hdr_peak : usual_peak);
     static unsigned refused = 0;   // the window was, for the screen as it was then; it is not asked for again until that changes
-    if (refused && refused == screen.asked) told_state = HDR_DISPLAY_OFF;
+    if (refused && refused == screen.asked) told_state = HDR_DISPLAY_REFUSED;
     hdr.on = OpenGL_preferred_state.hdr_output && screen.on && ScenePictureDeep() && refused != screen.asked;
     if (hdr.on != VK_HdrIsOn() || (hdr.on && (hdr.white != white || hdr.peak != peak))) {
-        if (!VK_SetHdr(hdr.on,hdr.white,hdr.peak,pretend) && hdr.on) { hdr.on = false; refused = screen.asked; told_state = HDR_DISPLAY_OFF; }
+        if (!VK_SetHdr(hdr.on,hdr.white,hdr.peak,pretend) && hdr.on) { hdr.on = false; refused = screen.asked; told_state = HDR_DISPLAY_REFUSED; }
     }
     if (hdr.on != was) AutomatedCaptureLog("hdr output=%d white=%.0f peak=%.0f",hdr.on ? 1 : 0,hdr.white,hdr.peak);
 #endif

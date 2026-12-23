@@ -174,8 +174,9 @@ void GL4Renderer::UpdateSceneDoorRests(const d3scene::Presentation& frame) {
 }
 
 void GL4Renderer::PrepareSceneMoverProgram() {
-    if (scene_mover_program.Handle()) return;
-    scene_mover_program.AttachSource(R"GLSL(#version 330 core
+    PrepareSceneMoverCoverProgram();
+    if (scene_mover_program.Settled()) return;
+    if (!scene_mover_program.AttachSource(R"GLSL(#version 330 core
 layout(location=0) in vec3 position;
 uniform vec4 model[4];  // right, up, forward, origin
 uniform vec4 emitter;   // the lamp's place, and the farthest the thing comes to it
@@ -189,14 +190,17 @@ void main() {
     gl_Position = vec4(dot(p,across.xyz)/upward.w,dot(p,upward.xyz)/upward.w,((f+n)*along-2.0*f*n)/(f-n),along);
 })GLSL",R"GLSL(#version 330 core
 void main() {}
-)GLSL");
+)GLSL")) return;
     scene_mover_uniforms.model = scene_mover_program.FindUniform("model[0]");
     scene_mover_uniforms.emitter = scene_mover_program.FindUniform("emitter");
     scene_mover_uniforms.across = scene_mover_program.FindUniform("across");
     scene_mover_uniforms.upward = scene_mover_program.FindUniform("upward");
     scene_mover_uniforms.toward = scene_mover_program.FindUniform("toward");
+}
+void GL4Renderer::PrepareSceneMoverCoverProgram() {
+    if (scene_mover_cover_program.Settled()) return;
     // The first of the smaller copies: of each four texels, how many the thing shows in, and their depths by that much.
-    scene_mover_cover_program.AttachSource(R"GLSL(#version 400 core
+    if (!scene_mover_cover_program.AttachSource(R"GLSL(#version 400 core
 void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,gl_VertexID == 2 ? 3.0 : -1.0,0.0,1.0); }
 )GLSL",R"GLSL(#version 400 core
 uniform sampler2D depths;
@@ -205,7 +209,7 @@ void main() {
     vec4 four = textureGather(depths,gl_FragCoord.xy*2.0/vec2(textureSize(depths,0)));
     vec4 shows = vec4(lessThan(four,vec4(1.0)));
     cover = vec2(dot(shows,vec4(.25)),dot(shows*four,vec4(.25)));
-})GLSL");
+})GLSL")) return;
     scene_mover_cover_program.Use();
     glUniform1i(scene_mover_cover_program.FindUniform("depths"),SceneMoverUnit+1);
 }

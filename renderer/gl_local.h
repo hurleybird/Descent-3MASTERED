@@ -26,6 +26,7 @@
 #include <Windows.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -330,6 +331,7 @@ class GL4Renderer : public IRenderer
 	void DestroySceneShadows();
 	void PrepareSceneShadowProgram();
 	void PrepareSceneMoverProgram();
+	void PrepareSceneMoverCoverProgram();
 	void PrepareVolumeComposite();
 	static constexpr int SceneLampBouncePrograms = 5;
 	// The level's lamps' light, worked out once and kept on the mine's own
@@ -370,7 +372,7 @@ class GL4Renderer : public IRenderer
 	GLuint scene_lamp_map_texture = 0, scene_lamp_stencil = 0, scene_lamp_framebuffers[2] = {0,0};
 	int scene_lamp_cache_layers = 0, scene_lamp_cache_side = 0, scene_lamp_map_side = 0;
 	uint64_t scene_lamp_cache_lifetime = 0, scene_lamp_cache_frame_lifetime = 0, scene_lamp_cache_sequence = UINT64_MAX, scene_lamp_cache_state = 0;
-	bool scene_lamp_cache_ready = false;
+	bool scene_lamp_cache_ready = false, scene_lamp_cache_whole = false;  // whole: every lamp in reach is in it
 	ShaderProgram scene_lamp_bake_program;
 	struct { GLint record = -1, marking = -1, scale = -1, table = -1, sheet = -1, softness = -1, facing = -1, faceted = -1; } scene_lamp_uniforms;
 	bool SceneLampCacheRequested() const;
@@ -429,6 +431,7 @@ class GL4Renderer : public IRenderer
 	int SceneLampBounceLinks() const;
 	int SceneLampBounceBodyRays() const;
 	bool ReadySceneLampBouncePrograms();
+	void PrepareSceneLampBounceProgram(int which);
 	void DraftSceneLampBounce(const d3scene::Presentation&,bool doors_alone);
 	bool TakeUpSceneLampBounce(const d3scene::Presentation&);
 	void UpdateSceneLampBounce(const d3scene::Presentation&);
@@ -548,6 +551,24 @@ class GL4Renderer : public IRenderer
 	bool scene_lights_overflowed = false;
 	int LevelProgramFamily() const;
 	void LinkLevelPrograms(bool has_fog);
+	void AskLevelPrograms(bool has_fog);
+	// What the menu's lighting choices ask for is made ahead, a little to a frame, and a choice made before all of it is
+	// there waits, with the world still lit as it was. What waits is in lighting_wanted.
+	renderer_preferred_state lighting_wanted{};
+	bool lighting_waits = false, lighting_programs_ready = false;
+	// Lamps to come: once their programs are there, their light is worked out over some frames before any of it is shown.
+	bool lighting_rehearses = false, lighting_rehearsed = false;
+	int lighting_patience = 0;
+	static bool LampsToCome(const renderer_preferred_state& from,const renderer_preferred_state& to) {
+		return to.dynamic_shadows && to.lamp_lighting && to.lamp_cache && !(from.dynamic_shadows && from.lamp_lighting);
+	}
+	void RehearseLighting(const d3scene::Presentation& frame);
+	void MakeSceneShadowMaps();
+	std::atomic<bool> lamps_shown{false};
+	static void CopyLighting(const renderer_preferred_state& from,renderer_preferred_state& to);
+	bool ReadyLightingPrograms(const renderer_preferred_state& choice,int acts,bool awaited);
+	void AdvanceLighting();
+	bool LampsShown() const override { return lamps_shown; }
 	std::array<FogFieldProgram,16> scene_fog_field_programs;
 	GLuint scene_fog_field_texture = 0;
 	GLuint scene_fog_intervals = 0;

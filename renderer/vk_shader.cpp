@@ -62,7 +62,7 @@ static void Worker(int least) {   // takes nothing less urgent than that: some a
             urgency = first(); auto& from = waiting_work[urgency]; work = std::move(from.front()); from.pop_front();
         }
         if (!work->taken.exchange(true)) { work->run(); work->run = nullptr; }
-        if (urgency < Whenever) { std::lock_guard<std::mutex> hold(work_lock); if (!--pressing) none_pressing.notify_all(); }
+        if (urgency <= Next) { std::lock_guard<std::mutex> hold(work_lock); if (!--pressing) none_pressing.notify_all(); }
     }
 }
 void FinishPressing() {
@@ -70,7 +70,7 @@ void FinishPressing() {
     none_pressing.wait(hold,[] { return !pressing || work_over; });
 }
 void InBackground(std::shared_ptr<Work> work,Urgency urgency) {
-    { std::lock_guard<std::mutex> hold(work_lock); waiting_work[urgency].push_back(std::move(work)); if (urgency < Whenever) ++pressing; }
+    { std::lock_guard<std::mutex> hold(work_lock); waiting_work[urgency].push_back(std::move(work)); if (urgency <= Next) ++pressing; }
     work_there.notify_all();
 }
 
@@ -243,6 +243,9 @@ bool EndWork(unsigned milliseconds) {
     { std::lock_guard<std::mutex> hold(work_lock); work_over = true; for (auto& waiting : waiting_work) waiting.clear(); }
     work_there.notify_all(); none_pressing.notify_all();
     std::vector<HANDLE> threads; for (auto& worker : workers) if (worker.get_id() != std::this_thread::get_id()) threads.push_back(worker.native_handle());
+    // Below other programs' threads, one that has to end may not get to run at all where those keep every core at work, and
+    // the game does not go before all its threads have.
+    for (const HANDLE thread : threads) SetThreadPriority(thread,THREAD_PRIORITY_ABOVE_NORMAL);
     if (threads.size() < workers.size()) return false;
     return threads.empty() || WaitForMultipleObjects(DWORD(threads.size()),threads.data(),TRUE,milliseconds) == WAIT_OBJECT_0;
 }
@@ -283,6 +286,8 @@ static std::shared_ptr<Translated> TranslateHere(GLenum type,const std::string& 
     return one;
 }
 
+static bool link_ahead = false;   // VK_LinkAhead
+
 static Later<std::shared_ptr<Translated>> Translate(GLenum type,const std::string& source,bool points) {
     const Key key = KeyOf(type,source,points);
     std::lock_guard<std::mutex> hold(store_lock);
@@ -290,7 +295,7 @@ static Later<std::shared_ptr<Translated>> Translate(GLenum type,const std::strin
     if (known != store.end()) return Later<std::shared_ptr<Translated>>::of(known->second);
     const auto going = under_way.find(key);
     if (going != under_way.end()) return going->second;
-    return under_way[key] = Later<std::shared_ptr<Translated>>::start(Soon,[type,source,points,key] {
+    return under_way[key] = Later<std::shared_ptr<Translated>>::start(link_ahead ? Ahead : Soon,[type,source,points,key] {
         auto one = std::make_shared<Translated>();
         CompileText(type,source,points,one->code,one->log); one->ok = !one->code.empty();
         if (one->ok) { std::lock_guard<std::mutex> hold(store_lock); store[key] = one; Append(store_file,key.a,key.b,one->code.data(),one->code.size()*4); }
@@ -608,7 +613,7 @@ void LinkProgram(Program& program) {
     auto pending = std::make_shared<Pending>();
     const Shader* vertex = nullptr,*fragment = nullptr,*compute = nullptr;
     for (const Shader* shader : program.shaders) (shader->type == GL_VERTEX_SHADER ? vertex : shader->type == GL_FRAGMENT_SHADER ? fragment : compute) = shader;
-    program.compute = compute != nullptr; program.linked = false; program.log.clear();
+    program.compute = compute != nullptr; program.linked = false; program.ahead = link_ahead; program.log.clear();
     if (compute) { pending->sources[0] = compute->source; pending->parts[0] = Translate(GL_COMPUTE_SHADER,compute->source,false); pending->count = 1; }
     else if (vertex && fragment) {
         pending->sources[0] = vertex->source; pending->sources[1] = fragment->source; program.vertex_source = vertex->source;
@@ -670,6 +675,15 @@ void FinishLink(Program& program) {
         for (int s = 0; s < SwitchCount; ++s) if (uniform.name == Switches[s].name) { uniform.switch_at = s; program.fragment_source = pending->sources[1]; }
     LaySlots(program); program.linked = true;
     PreparePipelines(program);
+}
+
+bool LinkIsDone(Program& program) {
+    if (program.pending) {
+        const auto pending = std::static_pointer_cast<Pending>(program.pending);
+        for (int s = 0; s < pending->count; ++s) if (!pending->parts[s].ready()) return false;
+        FinishLink(program);
+    }
+    return !program.linked || PartsAreReady(program);
 }
 
 VkShaderModule PointsModule(Program& program) {
@@ -767,6 +781,7 @@ static void GLAD_API_PTR DeleteProgram(GLuint name) {
 }
 static void GLAD_API_PTR GetProgramiv(GLuint name,GLenum what,GLint* value) {
     Program* program = programs.get(name); if (!program) { RaiseError(GL_INVALID_VALUE); return; }
+    if (what == 0x91B1) { *value = LinkIsDone(*program); return; }   // GL_COMPLETION_STATUS_KHR
     FinishLink(*program);
     *value = what == GL_LINK_STATUS || what == GL_VALIDATE_STATUS ? GLint(program->linked) : what == GL_INFO_LOG_LENGTH ? GLint(program->log.size()+1) : 0;
 }
@@ -860,3 +875,5 @@ extern const struct ObjectEntry { const char* name; GLADapiproc call; } shader_e
 extern const size_t shader_entry_count = sizeof(shader_entries)/sizeof(shader_entries[0]);
 
 }
+
+void VK_LinkAhead(bool ahead) { vkd::link_ahead = ahead; }

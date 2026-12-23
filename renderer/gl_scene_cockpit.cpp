@@ -149,15 +149,15 @@ void GL4Renderer::BindSceneCockpit() {
 
 GL4Renderer::SceneCockpitProgram& GL4Renderer::PrepareSceneCockpitProgram(bool bounce) {
     auto& target = scene_cockpit_programs[bounce ? 1 : 0];
-    if (target.shader.Handle()) return target;
+    if (target.shader.Settled()) return target;
     std::string fragment = SceneLightingSource();
     fragment.insert(fragment.find('\n')+1,SceneLightGatherDefinitions(12,24)+SceneCockpitDefinitions()+
         // The light the walls give back is asked for as by a face, though the maps are asked as by a thing with none.
         "#define SCENE_BOUNCE "+(bounce ? "1" : "0")+"\n#define SCENE_BOUNCE_RECEIVER 1.0\n"+SceneBounceDefinitions(0));
     fragment += Gather;
-    target.shader.AttachSource(R"GLSL(#version 330 core
+    if (!target.shader.AttachSource(R"GLSL(#version 330 core
 void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,gl_VertexID == 2 ? 3.0 : -1.0,0.0,1.0); }
-)GLSL",fragment.c_str());
+)GLSL",fragment.c_str())) return target;
     const GLuint handle = target.shader.Handle();
     const GLuint draw = glGetUniformBlockIndex(handle,"SceneDrawBlock"), view = glGetUniformBlockIndex(handle,"SceneViewBlock");
     if (draw != GL_INVALID_INDEX) glUniformBlockBinding(handle,draw,SceneLampDrawBinding);

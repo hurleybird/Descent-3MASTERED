@@ -947,25 +947,33 @@ bool GL4Renderer::ReadySceneLampBouncePrograms() {
     // One that could not be made is not tried again: there is then no bounced light.
     if (b.programs_made >= SceneLampBouncePrograms) return b.link.Handle() && b.direct.Handle() && b.gather.Handle() && b.bodies.Handle() && b.emit.Handle();
     ShaderProgram* const previous = ShaderProgram::Current();
+    PrepareSceneLampBounceProgram(b.programs_made++);
+    if (previous) previous->Use(); else ShaderProgram::ClearBinding();
+    return false;
+}
+
+void GL4Renderer::PrepareSceneLampBounceProgram(int which) {
+    auto& b = scene_lamp_bounce;
+    ShaderProgram* const all[SceneLampBouncePrograms] = {&b.link,&b.direct,&b.gather,&b.bodies,&b.emit};
+    if (all[which]->Settled()) return;
     const std::string head = "#version 430 core\n#define SEED "+std::to_string(int(BounceSetting("-bounce-seed",7,0,1.e6f)))+"\n#define DOORS "+std::to_string(SceneLampBounceDoors/4)+"\n#define LINKS "+std::to_string(SceneLampBounceLinks())+"\n#define NEAR "+std::to_string(SceneLampBounceNear)+
         "\n#define NEAR_ONE "+std::to_string(BounceSetting("-bounce-near",.8f,0,8))+"\n#define NEAR_TWO "+std::to_string(BounceSetting("-bounce-near-two",1.4f,0,8))+"\n#define BODIES "+
         std::to_string(SceneLampBounceBatch)+"\n#define BODY_RAYS "+std::to_string(SceneLampBounceBodyRays())+"\n"+BounceSource;
-    const int which = b.programs_made++;
     if (which == 0) {
-        b.link.AttachComputeSource((head+BounceRays+BounceLink).c_str());
+        if (!b.link.AttachComputeSource((head+BounceRays+BounceLink).c_str())) return;
         b.link_uniforms = {b.link.FindUniform("first"),b.link.FindUniform("count")};
         b.link_apart = b.link.FindUniform("apart");
     } else if (which == 1) {
-        b.direct.AttachComputeSource((head+BounceDirect).c_str());
+        if (!b.direct.AttachComputeSource((head+BounceDirect).c_str())) return;
         b.direct_uniforms = {b.direct.FindUniform("first"),b.direct.FindUniform("count")};
         b.direct.Use(); glUniform1i(b.direct.FindUniform("sheets"),SceneLampCacheUnit);
     } else if (which == 2) {
-        b.gather.AttachComputeSource((head+BounceGather).c_str());
+        if (!b.gather.AttachComputeSource((head+BounceGather).c_str())) return;
         b.gather_doors = b.gather.FindUniform("doors[0]");
         b.gather_uniforms = {b.gather.FindUniform("first"),b.gather.FindUniform("count"),b.gather.FindUniform("linked")};
         b.gather.Use(); glUniform1i(b.gather.FindUniform("gathered"),SceneLampBounceImage);
     } else if (which == 3) {
-        b.bodies.AttachComputeSource((head+BounceRays+BounceBodies).c_str());
+        if (!b.bodies.AttachComputeSource((head+BounceRays+BounceBodies).c_str())) return;
         b.body_doors = b.bodies.FindUniform("doors[0]");
         b.body_uniforms = {b.bodies.FindUniform("bodies[0]"),b.bodies.FindUniform("count"),b.bodies.FindUniform("turn"),b.bodies.FindUniform("body_slots[0]")};
     } else {
@@ -983,7 +991,7 @@ bool GL4Renderer::ReadySceneLampBouncePrograms() {
             "#define SCENE_SHADOW_UNSEEN .00005\n#define SCENE_LAMP_UNSEEN .00005\n#define SCENE_SHADOW_DIM 0.0\n#define SCENE_SHADOW_MID 0.0\n"
             "#define SCENE_SHADOW_DEBUG 0\n#define SCENE_SHADING_DEBUG 0\n#define SCENE_BOUNCE 0\n#define SCENE_HIGHLIGHTS 0\n#define SCENE_UNLIT_PASS 0\n"
             "#define EMITTERS "+std::to_string(SceneLampBounceEmitters)+"\n"+text;
-        b.emit.AttachComputeSource((text+head.substr(head.find('\n')+1)+BounceEmit).c_str());
+        if (!b.emit.AttachComputeSource((text+head.substr(head.find('\n')+1)+BounceEmit).c_str())) return;
         const GLuint handle = b.emit.Handle();
         const GLuint draw = glGetUniformBlockIndex(handle,"SceneDrawBlock"), view = glGetUniformBlockIndex(handle,"SceneViewBlock");
         if (draw != GL_INVALID_INDEX) glUniformBlockBinding(handle,draw,SceneLampDrawBinding);
@@ -1001,8 +1009,6 @@ bool GL4Renderer::ReadySceneLampBouncePrograms() {
         glUniform1f(b.emit.FindUniform("scene_lamps_off"),0); glUniform1f(b.emit.FindUniform("scene_lamps_kept"),0);
         glUniform1f(b.emit.FindUniform("scene_light_faceted"),0);
     }
-    if (previous) previous->Use(); else ShaderProgram::ClearBinding();
-    return false;
 }
 
 // Once a frame, after the lamps' kept light is brought up to date: follows

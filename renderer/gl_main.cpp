@@ -1447,6 +1447,17 @@ int GL4Renderer::SetPreferredState(renderer_preferred_state* pref_state)
 		msaa_forced_off_scene_presented = false;
 	}
 
+	// A choice of lighting that needs programs which are not there yet waits for them, and the world is lit as it was until then.
+	static const bool lighting_may_wait = !FindArg("-capture-frame") || FindArg("-capture-lighting-waits");
+	lighting_waits = OpenGL_state.initted && lighting_may_wait && prepared_level_family >= 0 && ShaderProgram::CanBeAhead() &&
+		RendererSupersamplingFactor(applied_state) == RendererSupersamplingFactor(old_state) && (!ReadyLightingPrograms(applied_state, 4, true) || LampsToCome(old_state, applied_state));
+	lighting_rehearses = false;
+	if (lighting_waits)
+	{
+		lighting_wanted = applied_state;
+		CopyLighting(old_state, applied_state);
+	}
+	lamps_shown = applied_state.lamp_lighting && applied_state.dynamic_shadows;
 	OpenGL_preferred_state = applied_state;
 	if (OpenGL_state.initted)
 	{
@@ -2187,6 +2198,12 @@ bool GL4Renderer::BeginPostPresentFrame()
 
 	GL4PerfGpuSplitMark(GL4_GPU_SPLIT_AFTER_BLOOM);
 
+	static const bool motion_log = FindArg("-motion-vector-log") != 0;
+	if (motion_log)
+		AutomatedCaptureLog("motion frame=%d valid=%d previous=%d paused=%d dt=%.5f sequence=%llu wanted=%d records=%u blur=%.3f ao=%d temporal=%.2f reset=%d",AutomatedCaptureFrameIndex(),
+			scene_motion.valid,scene_motion.camera.previous_valid,scene_motion.paused,scene_motion.delta_time,(unsigned long long)scene_motion.camera.sequence,
+			GL4StateWantsPixelMotionVectors(OpenGL_preferred_state),(unsigned)surface_records.velocity_texture,OpenGL_preferred_state.pixel_motion_blur_strength,
+			OpenGL_preferred_state.ao_enabled,OpenGL_preferred_state.ao_temporal_blend,scene_temporal_reset);
 	if (scene_motion.valid) completed_scene_motion = scene_motion;
 
 	UseDrawVAO();
@@ -2630,6 +2647,7 @@ void GL4Renderer::EndPostPresentFrame()
 	frame_pacing_latest_swap_call_ms =
 		(PerfMarkersNow() - swap_call_start) * 1000.0;
 	UpdateHdr();
+	AdvanceLighting();
 
 	{
 		PERF_MARKER_SCOPE("Renderer.Flip.NextFramebuffer");

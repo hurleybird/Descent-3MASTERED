@@ -21,10 +21,13 @@ void VK_Present();
 // pretended: then all is done but the window's own part.
 bool VK_SetHdr(bool on,float white,float peak,bool pretend);
 bool VK_HdrIsOn();
+// Of the programs linked while it stands: they are asked for ahead of need, and give way to whatever a draw may come to wait for.
+void VK_LinkAhead(bool ahead);
 // As the swap interval extension has them: 0 at once, 1 with the screen, -1 with the screen unless late.
 int GLAD_API_PTR VK_SetSwapInterval(int interval);
 int GLAD_API_PTR VK_SwapInterval();
 #else
 inline bool VK_Active() { return false; }
 inline bool VK_HdrIsOn() { return false; }
+inline void VK_LinkAhead(bool) {}
 #endif
