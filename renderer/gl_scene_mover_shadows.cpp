@@ -74,8 +74,18 @@ bool GL4Renderer::SceneMoverShadowsRequested() const {
     return OpenGL_preferred_state.lamp_movers && SceneLampCacheRequested();
 }
 
+// Read off smaller and smaller copies of a thing's map how much of the lamp it hides from what lies behind it, rather than
+// asking the map direction by direction. The other way is there to compare with.
+bool GL4Renderer::SceneMoverCoverRequested() {
+    static const bool asked = !FindArg("-no-mover-cover");
+    return asked;
+}
+
 void GL4Renderer::DestroySceneMoverShadows() {
-    scene_mover_program.Destroy();
+    scene_mover_program.Destroy(); scene_mover_cover_program.Destroy();
+    if (scene_mover_cover_texture) glDeleteTextures(1,&scene_mover_cover_texture);
+    if (scene_mover_cover_framebuffer) glDeleteFramebuffers(1,&scene_mover_cover_framebuffer);
+    scene_mover_cover_texture = scene_mover_cover_framebuffer = 0;
     if (scene_mover_texture) glDeleteTextures(1,&scene_mover_texture);
     if (scene_mover_framebuffer) glDeleteFramebuffers(1,&scene_mover_framebuffer);
     if (scene_mover_depth_sampler) glDeleteSamplers(1,&scene_mover_depth_sampler);
@@ -98,6 +108,9 @@ void GL4Renderer::BindSceneMoverShadows() {
     glActiveTexture(GL_TEXTURE0+SceneMoverUnit+1);
     glBindSampler(SceneMoverUnit+1,scene_mover_depth_sampler);
     glBindTexture(GL_TEXTURE_2D,scene_mover_texture);
+    glActiveTexture(GL_TEXTURE0+SceneMoverCoverUnit);
+    glBindSampler(SceneMoverCoverUnit,0);
+    glBindTexture(GL_TEXTURE_2D,scene_mover_cover_texture);
     glActiveTexture(GL_TEXTURE0+SceneMoverUnit+2);
     glBindSampler(SceneMoverUnit+2,0);
     glBindTexture(GL_TEXTURE_BUFFER,scene_mover_table_texture);
@@ -182,6 +195,19 @@ void main() {}
     scene_mover_uniforms.across = scene_mover_program.FindUniform("across");
     scene_mover_uniforms.upward = scene_mover_program.FindUniform("upward");
     scene_mover_uniforms.toward = scene_mover_program.FindUniform("toward");
+    // The first of the smaller copies: of each four texels, how many the thing shows in, and their depths by that much.
+    scene_mover_cover_program.AttachSource(R"GLSL(#version 400 core
+void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,gl_VertexID == 2 ? 3.0 : -1.0,0.0,1.0); }
+)GLSL",R"GLSL(#version 400 core
+uniform sampler2D depths;
+out vec2 cover;
+void main() {
+    vec4 four = textureGather(depths,gl_FragCoord.xy*2.0/vec2(textureSize(depths,0)));
+    vec4 shows = vec4(lessThan(four,vec4(1.0)));
+    cover = vec2(dot(shows,vec4(.25)),dot(shows*four,vec4(.25)));
+})GLSL");
+    scene_mover_cover_program.Use();
+    glUniform1i(scene_mover_cover_program.FindUniform("depths"),SceneMoverUnit+1);
 }
 
 // Once a frame, after the frame's emitters have been given their maps and
@@ -551,49 +577,72 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
         }
     }
 
-    // The table: five records to a shadow, by its place among them, which is also its map's place on the sheet. The lamp's place
-    // and its record among the frame's emitters; the way from the lamp to the thing and the tangent of half its frame; the map's
-    // place, the nearest and farthest the thing comes to the lamp along that way, and the tangent of half its frame; the place of
-    // its map as it stood shut, or less than nothing; the lamp's size, how far its own map has faded in, and how many maps the
-    // sheet holds to a row; the squares of the frame the thing shows in, two rows of eight to a number.
-    // Then the cells' lists, four names to a record, each lamp's shadows together and the lamps in the order of their records,
-    // which is the order a surface's own list of emitters is in; past the point a name carries which quarter of the lamps its lamp
-    // is of, for pixels that share them out. A cell's own record says where its list starts and how many it names.
+    // The table: six records to a shadow. Three that carry a place in the world into the thing's frame as the lamp sees it: how far
+    // across and up, each as a share of half the frame once divided by the third, which is how far along the way from the lamp to the
+    // thing; the squares of the frame the thing shows in, two rows of eight to a number; the map's place on the sheet, the nearest and
+    // farthest the thing comes to the lamp along that way, and the tangent of half its frame; the place of its map as it stood shut,
+    // or less than nothing, the lamp's size, how far its own map has faded in, and how many maps the sheet holds to a row.
+    // Then the cells: for each, where its list starts, and where each quarter of the lamps ends in it, eight bits apiece, for pixels
+    // that share them out. And the lists: a name is where the shadow's records start and where its lamp's do among the frame's
+    // emitters, each lamp's shadows together.
     static thread_local std::vector<float> table;
-    static thread_local std::vector<uint32_t> heads;
-    table.clear(); heads.assign(held.size(),0u);
-    for (size_t p = 0; p < pairs.size(); ++p) {
-        const auto& pair = pairs[p];
+    static thread_local std::vector<uint32_t> cells;
+    table.clear(); cells.assign(held.size()*2,0u);
+    for (const auto& pair : pairs) {
         const auto& lamp = lamps[pair.lamp];
         const auto& light = data.lights[lamp.light];
-        const float records[20] = {light.position.x,light.position.y,light.position.z,float(lamp.light*4u),
-            pair.axis.x,pair.axis.y,pair.axis.z,pair.tangent,
-            float(pair.tile),pair.nearest,pair.farthest,pair.tangent,
-            float(pair.rest_tile),light.source_radius,lamp.weight,float(row),
-            float(pair.mask&0xffffu),float(pair.mask>>16&0xffffu),float(pair.mask>>32&0xffffu),float(pair.mask>>48&0xffffu)};
-        table.insert(table.end(),records,records+20);
+        const auto row_of = [&](d3scene::Vec3 way,double scale) {
+            const double from = -(double(way.x)*light.position.x+double(way.y)*light.position.y+double(way.z)*light.position.z);
+            for (const double value : {way.x*scale,way.y*scale,way.z*scale,from*scale}) table.push_back(float(value));
+        };
+        row_of(pair.across,1/double(pair.tangent)); row_of(pair.upward,1/double(pair.tangent)); row_of(pair.axis,1);
+        for (const float value : {float(pair.mask&0xffffu),float(pair.mask>>16&0xffffu),float(pair.mask>>32&0xffffu),float(pair.mask>>48&0xffffu),
+            float(pair.tile),pair.nearest,pair.farthest,pair.tangent,float(pair.rest_tile),light.source_radius,lamp.weight,float(row)}) table.push_back(value);
     }
     for (const uint32_t at : filled) {
         uint16_t* const list = named.data()+size_t(at)*per_cell;
         const size_t count = held[at];
+        const auto key = [&](uint16_t name) { const uint32_t light = lamps[pairs[name].lamp].light; return uint64_t(light&3u)<<32 | light; };
         for (size_t i = 1; i < count; ++i) {
             const uint16_t moved = list[i];
+            const auto place = key(moved);
             size_t j = i;
-            for (; j && lamps[pairs[list[j-1]].lamp].light > lamps[pairs[moved].lamp].light; --j) list[j] = list[j-1];
+            for (; j && key(list[j-1]) > place; --j) list[j] = list[j-1];
             list[j] = moved;
         }
-        heads[at] = uint32_t(table.size()/4)<<5 | uint32_t(count);
-        for (size_t i = 0; i < count; i += 4) {
-            float four[4] = {0,0,0,0};
-            for (size_t k = 0; k < 4 && i+k < count; ++k) four[k] = float(list[i+k])+.25f*float(lamps[pairs[list[i+k]].lamp].light&3u);
-            table.insert(table.end(),four,four+4);
+        uint32_t ends[4] = {0,0,0,0};
+        cells[size_t(at)*2] = uint32_t(cells.size()/2);
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t light = lamps[pairs[list[i]].lamp].light;
+            for (uint32_t quarter = light&3u; quarter < 4; ++quarter) ++ends[quarter];
+            cells.push_back(uint32_t(list[i])*6u); cells.push_back(light*4u);
         }
+        cells[size_t(at)*2+1] = ends[0] | ends[1]<<8 | ends[2]<<16 | ends[3]<<24;
     }
     const auto chosen = clock();
 
     // The maps: squares of one sheet, a pair to a square. One sheet is one place to draw to, however many maps are drawn.
     if (scene_mover_texture && (scene_mover_side != side || scene_mover_layers != row)) {
         glDeleteTextures(1,&scene_mover_texture); scene_mover_texture = 0;
+        if (scene_mover_cover_texture) glDeleteTextures(1,&scene_mover_cover_texture);
+        scene_mover_cover_texture = 0;
+    }
+    if (!scene_mover_cover_texture) {
+        // Halved until a map is four texels wide: a patch is never asked wider than half of its map, and so nothing of one
+        // map is ever blended into its neighbour's.
+        glGenTextures(1,&scene_mover_cover_texture);
+        glActiveTexture(GL_TEXTURE0+SceneMoverCoverUnit); glBindSampler(SceneMoverCoverUnit,0);
+        glBindTexture(GL_TEXTURE_2D,scene_mover_cover_texture);
+        int levels = 0;
+        while ((side/2>>(levels+1)) >= 4) ++levels;
+        for (int level = 0; level <= levels; ++level)
+            glTexImage2D(GL_TEXTURE_2D,level,GL_RG16F,(side/2*row)>>level,(side/2*row)>>level,0,GL_RG,GL_HALF_FLOAT,nullptr);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,levels);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+        glActiveTexture(GL_TEXTURE0); Last_texel_unit_set = 0;
     }
     if (!scene_mover_texture) {
         scene_mover_side = side; scene_mover_layers = row;
@@ -716,9 +765,36 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
         }
         }
     }
-    glBindVertexArray(0);
     glDisable(GL_CULL_FACE); glFrontFace(GL_CCW);
     glDisable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(0,0);
+    if (SceneMoverCoverRequested() && softness > 0) {
+        // The smaller copies, of the rows of the sheet that hold maps.
+        GLboolean mask[4]; glGetBooleanv(GL_COLOR_WRITEMASK,mask);
+        glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE); glDisable(GL_DEPTH_TEST); glDepthMask(GL_FALSE);
+        if (!scene_mover_cover_framebuffer) {
+            glGenFramebuffers(1,&scene_mover_cover_framebuffer);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER,scene_mover_cover_framebuffer);
+            glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,scene_mover_cover_framebuffer);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,scene_mover_cover_texture,0);
+        int tiles = 0;
+        for (const auto& pair : pairs) tiles = std::max(tiles,std::max(pair.tile,pair.rest_tile)+1);
+        glViewport(0,0,side/2*row,side/2*((tiles+row-1)/row));
+        glActiveTexture(GL_TEXTURE0+SceneMoverUnit+1);
+        glBindSampler(SceneMoverUnit+1,scene_mover_depth_sampler);
+        glBindTexture(GL_TEXTURE_2D,scene_mover_texture);
+        scene_mover_cover_program.Use();
+        glBindVertexArray(GL_GetFramebufferVAO());
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glActiveTexture(GL_TEXTURE0+SceneMoverCoverUnit); glBindSampler(SceneMoverCoverUnit,0);
+        glBindTexture(GL_TEXTURE_2D,scene_mover_cover_texture);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        glActiveTexture(GL_TEXTURE0); Last_texel_unit_set = 0;
+        glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+        glColorMask(mask[0],mask[1],mask[2],mask[3]);
+    }
+    glBindVertexArray(0);
     Enable(GL_BLEND,blend); Enable(GL_SCISSOR_TEST,scissor); Enable(GL_MULTISAMPLE,multisample); Enable(GL_CLIP_DISTANCE0,clip);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER,GLuint(previous_framebuffer));
     glViewport(previous_viewport[0],previous_viewport[1],previous_viewport[2],previous_viewport[3]);
@@ -734,8 +810,8 @@ void GL4Renderer::UpdateSceneMoverShadows(const d3scene::Presentation& frame) {
     glActiveTexture(GL_TEXTURE0+SceneMoverUnit+3); glBindSampler(SceneMoverUnit+3,0);
     glBindTexture(GL_TEXTURE_BUFFER,scene_mover_cell_texture);
     glBindBuffer(GL_TEXTURE_BUFFER,scene_mover_cell_buffer);
-    glBufferData(GL_TEXTURE_BUFFER,heads.size()*sizeof(uint32_t),heads.data(),GL_STREAM_DRAW);
-    glTexBuffer(GL_TEXTURE_BUFFER,GL_R32UI,scene_mover_cell_buffer);
+    glBufferData(GL_TEXTURE_BUFFER,cells.size()*sizeof(uint32_t),cells.data(),GL_STREAM_DRAW);
+    glTexBuffer(GL_TEXTURE_BUFFER,GL_RG32UI,scene_mover_cell_buffer);
     glBindBuffer(GL_TEXTURE_BUFFER,0);
     scene_mover_grid[0] = low[0]; scene_mover_grid[1] = low[1]; scene_mover_grid[2] = low[2]; scene_mover_grid[3] = 1/cell;
     glActiveTexture(GL_TEXTURE0); Last_texel_unit_set = 0;

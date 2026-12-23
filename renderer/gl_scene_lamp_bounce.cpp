@@ -976,7 +976,7 @@ bool GL4Renderer::ReadySceneLampBouncePrograms() {
         text = "#version 430 core\n#define SCENE_SHADOW_RECEIVER 1\n#define SCENE_SHADOW_NEAR "+
             std::to_string(SceneShadowNear)+"\n#define SCENE_SHADOW_SPREAD "+std::to_string(SceneShadowSpread)+
             "\n#define SCENE_SHADOW_EMBEDDED 0.1\n#define SCENE_SHADOW_BIAS_TEXELS 4.0\n#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n"
-            "#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n#define SCENE_MOVER_TRIAL 0\n#define SCENE_MOVER_GRID_X "+
+            "#define SCENE_SHADOW_CONE "+std::to_string(SceneShadowCone)+"\n#define SCENE_SHADOW_SLACK "+std::to_string(SceneShadowSlack)+"\n#define SCENE_MOVER_TRIAL 0\n#define SCENE_MOVER_COVER 0\n#define SCENE_MOVER_GRID_X "+
             std::to_string(SceneMoverGridX)+"\n#define SCENE_MOVER_GRID_Y "+std::to_string(SceneMoverGridY)+"\n#define SCENE_MOVER_GRID_Z "+
             std::to_string(SceneMoverGridZ)+"\n"+SceneShadowDisc("SCENE_SHADOW_SEARCH",4,true)+SceneShadowDisc("SCENE_SHADOW_TAPS",8,false)+
             SceneShadowDisc("SCENE_SHADOW_SEARCH_FEW",4,true)+SceneShadowDisc("SCENE_SHADOW_TAPS_FEW",4,false)+SceneLightResponseDefinitions()+

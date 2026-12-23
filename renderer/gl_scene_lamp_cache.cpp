@@ -66,10 +66,10 @@ std::string GL4Renderer::SceneLightGatherDefinitions(int search,int taps) {
     return "#extension GL_ARB_gpu_shader5 : require\n#define SCENE_SHADOW_RECEIVER 1\n#define SCENE_SHADOW_NEAR "+
         std::to_string(SceneShadowNear)+"\n#define SCENE_SHADOW_SPREAD "+std::to_string(SceneShadowSpread)+
         "\n#define SCENE_SHADOW_EMBEDDED 0.1\n#define SCENE_SHADOW_BIAS_TEXELS 4.0\n"
-        "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE 0.06\n#define SCENE_SHADOW_SLACK 2.0\n"+
+        "#define SCENE_SHADOW_SOFT_BIAS_TEXELS 2.0\n#define SCENE_SHADOW_CONE "+std::to_string(SceneShadowCone)+"\n#define SCENE_SHADOW_SLACK "+std::to_string(SceneShadowSlack)+"\n"+
         "#define SCENE_MOVER_TRIAL "+std::to_string(FindArg(const_cast<char*>("-mover-trial")) ? std::atoi(GameArgs[FindArg(const_cast<char*>("-mover-trial"))+1]) : 0)+"\n"+
         "#define SCENE_MOVER_GRID_X "+std::to_string(SceneMoverGridX)+"\n#define SCENE_MOVER_GRID_Y "+std::to_string(SceneMoverGridY)+
-        "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n"+
+        "\n#define SCENE_MOVER_GRID_Z "+std::to_string(SceneMoverGridZ)+"\n#define SCENE_MOVER_COVER 0\n"+
         Disc("SCENE_SHADOW_SEARCH",search,true)+Disc("SCENE_SHADOW_TAPS",taps,false)+
         Disc("SCENE_SHADOW_SEARCH_FEW",4,true)+Disc("SCENE_SHADOW_TAPS_FEW",4,false)+
         // Every emitter is asked in full here, however little it gives: what is

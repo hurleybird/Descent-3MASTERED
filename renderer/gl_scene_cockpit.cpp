@@ -44,24 +44,18 @@ float cockpitMovers(int light) {
     if (scene_mover_lamps <= 0.0) return 1.0;
     ivec3 cell = ivec3(floor((scene_shadow_position-scene_mover_grid.xyz)*scene_mover_grid.w));
     if (any(lessThan(cell,ivec3(0))) || any(greaterThanEqual(cell,ivec3(SCENE_MOVER_GRID_X,SCENE_MOVER_GRID_Y,SCENE_MOVER_GRID_Z)))) return 1.0;
-    uint head = texelFetch(scene_mover_cells,(cell.z*SCENE_MOVER_GRID_Y+cell.y)*SCENE_MOVER_GRID_X+cell.x).r;
-    int count = int(head&31u), from = int(head>>5);
-    vec4 four = vec4(0.0);
+    uvec2 head = texelFetch(scene_mover_cells,(cell.z*SCENE_MOVER_GRID_Y+cell.y)*SCENE_MOVER_GRID_X+cell.x).rg;
+    vec4 here = vec4(scene_shadow_position,1.0);
     float lets = 1.0;
-    for (int i = 0; i < count; ++i) {
-        if ((i&3) == 0) four = texelFetch(scene_mover_table,from+(i>>2));
-        int shadow = int(four[i&3])*5;
-        vec4 lamp = texelFetch(scene_mover_table,shadow);
-        if (int(lamp.w) != light) continue;
-        vec4 cone = texelFetch(scene_mover_table,shadow+1);
-        vec3 p = scene_shadow_position-lamp.xyz;
-        float along = dot(p,cone.xyz);
-        if (!(along > 0.0)) continue;
-        vec3 across = normalize(cross(cone.xyz,abs(cone.y) < .9 ? vec3(0.0,1.0,0.0) : vec3(1.0,0.0,0.0)));
-        vec3 upward = cross(across,cone.xyz);
-        if (any(greaterThanEqual(abs(vec2(dot(p,across),dot(p,upward))),vec2(along*cone.w)))) continue;
-        vec4 map = texelFetch(scene_mover_table,shadow+2), more = texelFetch(scene_mover_table,shadow+3);
-        lets *= mix(1.0,sceneMoverVisibility(p,cone.xyz,across,upward,map,more.y*scene_shadow_softness,2.0,1.0,more.w),more.z);
+    for (int i = int(head.x), end = i+int(head.y>>24u); i < end; ++i) {
+        ivec2 name = ivec2(texelFetch(scene_mover_cells,i).rg);
+        if (name.y != light) continue;
+        vec4 across = texelFetch(scene_mover_table,name.x), upward = texelFetch(scene_mover_table,name.x+1), toward = texelFetch(scene_mover_table,name.x+2);
+        float along = dot(toward,here);
+        if (!(along > 0.0) || any(greaterThanEqual(abs(vec2(dot(across,here),dot(upward,here))),vec2(along)))) continue;
+        vec4 map = texelFetch(scene_mover_table,name.x+4), more = texelFetch(scene_mover_table,name.x+5);
+        lets *= mix(1.0,sceneMoverVisibility(scene_shadow_position-sceneLight(light).xyz,toward.xyz,across.xyz*map.w,upward.xyz*map.w,map,
+            more.y*scene_shadow_softness,2.0,1.0,more.w),more.z);
     }
     return lets;
 }
@@ -185,6 +179,7 @@ void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0,gl_VertexID == 2 
     glUniform1i(find("scene_lamp_bounce"),SceneLampBounceUnit);
     glUniform1i(find("scene_mover_maps"),SceneMoverUnit);
     glUniform1i(find("scene_mover_depths"),SceneMoverUnit+1);
+    glUniform1i(find("scene_mover_cover"),SceneMoverCoverUnit);
     glUniform1i(find("scene_mover_table"),SceneMoverUnit+2);
     glUniform1i(find("scene_mover_cells"),SceneMoverUnit+3);
     if (bounce) {

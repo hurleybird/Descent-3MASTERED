@@ -226,10 +226,14 @@ class GL4Renderer : public IRenderer
 	static constexpr int SceneShadowLightCapacity = 64, SceneBounceLightCapacity = 8;
 	// Each cube face is a perspective view from the emitter. Geometry nearer
 	// than the near distance is not a caster: an emitter resting on, or a hair
-	// inside, a wall must not be eclipsed by that wall. The field of view is a
-	// little wider than a right angle so a filter tap near a face's edge still
-	// lands inside that face.
-	static constexpr float SceneShadowNear = .1f, SceneShadowSpread = 1.02f;
+	// inside, a wall must not be eclipsed by that wall. The field of view is
+	// wider than a right angle by as much as a shadow's edge is wide, near
+	// enough, so that all a point asks lies in the one face it is seen in.
+	static constexpr float SceneShadowNear = .1f, SceneShadowSpread = 1.1f;
+	// The widest a shadow's edge may be, and how far aside its casters are looked for: a tangent seen from the emitter.
+	static constexpr float SceneShadowCone = .06f;
+	// How much wider than the cone from a point to the emitter the one its casters are looked for in is.
+	static constexpr float SceneShadowSlack = 2.f;
 	static constexpr float SceneShadowSlopeBias = 3.f; // texels of a caster's depth slope: the receiver filter's reach
 	struct SceneShadowSlot {
 		d3scene::LightId id{};
@@ -439,6 +443,8 @@ class GL4Renderer : public IRenderer
 	// each of the lamps that light it most, and a table that tells each
 	// room's surfaces which lamps and things to ask.
 	static constexpr int SceneMoverUnit = 25;  // the maps as comparisons; then as stored depth; then the table; then the cells
+	static constexpr int SceneMoverCoverUnit = 31;  // how much of each patch of a map its thing covers
+	static bool SceneMoverCoverRequested();
 	static constexpr int SceneMoverGridX = 32, SceneMoverGridY = 24, SceneMoverGridZ = 32;  // cells about the watcher
 	static constexpr int SceneMoverPairCapacity = 256;
 	GLuint scene_mover_texture = 0, scene_mover_framebuffer = 0, scene_mover_depth_sampler = 0;
@@ -447,7 +453,8 @@ class GL4Renderer : public IRenderer
 	int scene_mover_side = 0, scene_mover_layers = 0;  // a map's side, and how many maps to a row of the sheet
 	uint64_t scene_mover_lifetime = 0, scene_mover_sequence = UINT64_MAX;
 	bool scene_mover_ready = false;  // this frame has a table
-	ShaderProgram scene_mover_program;
+	ShaderProgram scene_mover_program, scene_mover_cover_program;
+	GLuint scene_mover_cover_texture = 0, scene_mover_cover_framebuffer = 0;
 	struct { GLint model = -1, emitter = -1, across = -1, upward = -1, toward = -1; } scene_mover_uniforms;
 	// A door that has been seen to stand shut, and how its parts stood then. The lamps' kept light holds its
 	// shadow so from then on; whenever the door stands otherwise, what it lets through and what it hides are
