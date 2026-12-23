@@ -534,7 +534,7 @@ static void Place(Program& program,Read& read) {   // writes the bindings that w
 // The renderer's switches, which stand still for a whole pass and more often for a whole flight. Those that also carry a count
 // or an amount are settled only at nought.
 static const struct { const char* name; bool nought_only; } Switches[] = {{"surface_prepass",false},{"scene_occlusion_enabled",false},{"scene_highlight_suppression",false},{"fog_debug",false},{"display_fog_active",false},
-    {"dynamic_light_only",false},{"scene_light_faceted",false},{"scene_lamps_shared",false},{"scene_lamp_bounced",false},{"scene_lamps_off",true},{"scene_lamps_kept",true},{"scene_mover_lamps",true},{"scene_light_response",true},{"scene_shadow_softness",true}};
+    {"dynamic_light_only",false},{"scene_light_faceted",false},{"scene_lamps_shared",false},{"scene_lamp_bounced",false},{"scene_lamps_off",true},{"scene_lamps_kept",true},{"scene_mover_lamps",true},{"scene_light_response",true},{"scene_shadow_softness",true},{"scene_range",false}};
 constexpr int SwitchCount = sizeof(Switches)/sizeof(Switches[0]); static_assert(SwitchCount <= 16,"two bits each");
 
 uint32_t SwitchesOf(Program& program) {

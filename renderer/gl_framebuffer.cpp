@@ -256,6 +256,7 @@ void Framebuffer::SwapStorage(Framebuffer& other)
 	swap(m_colorname,other.m_colorname); swap(m_subcolorname,other.m_subcolorname);
 	swap(m_color_format,other.m_color_format);
 	swap(m_stencil,other.m_stencil); swap(m_requested_stencil,other.m_requested_stencil);
+	swap(m_sampled,other.m_sampled); swap(m_shown,other.m_shown);
 	swap(m_depthname,other.m_depthname); swap(m_subdepthname,other.m_subdepthname);
 	swap(m_width,other.m_width); swap(m_height,other.m_height);
 	swap(m_samples,other.m_samples); swap(m_requested_samples,other.m_requested_samples);
@@ -322,7 +323,7 @@ static void ClearFramebufferAllocationErrors()
 	}
 }
 
-void Framebuffer::Update(int width, int height, int msaa_samples, GLint color_format, bool stencil)
+void Framebuffer::Update(int width, int height, int msaa_samples, GLint color_format, bool stencil, bool sampled)
 {
 	if (width <= 0 || height <= 0)
 	{
@@ -333,7 +334,7 @@ void Framebuffer::Update(int width, int height, int msaa_samples, GLint color_fo
 	msaa_samples = GL_GetSupportedMsaaSamples(msaa_samples);
 
 	if (width == m_width && height == m_height && (uint32_t)msaa_samples == m_requested_samples &&
-		m_color_format == color_format && m_requested_stencil == stencil && m_name != 0)
+		m_color_format == color_format && m_requested_stencil == stencil && m_sampled == sampled && m_name != 0)
 		return;
 
 	int attempts[4] = { 0, 0, 0, 0 };
@@ -357,12 +358,12 @@ void Framebuffer::Update(int width, int height, int msaa_samples, GLint color_fo
 		int samples = attempts[i];
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		Destroy();
-		bool allocated = Allocate(width,height,samples,color_format,stencil);
+		bool allocated = Allocate(width,height,samples,color_format,stencil,sampled);
 		if (!allocated && stencil) {
 			// Coverage acceleration is optional: never reduce MSAA quality just
 			// because this device rejects the wider depth/stencil attachment.
 			ClearFramebufferAllocationErrors(); Destroy();
-			allocated = Allocate(width,height,samples,color_format,false);
+			allocated = Allocate(width,height,samples,color_format,false,sampled);
 		}
 		if (allocated)
 		{
@@ -415,7 +416,7 @@ void DepthFramebuffer::BlitDepthTo(GLuint target,unsigned x,unsigned y,unsigned 
     glBlitFramebuffer(0,0,width,height,x,y,x+w,y+h,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
 }
 
-bool Framebuffer::Allocate(int width, int height, int msaa_samples, GLint color_format, bool stencil)
+bool Framebuffer::Allocate(int width, int height, int msaa_samples, GLint color_format, bool stencil, bool sampled)
 {
 	bool msaa = msaa_samples > 1;
 
@@ -428,17 +429,23 @@ bool Framebuffer::Allocate(int width, int height, int msaa_samples, GLint color_
 
 	GLenum textureType = msaa ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
 	m_stencil = stencil;
+	m_sampled = sampled;
 
 	if (msaa)
 	{
-		glGenRenderbuffers(1, &m_colorname);
+		if (sampled) glGenTextures(1, &m_colorname); else glGenRenderbuffers(1, &m_colorname);
 		glGenTextures(1, &m_depthname);
 		glGenTextures(1, &m_subcolorname);
 		glGenTextures(1, &m_subdepthname);
 		glGenFramebuffers(1, &m_subname);
 
-		glBindRenderbuffer(GL_RENDERBUFFER,m_colorname);
-		glRenderbufferStorageMultisample(GL_RENDERBUFFER,msaa_samples,color_format,width,height);
+		if (sampled) {
+			glBindTexture(GL_TEXTURE_2D_MULTISAMPLE,m_colorname);
+			glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE,msaa_samples,color_format,width,height,GL_TRUE);
+		} else {
+			glBindRenderbuffer(GL_RENDERBUFFER,m_colorname);
+			glRenderbufferStorageMultisample(GL_RENDERBUFFER,msaa_samples,color_format,width,height);
+		}
 
 		glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, m_depthname);
 		glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, msaa_samples,
@@ -494,7 +501,7 @@ bool Framebuffer::Allocate(int width, int height, int msaa_samples, GLint color_
 	glBindRenderbuffer(GL_RENDERBUFFER, 0);
 
 	glBindFramebuffer(GL_FRAMEBUFFER, m_name);
-	if (msaa) glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,m_colorname);
+	if (msaa && !sampled) glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,m_colorname);
 	else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textureType, m_colorname, 0);
 	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, textureType, m_depthname, 0);
 	if (m_stencil) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, textureType, m_depthname, 0);
@@ -591,11 +598,12 @@ void Framebuffer::Destroy()
 	for (auto& shader : m_depth_resolve_shaders) shader.Destroy();
 	m_depth_copy_shader.Destroy();
 	m_stencil = m_requested_stencil = false;
-	if (m_samples >= 2) glDeleteRenderbuffers(1,&m_colorname);
+	if (m_samples >= 2 && !m_sampled) glDeleteRenderbuffers(1,&m_colorname);
 	else glDeleteTextures(1, &m_colorname);
 	glDeleteTextures(1, &m_depthname);
 	glDeleteTextures(1, &m_subcolorname);
 	glDeleteTextures(1, &m_subdepthname);
+	m_sampled = m_shown = false;
 	m_name = m_colorname = m_depthname = 0;
 	m_subname = m_subcolorname = m_subdepthname = 0;
 	m_width = m_height = 0;
@@ -684,11 +692,34 @@ void Framebuffer::ResolveDepth() {
     glDrawBuffer(GL_COLOR_ATTACHMENT0);
 }
 
+void Framebuffer::ShowColor(ShaderProgram& program) {
+    if (m_samples < 2 && !m_subname) {
+        // One sample is its own resolve, until a picture is made of it.
+        glGenTextures(1,&m_subcolorname); glGenFramebuffers(1,&m_subname);
+        GLint bound, draw; glGetIntegerv(GL_TEXTURE_BINDING_2D,&bound); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&draw);
+        glBindTexture(GL_TEXTURE_2D,m_subcolorname);
+        glTexImage2D(GL_TEXTURE_2D,0,m_color_format,m_width,m_height,0,GL_RGBA,GL_FLOAT,nullptr);
+        for (GLenum way : {GL_TEXTURE_MIN_FILTER,GL_TEXTURE_MAG_FILTER}) glTexParameteri(GL_TEXTURE_2D,way,GL_NEAREST);
+        for (GLenum way : {GL_TEXTURE_WRAP_S,GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D,way,GL_CLAMP_TO_EDGE);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,m_subname);
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,m_subcolorname,0);
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) Error("The finished picture's framebuffer is incomplete");
+        glBindTexture(GL_TEXTURE_2D,bound); glBindFramebuffer(GL_DRAW_FRAMEBUFFER,draw);
+    }
+    SampleResolveScope scope;
+    program.Use();
+    glActiveTexture(GL_TEXTURE0); glBindTexture(m_samples >= 2 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D,m_colorname);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER,m_subname); glDrawBuffer(GL_COLOR_ATTACHMENT0);
+    glViewport(0,0,m_width,m_height);
+    glDrawArrays(GL_TRIANGLES,0,3); rend_RecordDrawCall(RENDERER_DRAW_CALL_POSTPROCESS);
+    m_subcolor_dirty = false; m_shown = true;
+}
+
 void Framebuffer::SubFramebufferBlit(GLbitfield mask)
 {
 	if (m_samples < 2)
 	{
-		glBindFramebuffer(GL_READ_FRAMEBUFFER, m_name);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, m_shown && (mask & GL_COLOR_BUFFER_BIT) ? m_subname : m_name);
 		return;
 	}
 
@@ -840,7 +871,7 @@ void Framebuffer::BlitTo(GLuint target, unsigned int x, unsigned int y, unsigned
 	rend_ClearBoundTextures();
 	glActiveTexture(GL_TEXTURE0);
 
-	GLuint sourcename = (m_samples >= 2) ? m_subcolorname : m_colorname;
+	GLuint sourcename = ReadsSubColor() ? m_subcolorname : m_colorname;
 	glBindTexture(GL_TEXTURE_2D, sourcename);
 	GLint filter = linear_filter ? GL_LINEAR : GL_NEAREST;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -919,7 +950,7 @@ void Framebuffer::DownsampleTo(GLuint target, unsigned int x, unsigned int y, un
 	rend_ClearBoundTextures();
 	glActiveTexture(GL_TEXTURE0);
 
-	GLuint sourcename = (m_samples >= 2) ? m_subcolorname : m_colorname;
+	GLuint sourcename = ReadsSubColor() ? m_subcolorname : m_colorname;
 	glBindTexture(GL_TEXTURE_2D, sourcename);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -1606,7 +1637,7 @@ void Framebuffer::BindForRead()
 GLuint Framebuffer::ColorTextureForRead()
 {
 	SubFramebufferBlit(GL_COLOR_BUFFER_BIT);
-	return (m_samples >= 2) ? m_subcolorname : m_colorname;
+	return ReadsSubColor() ? m_subcolorname : m_colorname;
 }
 
 GLuint Framebuffer::DepthTextureForRead()
@@ -1661,6 +1692,7 @@ void BloomResources::InitShaders()
 		glUniform1i(threshold_alpha_occlusion_mask, 4);
 	threshold_gamma = thresholdshader.FindUniform("gamma");
 	threshold_value = thresholdshader.FindUniform("bloom_threshold");
+	threshold_past_white = thresholdshader.FindUniform("past_white");
 	threshold_use_depth_mask = thresholdshader.FindUniform("use_depth_mask");
 	threshold_use_protection_mask = thresholdshader.FindUniform("use_protection_mask");
 	threshold_use_alpha_occlusion_mask = thresholdshader.FindUniform("use_alpha_occlusion_mask");
@@ -1704,6 +1736,7 @@ void BloomResources::InitShaders()
 	if (composite_protection_mask != -1)
 		glUniform1i(composite_protection_mask, 3);
 	composite_gamma = compositeshader.FindUniform("gamma");
+	composite_dither = compositeshader.FindUniform("dither");
 	composite_intensity = compositeshader.FindUniform("bloom_intensity");
 	composite_use_alpha_mask = compositeshader.FindUniform("use_alpha_mask");
 	composite_use_protection_mask = compositeshader.FindUniform("use_protection_mask");
@@ -1807,6 +1840,7 @@ ColorFramebuffer* BloomResources::Apply(Framebuffer* source, const renderer_pref
 	thresholdshader.Use();
 	glUniform1f(threshold_gamma, display_gamma);
 	glUniform1f(threshold_value, ClampBloomSetting(pref_state.bloom_threshold));
+	glUniform1f(threshold_past_white, past_white);
 	glUniform1i(threshold_use_depth_mask, depth_texture != 0);
 	glUniform1i(threshold_use_protection_mask, protection_mask_texture != 0);
 	glUniform1i(threshold_use_alpha_occlusion_mask, alpha_occlusion_mask_texture != 0);

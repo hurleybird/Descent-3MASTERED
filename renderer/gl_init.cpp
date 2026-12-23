@@ -792,6 +792,7 @@ int GL4Renderer::Init(oeApplication* app, renderer_preferred_state* pref_state)
 	if (blitshader_source != -1)
 		glUniform1i(blitshader_source, 0);
 	blitshader_gamma = blitshader.FindUniform("gamma");
+	blitshader_dither = blitshader.FindUniform("dither");
 	if (blitshader_gamma == -1)
 		Error("GLRenderer::Init: Failed to find gamma uniform!");
 	blitshader_uv_origin = blitshader.FindUniform("uv_origin");
@@ -915,7 +916,7 @@ const GL4Renderer::ImageReductionProgram& GL4Renderer::BindImageReduction(float 
         program.shader.AttachSource(blitVertexSrc,source.c_str());
         program.shader.Use();
         glUniform1i(program.shader.FindUniform("heh"),0);
-        program.gamma=program.shader.FindUniform("gamma");
+        program.gamma=program.shader.FindUniform("gamma"); program.dither=program.shader.FindUniform("dither");
         program.destination_origin=program.shader.FindUniform("dest_origin");
         program.source_origin=program.shader.FindUniform("source_visible_origin");
         program.source_size=program.shader.FindUniform("source_visible_size");
@@ -939,6 +940,7 @@ void GL4Renderer::Close()
 
 	blitshader.Destroy();
 	for(auto& program : image_reduction_programs) program.shader.Destroy();
+	for(auto& kind : scene_shown_programs) for(auto& program : kind) program.Destroy();
 	fontshader.Destroy();
 	motionvectordebugshader.Destroy();
 	motionblurshader.Destroy();

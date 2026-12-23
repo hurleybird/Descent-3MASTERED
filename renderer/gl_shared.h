@@ -162,6 +162,9 @@ class Framebuffer
 	uint32_t	m_requested_samples;
 	GLint m_color_format = GL_RGBA16F;
 	bool m_stencil = false, m_requested_stencil = false;
+	// Whether each sample's color can be read by itself, and whether the sub
+	// color holds a finished picture that a pass of the caller's made of it.
+	bool m_sampled = false, m_shown = false;
 	// Storage swaps may change sample count without destroying this owner.
 	std::array<ShaderProgram,3> m_depth_resolve_shaders;
 	ShaderProgram m_depth_copy_shader;
@@ -172,7 +175,8 @@ class Framebuffer
 	bool		m_subcolor_dirty;
 	bool		m_subdepth_dirty;
 
-	bool Allocate(int width, int height, int msaa_samples, GLint color_format, bool stencil);
+	bool Allocate(int width, int height, int msaa_samples, GLint color_format, bool stencil, bool sampled);
+	bool ReadsSubColor() const { return m_samples >= 2 || m_shown; }
 	//Used when multisampling is enabled. Blits the requested buffers to the non-multisample sub framebuffer.
 	//Leaves the sub framebuffer bound for reading to finish the blit.
 	void SubFramebufferBlit(GLbitfield mask);
@@ -189,14 +193,18 @@ public:
 	bool SwapColorStorage(Framebuffer& other);
 	// Optional transient coverage on the raster target. Exported
 	// depth remains D32F; no stencil data is exported to image-space consumers.
-	void Update(int width, int height, int msaa_samples, GLint color_format = GL_RGBA16F, bool stencil = false);
+	void Update(int width, int height, int msaa_samples, GLint color_format = GL_RGBA16F, bool stencil = false, bool sampled = false);
+	// Makes the color that is read from here on with the given program, which
+	// finds this one's own color, sample by sample if it has them, at unit 0.
+	// It holds until the color is next marked dirty.
+	void ShowColor(ShaderProgram& program);
 	bool HasStencil() const { return m_stencil; }
 	void Destroy();
 	//Mark the resolved sub framebuffer as stale. Call after writing to the MSAA
 	//attachments so the next read triggers a fresh resolve.
-	void MarkColorDirty() { m_subcolor_dirty = true; }
+	void MarkColorDirty() { m_subcolor_dirty = true; m_shown = false; }
 	void MarkDepthDirty() { m_subdepth_dirty = true; }
-	void MarkAllDirty() { m_subcolor_dirty = true; m_subdepth_dirty = true; }
+	void MarkAllDirty() { MarkColorDirty(); m_subdepth_dirty = true; }
 	//Clears only the color attachment alpha channel. Used after the scene
 	//capture so later cockpit/HUD draws can accumulate overlay coverage.
 	void ClearAlphaToZero();
@@ -370,7 +378,9 @@ struct BloomResources
 	GLint threshold_alpha_occlusion_mask_uv_origin = -1;
 	GLint threshold_alpha_occlusion_mask_uv_scale = -1;
 	GLint merge_spread = -1;
-	GLint composite_gamma = -1;
+	GLint composite_gamma = -1, composite_dither = -1;
+	GLint threshold_past_white = -1;
+	float past_white = 0;   // what the finished picture's alpha tells of what shone past white, at one
 	GLint composite_intensity = -1;
 	GLint composite_use_alpha_mask = -1;
 	GLint composite_use_protection_mask = -1;

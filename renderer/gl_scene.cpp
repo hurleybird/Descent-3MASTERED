@@ -1320,6 +1320,19 @@ void main() {
 )GLSL";
 const std::string SceneFragmentShader = std::string(SceneLightingShader) + R"GLSL(
 uniform sampler2D colortexture, lightmaptexture;
+// What becomes of what is drawn: nothing more; it is kept from past white, in
+// a picture that could hold it; or it is left past white, and the whole picture
+// is brought into range at the end.
+uniform float scene_range;
+// What was made to be looked at as it is stands where that last step will put
+// it back, and white itself just short of white: a thing that glows is brighter
+// than a white wall, whatever the display makes of the two. Each colour goes by
+// itself, there and back, so that nothing changes its hue on the way.
+vec3 sceneUnshown(vec3 shown,float least) {
+    if (max(shown.r,max(shown.g,shown.b)) <= SCENE_SHOWN_KNEE) return shown;
+    vec3 past = vec3(SCENE_SHOWN_KNEE)-(1.0-SCENE_SHOWN_KNEE)*log(clamp(1.0-shown,vec3(least),vec3(1.0))/(1.0-SCENE_SHOWN_KNEE));
+    return mix(shown,past,greaterThan(shown,vec3(SCENE_SHOWN_KNEE)));
+}
 uniform sampler2D planar_texture;
 uniform mat4 planar_projection;
 
@@ -1788,6 +1801,7 @@ void main() {
     }
 #endif
     color=vec4(base.rgb*color_modulation*authored_color*illumination*lighting_modulation,base.a);
+    bool light_left = false;   // whether its light is as it fell, past white where it was
 #if SCENE_HIGHLIGHTS
     if (scene_highlight_wanted) {
         vec3 reflected = scene_highlight_sum;
@@ -1806,7 +1820,14 @@ void main() {
     }
 #endif
 #if SCENE_SHADOW_RECEIVER
-    if (unlit == 0 && multiply_material == 0 && sceneLightResponds()) color.rgb = sceneLightRounded(color.rgb);
+    if (unlit == 0 && multiply_material == 0 && sceneLightResponds()) {
+        // Rounded it shows how light that strong looks. Where the rounding
+        // is left to the whole picture, that look is traced back to the light
+        // that would be rounded to it, colour by colour, as far as it goes.
+        light_left = scene_range == 2.0 && scene_panel == 0.0;
+        color.rgb = sceneLightRounded(color.rgb);
+        if (light_left) color.rgb = sceneUnshown(color.rgb,1.e-6);
+    }
 #elif SCENE_COCKPIT
     if (unlit == 0 && multiply_material == 0 && scene_cockpit_low.w != 0.0) color.rgb = sceneLightRounded(color.rgb);
 #endif
@@ -1817,6 +1838,7 @@ void main() {
             vec4 projected = planar_projection*vec4(world_position,1);
             vec2 uv = projected.xy/projected.w*.5+.5;
             vec3 reflected = texture(planar_texture,uv).rgb;
+            if (light_left) reflected = sceneUnshown(reflected,.002);
             // Descent draws the lit mirror coating at the depth boundary
             // and again with translucent walls. Compose both equal layers
             // analytically; the reflected scene is still sampled only once.
@@ -1846,6 +1868,16 @@ void main() {
         color.rgb += surface_radiance*transmission*(pow(ao,scene_occlusion_intensity)-1);
     }
     post_coverage = 1.0-transmission;
+    if (scene_range == 2.0) {
+        // Of what lets something through, what is behind makes the rest of the
+        // brightness: the less it covers, the less it is moved.
+        float covers = clamp(color.a,0.0,1.0);
+        if (!light_left && multiply_material == 0) {
+            if (premultiplied_material) color.rgb = covers > 0.0 ? sceneUnshown(color.rgb/covers,SCENE_SHOWN_LEAST)*covers : color.rgb;
+            else color.rgb = mix(color.rgb,sceneUnshown(color.rgb,SCENE_SHOWN_LEAST),covers*covers*covers*covers);
+        }
+        color = vec4(max(color.rgb,vec3(0.0)),covers);
+    } else if (scene_range == 1.0) color = clamp(color,vec4(0.0),vec4(1.0));
 #if SCENE_SHADOW_RECEIVER
 #if SCENE_SHADOW_DEBUG
     if (unlit == 0) color.rgb = scene_shadow_trace;
@@ -3006,7 +3038,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
         (FindArg("-scene-soft-alpha-late-reference") ? "0\n" : "1\n"));
     if (layer_interface) fragment.insert(fragment.find("void main()"),ParticleEdgeShader);
     fragment.insert(fragment.find('\n')+1,std::string("#define SCENE_PARTICLE_LAYER ")+(layer_interface ? "1\n" : "0\n"));
-    fragment.insert(fragment.find('\n')+1,"#define SCENE_FOG_MODE "+std::to_string(fog_mode)+"\n");
+    fragment.insert(fragment.find('\n')+1,"#define SCENE_FOG_MODE "+std::to_string(fog_mode)+"\n"+SceneShownDefinitions());
     auto vertex = SceneVertexShader;
     if (shadows) vertex.insert(vertex.find('\n')+1,"#define SCENE_SHADOW_VERTEX 1\n");
     if(inline_lights) {
@@ -3058,6 +3090,7 @@ GL4Renderer::SceneProgram& GL4Renderer::SceneRasterProgram(size_t fog_mode,bool 
     scene_uniforms.scene_light_faceted = scene_shader.FindUniform("scene_light_faceted");
     scene_uniforms.scene_lamps_off = scene_shader.FindUniform("scene_lamps_off");
     scene_uniforms.scene_light_response = scene_shader.FindUniform("scene_light_response");
+    scene_uniforms.scene_range = scene_shader.FindUniform("scene_range");
     scene_uniforms.scene_lamps_kept = scene_shader.FindUniform("scene_lamps_kept");
     scene_uniforms.scene_lamp_bounced = scene_shader.FindUniform("scene_lamp_bounced");
     scene_uniforms.scene_lamps_shared = scene_shader.FindUniform("scene_lamps_shared");
@@ -3230,7 +3263,7 @@ void GL4Renderer::PrepareFogExecution() {
     d3scene::View view; view.kind=d3scene::ViewKind::Preview; view.history_key=1; view.room=0;
     view.viewport=view.projection_anchor={0,0,8,8};
     const auto plan=d3scene::prepareViewImages(*frame,{{1,view,1,uint32_t(samples),false}});
-    RenderViewImage(plan.images().front(),GL_RGBA8);
+    RenderViewImage(plan.images().front(),ScenePictureDeep() ? GL_RGBA16F : GL_RGBA8);
     // Warm the same image-store format and program used by the opaque view.
     // The preview has no AO prepass of its own; its resolved depth is a valid
     // representative receiver for this calibration dispatch.
@@ -3542,6 +3575,12 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     const float baked_off = !OpenGL_preferred_state.baked_lighting && !plain_mirror ? 1.f : lamps_shown ? 2.f : 0.f;
     const float light_response = !lamps_shown || !OpenGL_preferred_state.lamp_response ? 0.f :
         OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : float(scene_lamps_from+1);
+    // Only what goes into the world's own picture can be left past white: it is
+    // brought into range when that picture is whole. A mirror's is by itself.
+    const bool in_world = target.role == SceneOutputRole::MainWorld || (target.role == SceneOutputRole::SceneLayer && !cockpit_scene_frame_active);
+    static const bool inspected = FindArg("-scene-shading-debug") || FindArg("-scene-shadow-debug") || FindArg("-scene-bounce-debug") || FindArg("-scene-fog-debug");
+    if (target.role == SceneOutputRole::MainWorld) scene_picture_open = ScenePictureDeep() && !inspected;
+    const float scene_range = !ScenePictureDeep() || !(in_world || target.role == SceneOutputRole::SceneLayer) ? 0.f : in_world && scene_picture_open ? 2.f : 1.f;
     const float lamps_off = !lamps_shown ? float(scene_lamps_from+1) : OpenGL_preferred_state.baked_lighting ? -float(scene_lamps_from+1) : 0.f;
     auto& view_program = SceneRasterProgram(fog_mode,uniform_lights,false,general_layer,primary_diffuse,shadows,cockpit);
     auto& volume_program = specialize_volumes ? SceneRasterProgram(fog_mode,uniform_lights,true,true) : view_program;
@@ -3960,6 +3999,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
     glUniform1f(scene_uniforms.dynamic_light_only,baked_off);
     glUniform1f(scene_uniforms.scene_lamps_off,lamps_off);
     if (scene_uniforms.scene_light_response >= 0) glUniform1f(scene_uniforms.scene_light_response,light_response);
+    if (scene_uniforms.scene_range >= 0) glUniform1f(scene_uniforms.scene_range,scene_range);
     glUniform1f(scene_uniforms.scene_lamps_kept,lamps_kept);
     glUniform1f(scene_uniforms.scene_lamp_bounced,lamp_bounced);
     glUniform1f(scene_uniforms.scene_lamps_shared,lamps_shared);
@@ -3980,6 +4020,7 @@ d3scene::VisibilityReport GL4Renderer::ExecuteSceneView(const d3scene::PreparedV
         glUniform1f(program->uniforms.dynamic_light_only,baked_off);
         glUniform1f(program->uniforms.scene_lamps_off,lamps_off);
         if (program->uniforms.scene_light_response >= 0) glUniform1f(program->uniforms.scene_light_response,light_response);
+        if (program->uniforms.scene_range >= 0) glUniform1f(program->uniforms.scene_range,scene_range);
         glUniform1f(program->uniforms.scene_lamps_kept,lamps_kept);
         glUniform1f(program->uniforms.scene_lamp_bounced,lamp_bounced);
         glUniform1f(program->uniforms.scene_lamps_shared,lamps_shared);

@@ -22,6 +22,7 @@ SET (RENDERER_SOURCES
 		renderer/gl_scene_lamp_bounce.cpp
 		renderer/gl_scene_mover_shadows.cpp
 		renderer/gl_scene_cockpit.cpp
+		renderer/gl_scene_shown.cpp
 		renderer/HardwareInternal.h
 		renderer/RendererConfig.h
 		renderer/globalvars.cpp

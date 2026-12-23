@@ -178,6 +178,7 @@ class GL4Renderer : public IRenderer
 		GLint fog_debug = -1;
 		GLint dynamic_light_only = -1;
 		GLint scene_shadow_softness = -1, scene_light_facing = -1, scene_light_faceted = -1, scene_lamps_off = -1, scene_light_response = -1, scene_lamps_kept = -1, scene_lamp_bounced = -1, scene_lamps_shared = -1, scene_mover_lamps = -1, scene_mover_grid = -1;
+		GLint scene_range = -1;
 		GLint scene_cockpit_low = -1, scene_cockpit_scale = -1, scene_cockpit_turn = -1, scene_cockpit_ambient = -1;
 		GLint surface_prepass = -1;
 		GLint scene_occlusion_enabled = -1;
@@ -706,10 +707,18 @@ class GL4Renderer : public IRenderer
 	ShaderProgram blitshader;
 	struct ImageReductionProgram {
 		ShaderProgram shader;
-		GLint gamma=-1, destination_origin=-1, source_origin=-1, source_size=-1;
+		GLint gamma=-1, destination_origin=-1, source_origin=-1, source_size=-1, dither=-1;
 	};
 	std::array<ImageReductionProgram,4> image_reduction_programs;
 	const ImageReductionProgram& BindImageReduction(float gamma,bool display_output=false);
+	// The world's picture is kept as it was lit, past white, until it is whole;
+	// then one pass brings every sample of it into range (gl_scene_shown.cpp).
+	std::array<std::array<ShaderProgram,4>,2> scene_shown_programs;   // cut off at white or closing in on it, by samples
+	bool scene_picture_open = false;           // whether this frame's lights were left unrounded
+	static bool ScenePictureDeep();
+	static std::string SceneShownDefinitions();
+	void ShowScenePicture();
+	float DisplayDither() const { return ScenePictureDeep() ? 1.f/255.f : 0.f; }
 	ShaderProgram fontshader;
 	ShaderProgram motionvectordebugshader;
 	ShaderProgram motionblurshader;
@@ -736,7 +745,7 @@ class GL4Renderer : public IRenderer
 	bool have_previous_view_projection = false;
 	//Temp shader to test the shader systems.
 	ShaderProgram testshader;
-	GLint blitshader_gamma = -1;
+	GLint blitshader_gamma = -1, blitshader_dither = -1;
 	GLint blitshader_uv_origin = -1;
 	GLint blitshader_uv_scale = -1;
 	GLint fontshader_texture = -1;

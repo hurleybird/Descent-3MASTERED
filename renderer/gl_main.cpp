@@ -1905,6 +1905,7 @@ bool GL4Renderer::BeginPostPresentFrame()
 	UpdatePresentRect();
 
 	GL4PerfGpuSplitMark(GL4_GPU_SPLIT_BEFORE_POST);
+	ShowScenePicture();
 
 	Framebuffer* present_framebuffer = &framebuffers[framebuffer_current_draw];
 	int supersampling_factor = SupersamplingFactor();
@@ -1943,6 +1944,7 @@ bool GL4Renderer::BeginPostPresentFrame()
 				(step.destination_scale == 1 ? resolved_framebuffer : downscale_framebuffer);
 			if (!display_output) destination.Update(framebuffer_logical_width*step.destination_scale,framebuffer_logical_height*step.destination_scale,0);
 			const auto& reduction=BindImageReduction(display_gamma,display_output);
+			if (reduction.dither >= 0) glUniform1f(reduction.dither,DisplayDither());
 			source->DownsampleTo(destination.Handle(),0,0,destination.Width(),destination.Height(),
 				reduction.gamma,display_gamma,reduction.destination_origin,
 				reduction.source_origin,reduction.source_size,
@@ -2142,7 +2144,8 @@ bool GL4Renderer::ResolveCockpitLayerToPostComposite()
 		return false;
 	}
 
-	// This layer is already display-ready color/coverage, not HDR lighting.
+	// This layer is display-ready color/coverage, but for what glows on it.
+	ShowScenePicture();
 	post_composite_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,GL_RGBA8);
 	if (post_composite_framebuffer.Handle() == 0)
 		return false;
@@ -2325,6 +2328,7 @@ void GL4Renderer::CompositeWorldDisplay(Framebuffer* world_source,Framebuffer* c
 		{
 			bloom.compositeshader.Use();
 			glUniform1f(bloom.composite_gamma, display_gamma);
+			glUniform1f(bloom.composite_dither, DisplayDither());
 			glUniform1f(bloom.composite_intensity, OpenGL_preferred_state.bloom_intensity);
 			glUniform1i(bloom.composite_use_alpha_mask, 0);
 			glUniform1i(bloom.composite_use_protection_mask,
@@ -2357,12 +2361,12 @@ void GL4Renderer::CompositeWorldDisplay(Framebuffer* world_source,Framebuffer* c
 	if (!composited_bloom)
 	{
 		blitshader.Use();
-		glUniform1f(blitshader_gamma,display_gamma);
+		glUniform1f(blitshader_gamma,display_gamma); glUniform1f(blitshader_dither,DisplayDither());
 		glUniform2f(blitshader_uv_origin,color_x,color_y);
 		glUniform2f(blitshader_uv_scale,color_w,color_h);
 		color_source->BlitTo(post_present_framebuffer.Handle(),0,0,
 			post_present_framebuffer.Width(),post_present_framebuffer.Height(),false);
-		glUniform2f(blitshader_uv_origin,0,0); glUniform2f(blitshader_uv_scale,1,1);
+		glUniform2f(blitshader_uv_origin,0,0); glUniform2f(blitshader_uv_scale,1,1); glUniform1f(blitshader_dither,0);
 	}
 
 	ShaderProgram::ClearBinding();
@@ -2576,6 +2580,7 @@ void GL4Renderer::RenderForeground(const d3scene::Presentation& frame,
 			// input. MSAA resolves on read; only SSAA requires image reduction.
 			if (SupersamplingFactor() < 2 && !copy_foreground) {
 				const int bottom = framebuffer_logical_height-OpenGL_state.screen_height-framebuffer_logical_offset_y;
+				ShowScenePicture();
 				BlendLayerOverPostPresent(storage,framebuffer_logical_offset_x,bottom,
 					OpenGL_state.screen_width,OpenGL_state.screen_height);
 			} else {
@@ -3769,13 +3774,13 @@ void GL4Renderer::UpdateFramebuffer(void)
 
 	for (int i = 0; i < NUM_GL4_FBOS; i++)
 	{
-		// AO is applied inside material lighting before the game's legacy-range
-		// color write. No deferred subtraction requires an HDR world attachment.
+		// Light is kept past white here, and things that glow add up past it,
+		// until ShowScenePicture brings the whole picture into range.
 		// Supersampled soft-volume repair can reject non-edge pixels in fixed
 		// function stencil before shading. Native-resolution targets need none.
 		const bool repair_stencil = supersampling_factor >= 2 &&
 			!(FindArg("-capture-frame") && FindArg("-scene-particle-shader-repair-reference"));
-		framebuffers[i].Update(target_width,target_height,target_samples,GL_RGBA8,repair_stencil);
+		framebuffers[i].Update(target_width,target_height,target_samples,ScenePictureDeep() ? GL_RGBA16F : GL_RGBA8,repair_stencil,ScenePictureDeep());
 		if (motion_vectors_enabled)
 		{
 			glBindFramebuffer(GL_FRAMEBUFFER,framebuffers[i].Handle());
