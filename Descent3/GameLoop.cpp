@@ -413,6 +413,14 @@ bool AutomatedCaptureForcesForwardInput()
 		Automated_capture.force_forward && Automated_capture.gameplay_frame <= Automated_capture.forward_until_frame;
 }
 
+// Capture-only (-capture-afterburner <frames>): the afterburner is held for so many frames and let go for as many, over and over.
+bool AutomatedCaptureForcesAfterburner()
+{
+	static const int argument = FindArg("-capture-afterburner");
+	static const int turn = argument ? (std::max)(1, atoi(GetArg(argument + 1))) : 0;
+	return turn && Automated_capture.gameplay_frame_active && Automated_capture.gameplay_frame / turn % 2 == 0;
+}
+
 bool AutomatedCaptureForcesTricordInput()
 {
 	return Automated_capture.gameplay_frame_active &&
@@ -1035,13 +1043,23 @@ static void EndAutomatedCaptureFrame()
 		!Automated_capture.exit_pending)
 	{
 		++Automated_capture.gameplay_frame;
-		// The window as the options page changes it: another size, then the whole screen, then as it was.
+		// The lighting chosen again and again, one digit (0 to 2, as on the detail page) every fourth frame from the thirtieth on.
+		if (const int choices_arg = FindArg("-capture-lighting-choices")) {
+			const char* choices = GetArg(choices_arg + 1);
+			const int since = Automated_capture.gameplay_frame-30;
+			if (choices && since >= 0 && since % 4 == 0 && since/4 < (int)strlen(choices)) {
+				Render_preferred_state.dynamic_shadows = choices[since/4] != '0';
+				Render_preferred_state.lamp_lighting = choices[since/4] == '2';
+				rend_SetPreferredState(&Render_preferred_state);
+			}
+		}
+		// The window as the options page changes it: another size, then the whole screen (unless only windows are asked for), then as it was.
 		if (const int change_arg = FindArg("-capture-window-change")) {
 			static const int width = Game_window_res_width, height = Game_window_res_height; static const bool whole = Game_fullscreen;
 			const char* value = GetArg(change_arg + 1);
 			const int step = Automated_capture.gameplay_frame-(value ? atoi(value) : 0);
 			if (step == 0 || step == 25 || step == 50) {
-				Game_fullscreen = step == 25 || (step == 50 && whole);
+				Game_fullscreen = (step == 25 && !FindArg("-capture-window-only")) || (step == 50 && whole);
 				Game_window_res_width = step ? width : 1000; Game_window_res_height = step ? height : 620;
 				ForceFullGameWindowOnNextGameMode();
 				SetScreenMode(GetScreenMode(), true);

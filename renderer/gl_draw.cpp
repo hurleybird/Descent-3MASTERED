@@ -22,12 +22,14 @@
 #include "config.h"
 #include "HardwareInternal.h"
 #include "gametexture.h"
+#include "args.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -588,64 +590,10 @@ void GL4Renderer::DrawMotionVectorDebugPreview(int supersampling_factor)
 	const float uv_origin_y = (float)(framebuffer_logical_bottom_offset * supersampling_factor) / source_height;
 	const float uv_scale_x = (float)(OpenGL_state.screen_width * supersampling_factor) / source_width;
 	const float uv_scale_y = (float)(OpenGL_state.screen_height * supersampling_factor) / source_height;
-	const int center_x = std::max(0, std::min((int)surface_records.ReadWidth() - 1,
-		(int)((uv_origin_x + uv_scale_x * 0.5f) * source_width)));
-	const int center_y = std::max(0, std::min((int)surface_records.ReadHeight() - 1,
-		(int)((uv_origin_y + uv_scale_y * 0.5f) * source_height)));
-
 	GLint old_read = 0;
 	glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read);
 	GLint old_read_buffer = GL_COLOR_ATTACHMENT0;
 	glGetIntegerv(GL_READ_BUFFER, &old_read_buffer);
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, surface_records.resolve_framebuffer);
-	glReadBuffer(GL_COLOR_ATTACHMENT0);
-	float center_velocity[2] = {};
-	glReadPixels(center_x, center_y, 1, 1, GL_RG, GL_FLOAT, center_velocity);
-	float max_velocity[2] = {};
-	float max_mag_squared = 0.0f;
-	int max_x = center_x;
-	int max_y = center_y;
-	const int sample_columns = 9;
-	const int sample_rows = 7;
-	for (int row = 0; row < sample_rows; row++)
-	{
-		for (int column = 0; column < sample_columns; column++)
-		{
-			const float u = ((float)column + 0.5f) / (float)sample_columns;
-			const float v = ((float)row + 0.5f) / (float)sample_rows;
-			const int sample_x = std::max(0, std::min((int)surface_records.ReadWidth() - 1,
-				(int)((uv_origin_x + uv_scale_x * u) * source_width)));
-			const int sample_y = std::max(0, std::min((int)surface_records.ReadHeight() - 1,
-				(int)((uv_origin_y + uv_scale_y * v) * source_height)));
-			float velocity[2] = {};
-			glReadPixels(sample_x, sample_y, 1, 1, GL_RG, GL_FLOAT, velocity);
-			const float mag_squared = velocity[0] * velocity[0] + velocity[1] * velocity[1];
-			if (mag_squared > max_mag_squared)
-			{
-				max_mag_squared = mag_squared;
-				max_velocity[0] = velocity[0];
-				max_velocity[1] = velocity[1];
-				max_x = sample_x;
-				max_y = sample_y;
-			}
-		}
-	}
-	glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read);
-	glReadBuffer(old_read_buffer);
-	debug_sample.valid = true;
-	debug_sample.x = center_x;
-	debug_sample.y = center_y;
-	debug_sample.width = (int)surface_records.ReadWidth();
-	debug_sample.height = (int)surface_records.ReadHeight();
-	debug_sample.vx = center_velocity[0];
-	debug_sample.vy = center_velocity[1];
-	debug_sample.max_x = max_x;
-	debug_sample.max_y = max_y;
-	debug_sample.max_vx = max_velocity[0];
-	debug_sample.max_vy = max_velocity[1];
-	debug_sample.max_mag = max_mag_squared;
-
-	rend_SetMotionVectorDebugSample(&debug_sample);
 
 	motionvectordebugshader.Use();
 	if (motionvectordebug_velocity_source != -1)
@@ -719,6 +667,75 @@ void GL4Renderer::DrawMotionVectorDebugPreview(int supersampling_factor)
 	glDepthMask(GL_FALSE);
 	rend_RecordDrawCall(RENDERER_DRAW_CALL_POSTPROCESS);
 	glDrawArrays(GL_TRIANGLES, 0, 3);
+
+	// The vectors themselves: how far each pixel moved, as a part of the picture, the object it belongs to and its depth.
+	const auto read_values = [&](int width, int height) {
+		ColorFramebuffer target;
+		target.Update(width, height, GL_RGBA32F, GL_RGBA, GL_FLOAT);
+		rend_ClearBoundTextures();
+		GL_BindFramebufferTexture(velocity_texture, 0, GL_NEAREST);
+		GL_BindFramebufferTexture(depth_texture, 1, GL_NEAREST);
+		GL_BindFramebufferTexture(object_id_texture, 2, GL_NEAREST);
+		motionvectordebugshader.Use();
+		glUniform1i(motionvectordebugshader.FindUniform("as_values"), 1);
+		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.Handle());
+		glViewport(0, 0, width, height);
+		glDisable(GL_BLEND);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		std::vector<float> values(size_t(width) * height * 4);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, target.Handle());
+		glReadBuffer(GL_COLOR_ATTACHMENT0);
+		glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, values.data());
+		glUniform1i(motionvectordebugshader.FindUniform("as_values"), 0);
+		target.Destroy();
+		return values;
+	};
+	// What the HUD tells: the middle of the picture and the fastest of a few places spread over it, as the blur takes them.
+	// The records alone hold only what moves by itself; how the level moves past is worked out from its depth.
+	const int sample_columns = 9;
+	const int sample_rows = 7;
+	const auto samples = read_values(sample_columns, sample_rows);
+	const auto place = [&](int column, int row, int& x, int& y) {
+		x = (int)((uv_origin_x + uv_scale_x * (column + 0.5f) / sample_columns) * source_width);
+		y = (int)((uv_origin_y + uv_scale_y * (row + 0.5f) / sample_rows) * source_height);
+	};
+	const float* const center = &samples[size_t(sample_rows / 2 * sample_columns + sample_columns / 2) * 4];
+	debug_sample.valid = true;
+	debug_sample.width = (int)surface_records.ReadWidth();
+	debug_sample.height = (int)surface_records.ReadHeight();
+	debug_sample.vx = debug_sample.max_vx = center[0];
+	debug_sample.vy = debug_sample.max_vy = center[1];
+	debug_sample.max_mag = center[0] * center[0] + center[1] * center[1];
+	place(sample_columns / 2, sample_rows / 2, debug_sample.x, debug_sample.y);
+	debug_sample.max_x = debug_sample.x;
+	debug_sample.max_y = debug_sample.y;
+	for (int row = 0; row < sample_rows; row++)
+		for (int column = 0; column < sample_columns; column++)
+		{
+			const float* const at = &samples[size_t(row * sample_columns + column) * 4];
+			const float magnitude = at[0] * at[0] + at[1] * at[1];
+			if (magnitude <= debug_sample.max_mag)
+				continue;
+			debug_sample.max_mag = magnitude;
+			debug_sample.max_vx = at[0];
+			debug_sample.max_vy = at[1];
+			place(column, row, debug_sample.max_x, debug_sample.max_y);
+		}
+	rend_SetMotionVectorDebugSample(&debug_sample);
+
+	// All of them, for a test.
+	const int values_argument = FindArg("-motion-vector-output");
+	if (values_argument && values_argument + 1 < MAX_ARGS && AutomatedCapturePending())
+	{
+		const auto values = read_values(OpenGL_state.screen_width, OpenGL_state.screen_height);
+		if (FILE* file = std::fopen(GameArgs[values_argument + 1], "wb"))
+		{
+			const float head[4] = { float(OpenGL_state.screen_width), float(OpenGL_state.screen_height), scene_motion.delta_time, scene_motion.camera.previous_valid ? 1.0f : 0.0f };
+			std::fwrite(head, sizeof(head), 1, file);
+			std::fwrite(values.data(), sizeof(float), values.size(), file);
+			std::fclose(file);
+		}
+	}
 
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, old_draw);
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, old_read);

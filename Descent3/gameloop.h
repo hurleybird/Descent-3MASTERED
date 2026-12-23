@@ -68,6 +68,7 @@ bool RendererShouldCountMsaaTransitionFrame();
 // is based on the command-line request, so it is valid before gameplay starts.
 bool AutomatedCaptureSuppressesInput();
 bool AutomatedCaptureForcesForwardInput();
+bool AutomatedCaptureForcesAfterburner();
 bool AutomatedCaptureForcesTricordInput();
 bool AutomatedCaptureForcesUpInput();
 bool AutomatedCaptureForcesHeadingInput();

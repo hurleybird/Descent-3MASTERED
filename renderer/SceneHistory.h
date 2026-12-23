@@ -13,7 +13,7 @@ inline bool retainViewImageStorage(uint64_t cached,const FrameData& frame) {
 }
 inline bool sameSurfaceSelection(const View& a,const View& b) {
     return a.motion_composition == b.motion_composition && a.reflections == b.reflections && a.excluded_surfaces == b.excluded_surfaces &&
-        a.excluded_objects == b.excluded_objects && a.image_inputs == b.image_inputs;
+        a.excluded_objects == b.excluded_objects;
 }
 inline bool sameClipVolume(const View& a,const View& b) {
     return a.fog_path_origin == b.fog_path_origin && a.has_clip_plane == b.has_clip_plane && (!a.has_clip_plane ||
@@ -28,6 +28,18 @@ struct ViewHistorySample {
     ViewDeformation previous_deformation;
     bool previous_valid = false;
 };
+// Whether where a point was seen before can still be told from where it is seen now. A view that widens or narrows a little from
+// one picture to the next, as with the afterburner and with zoom, is the same camera in motion: each picture is asked with its own
+// projection. Only a leap from one width to another is a cut.
+inline bool continuousProjection(const ViewHistorySample& a,const ViewHistorySample& b) {
+    if (a.view.projection != b.view.projection) return false;
+    auto prior = a.current.projection; const auto& now = b.current.projection;
+    if (b.view.projection == ViewProjection::Perspective) for (const int scale : {0,5}) {
+        if (!(prior[scale]*now[scale] > 0) || prior[scale] > now[scale]*1.25f || now[scale] > prior[scale]*1.25f) return false;
+        prior[scale] = now[scale];
+    }
+    return prior == now;
+}
 // Image-space consumers receive a complete camera pair and its time/movement
 // inputs. They may not reconstruct these from the most recent canvas draw.
 struct ImageMotion {
@@ -94,7 +106,7 @@ class ViewHistory {
             sameClipVolume(a.view,b.view) &&
             sameSurfaceSelection(a.view,b.view) &&
             sameRect(a.view.viewport,b.view.viewport) && sameRect(a.view.projection_anchor,b.view.projection_anchor) &&
-            a.current.projection == b.current.projection;
+            continuousProjection(a,b);
     }
 public:
     void clear() { completed_.clear(); }

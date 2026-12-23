@@ -1807,6 +1807,13 @@ int runSceneViewTests() {
         check(!histories.prepare(tick,changed,d3scene::prepareCamera(changed)).previous_valid,
             "Discontinuous camera identity or projection reused temporal history");
     }
+    // The afterburner widens the view a little with every picture, and a mirror may come into it: the camera is the same one.
+    for (const float width : {1.01f,1.f/1.01f}) {
+        auto widened = main_view; widened.zoom *= width; widened.image_inputs = {{7,17}};
+        const auto sample = histories.prepare(tick,widened,d3scene::prepareCamera(widened));
+        check(sample.previous_valid && sample.previous.projection != sample.current.projection &&
+            sample.previous.view_projection == second.current.view_projection,"A view that widened a little lost its predecessor");
+    }
     check(histories.prepare(tick,main_view,d3scene::prepareCamera(main_view)).previous_valid,
         "Uncommitted alternative views damaged main-view history");
     // Independent publication holes preserve the explicit world predecessor.

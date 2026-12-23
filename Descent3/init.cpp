@@ -1295,6 +1295,8 @@ void LoadGameSettings()
 	else if (FindArg("-motion-blur-combo") || FindArg("-render-advanced"))
 		motion_blur_mode = MOTION_BLUR_UI_COMBO;
 	ConfigApplyMotionBlurPreset(motion_blur_mode);
+	if (FindArg("-motion-vector-debug"))
+		Render_preferred_state.motion_vector_debug_preview = true;
 
 	if (FindArg("-render-advanced"))
 	{
