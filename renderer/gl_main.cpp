@@ -1875,15 +1875,13 @@ double GL4Renderer::GetSyncLimit()
 	double rate = GL4ExactRefreshRate(monitor);
 	if (rate < 20.0)
 		rate = GetDisplayRefreshRate();
-	// A screen that waits for the picture can be left half a millisecond to spare with each, 113 of 120
-	// a second, and little that comes unevenly queues: reckoned from flights measured at 120, two or
-	// three pictures in ten wait then, and half a millisecond at the mean; at 116 it is four, and three
-	// times as long. It waits only for a picture that fills it. Any other screen shows a picture twice
-	// for each that is missing, so there it is only one in 2000.
+	// A screen that waits for the picture needs time to spare for it, more the faster it is: the rule
+	// others go by, 116 of 120 and 138 of 144. It waits only for a picture that fills it. Any other
+	// screen shows a picture twice for each that is missing, so there it is only one in 2000.
 	renderer_vrr_info vrr = {};
 	GetVrrInfo(&vrr);
 	const bool follows = vrr.eligible && vrr.fullscreen;
-	sync_limit = rate >= 20.0 ? follows ? 1.0 / (1.0 / rate + 0.0005) : rate * 0.9995 : 0.0;
+	sync_limit = rate >= 20.0 ? follows ? rate - rate * rate / 3600.0 : rate * 0.9995 : 0.0;
 	AutomatedCaptureLog("sync limit %.3f of %.3f, screen follows=%d (%d-%d), asked in %.1f ms", sync_limit, rate,
 		follows ? 1 : 0, vrr.min_refresh_hz, vrr.max_refresh_hz, (PerfMarkersNow() - began) * 1000.0);
 	return sync_limit;
