@@ -350,12 +350,17 @@ static void InitRendererFramePacing()
 		queue_depth, telemetry_requested ? "enabled" : "disabled"));
 }
 
+#ifdef WIN32
+extern unsigned Win32_message_wait_ms;
+extern void Win32_SetPriority(bool raised);
+#endif
+
 static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interval_ms,
 	double pacing_wait_ms, double simulation_ms, double render_ms, double present_ms,
 	double tail_ms, double cap_wait_ms, double total_ms, float frame_time_ms,
 	double work_ms, double effective_interval_ms,
 	double previous_defer_ms, const renderer_frame_pacing_info& pacing_info,
-	const tRendererStats& renderer_stats, long long render_thread_cycles)
+	const tRendererStats& renderer_stats, long long render_thread_cycles, double controls_to_present_ms, double held_ms, int late_kind)
 {
 	const char* path = GetEngineEnvironmentValue(ENGINE_ENV_FRAME_PERF_LOG,
 		ENGINE_LEGACY_ENV_FRAME_PERF_LOG);
@@ -367,10 +372,10 @@ static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interva
 		return;
 	if (!wrote_header)
 	{
-		fputs("gameplay_frame\tframe_start_interval_ms\tpacing_wait_ms\tsimulation_ms\trender_ms\tpresent_ms\ttail_ms\tcap_wait_ms\ttotal_ms\tframetime_ms\twork_ms\teffective_interval_ms\tdefer_ms\tpresent_interval_ms\tswap_call_ms\tqueue_depth\tqueued_frames\tgpu_frame_ms\tgpu_frame_serial\tpolygons\tvertices\ttexture_uploads\trender_thread_cycles\n", file);
+		fputs("gameplay_frame\tframe_start_interval_ms\tpacing_wait_ms\tsimulation_ms\trender_ms\tpresent_ms\ttail_ms\tcap_wait_ms\ttotal_ms\tframetime_ms\twork_ms\teffective_interval_ms\tdefer_ms\tpresent_interval_ms\tswap_call_ms\tqueue_depth\tqueued_frames\tgpu_frame_ms\tgpu_frame_serial\tpolygons\tvertices\ttexture_uploads\trender_thread_cycles\tcontrols_to_present_ms\tcontrols_to_done_ms\tdone_interval_ms\tdone_serial\tpresent_serial\tmessage_wait_ms\theld_ms\tlate_kind\n", file);
 		wrote_header = true;
 	}
-	fprintf(file, "%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%.3f\t%llu\t%d\t%d\t%d\t%lld\n",
+	fprintf(file, "%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%.3f\t%llu\t%d\t%d\t%d\t%lld\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%u\t%.3f\t%d\n",
 		gameplay_frame, frame_start_interval_ms, pacing_wait_ms, simulation_ms,
 		render_ms, present_ms, tail_ms, cap_wait_ms, total_ms, frame_time_ms,
 		work_ms, effective_interval_ms, previous_defer_ms,
@@ -379,7 +384,16 @@ static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interva
 		pacing_info.latest_gpu_frame_ms,
 		(unsigned long long)pacing_info.latest_gpu_frame_serial,
 		renderer_stats.poly_count, renderer_stats.vert_count,
-		renderer_stats.texture_uploads, render_thread_cycles);
+		renderer_stats.texture_uploads, render_thread_cycles, controls_to_present_ms,
+		pacing_info.latest_controls_to_done_ms, pacing_info.latest_done_interval_ms,
+		(unsigned long long)pacing_info.latest_done_serial,
+		(unsigned long long)pacing_info.latest_present_serial,
+#ifdef WIN32
+		Win32_message_wait_ms,
+#else
+		0u,
+#endif
+		held_ms, late_kind);
 	fclose(file);
 }
 
@@ -3930,6 +3944,78 @@ void GameProcessMusic()
 //float last_timer=0.0;
 int timer_paused = 0;
 
+// The wait for the card and for the frame limit comes before the controls are read and not after
+// the picture is drawn, so that what is shown is as young as it can be. How long there is to wait
+// is learned from the frames before: whatever they had to spare, less a little.
+class LateControls
+{
+public:
+	// The frame just shown was held back so long, and had so much to spare all the same.
+	void FrameShown(double spare_ms)
+	{
+		spare_[at_] = held_ms_ + (spare_ms > 0.0 ? spare_ms : 0.0);
+		at_ = (at_ + 1) % Remembered;
+		if (count_ < Remembered)
+			++count_;
+		held_ms_ = 0.0;
+	}
+	void Forget() { count_ = 0; held_ms_ = 0.0; }
+	void Hold()
+	{
+		held_ms_ = 0.0;
+		if (count_ < Remembered)
+			return;
+		// The least of the last three follows what the game does now; the fourth least of the last
+		// 32 keeps out of the way of what comes back every few frames.
+		double least = spare_[(at_ + Remembered - 1) % Remembered];
+		for (int back = 2; back <= 3; ++back)
+			least = (std::min)(least, spare_[(at_ + Remembered - back) % Remembered]);
+		double sorted[Remembered];
+		std::copy(spare_, spare_ + Remembered, sorted);
+		std::nth_element(sorted, sorted + 3, sorted + Remembered);
+		const double hold = (std::min)((std::min)(least - Margin_ms(), sorted[3] - 0.3), Longest_ms);
+		if (hold <= 0.0)
+			return;
+		timer_Wait(hold * 0.001);
+		held_ms_ = hold;
+	}
+	double held_ms() const { return held_ms_; }
+
+private:
+	static double Margin_ms()
+	{
+		static const double margin = [] {
+			const int argument = FindArg("-late-controls-margin");
+			return argument ? atof(GetArg(argument + 1)) : 0.7;
+		}();
+		return margin;
+	}
+	static constexpr int Remembered = 32;
+	static constexpr double Longest_ms = 50.0;
+	double spare_[Remembered] = {};
+	int count_ = 0, at_ = 0;
+	double held_ms_ = 0.0;
+};
+static LateControls Late_controls;
+
+// 0: the controls are read as soon as the last picture is shown. 1: as late as the frames before
+// say they can be. "-late-controls-rounds 0123" takes them in turns of 40 frames, to be measured
+// against each other under the same load; 2 and 3 are 0 and 1 with the game before other programs.
+static int LateControlsKind()
+{
+	static const char* const rounds = [] {
+		const int argument = FindArg("-late-controls-rounds");
+		return argument ? GetArg(argument + 1) : nullptr;
+	}();
+	static const int kind = FindArg("-no-late-controls") ? 0 : 1;
+	if (rounds && rounds[0])
+		return rounds[(FrameCount / 40) % (int)strlen(rounds)] - '0';
+	return kind;
+}
+
+// When (PerfMarkersNow) Windows was last asked for what the mouse and keyboard had done.
+static double Controls_gathered_time = 0.0;
+
 static void PerfMarkersRecordFramePacingState(const char* phase)
 {
 	if (!Perf_markers_enabled)
@@ -4238,12 +4324,17 @@ void GameFrame(void)
 	const double automated_perf_frame_begin = automated_perf_active ? timer_GetTime64() : 0.0;
 	static double automated_perf_previous_frame_begin = 0.0;
 	static double automated_perf_previous_defer_ms = 0.0;
+	static double automated_perf_previous_held_ms = 0.0;
+	const double automated_perf_held_ms = automated_perf_previous_held_ms;
+	static int automated_perf_previous_late_kind = 0;
+	const int automated_perf_late_kind = automated_perf_previous_late_kind;
 	const double automated_perf_frame_start_interval_ms = automated_perf_active &&
 		automated_perf_previous_frame_begin > 0.0 ?
 		(automated_perf_frame_begin - automated_perf_previous_frame_begin) * 1000.0 : 0.0;
 	if (automated_perf_active)
 		automated_perf_previous_frame_begin = automated_perf_frame_begin;
 	double automated_perf_pacing_wait_ms = 0.0;
+	double automated_perf_controls_to_present_ms = 0.0;
 	const double automated_perf_simulation_begin = automated_perf_frame_begin;
 	double automated_perf_render_begin = automated_perf_simulation_begin;
 	double automated_perf_render_end = automated_perf_simulation_begin;
@@ -4670,13 +4761,19 @@ void GameFrame(void)
 			{
 				PERF_MARKER_SCOPE("Renderer.Flip");
 				PerfMarkersRecordFramePacingState("BeforeFlip");
+				rend_NoteControlsRead(Controls_gathered_time);
 				if (post_present_frame_ready)
 					rend_EndPostPresentFrame();
 				else
 					rend_Flip();
 			}
 			if (automated_perf_active)
+			{
 				automated_perf_present_end = timer_GetTime64();
+				rend_GetFramePacingInfo(&frame_pacing_info);
+				automated_perf_controls_to_present_ms = Controls_gathered_time > 0.0 ?
+					(PerfMarkersNow() - Controls_gathered_time) * 1000.0 - frame_pacing_info.latest_swap_call_ms : 0.0;
+			}
 		}
 		if (automated_perf_active)
 			automated_perf_cap_end = timer_GetTime64();
@@ -4694,6 +4791,10 @@ void GameFrame(void)
 			Frametime = (float)(
 				frame_pacing_info.latest_present_interval_ms / 1000.0);
 		}
+		if (post_present_frame_ready)
+			Late_controls.FrameShown(automated_perf_pacing_wait_ms + frame_pacing_info.latest_limit_wait_ms);
+		else
+			Late_controls.Forget();
 		if (Automated_capture.gameplay_frame_active && !Automated_capture.realtime)
 			Frametime = Automated_capture.fixed_delta;
 
@@ -4714,6 +4815,7 @@ void GameFrame(void)
 	{
 		// Paused frames can still present UI or forced captures. Keep those
 		// submissions bounded even though they do not advance game time.
+		Late_controls.Forget();
 		rend_WaitForFramePacing();
 		PerfMarkersEndFrame();
 	}
@@ -4790,15 +4892,28 @@ void GameFrame(void)
 			(automated_perf_cap_end - automated_perf_frame_begin) * 1000.0,
 			Frametime * 1000.0f, frame_pacing_work_ms,
 			frame_pacing_effective_interval_ms, automated_perf_previous_defer_ms,
-			frame_pacing_info, renderer_stats, automated_perf_render_cycles);
+			frame_pacing_info, renderer_stats, automated_perf_render_cycles,
+			automated_perf_controls_to_present_ms, automated_perf_held_ms, automated_perf_late_kind);
 	}
 
 	EndAutomatedCaptureFrame();
 
 	if (!is_game_idle)
 	{
+		automated_perf_previous_held_ms = 0.0;
+		const int late_controls_round = LateControlsKind();
+		const int late_controls_kind = late_controls_round % 2;
+#ifdef WIN32
+		if (FindArg("-late-controls-rounds"))
+			Win32_SetPriority(late_controls_round >= 2);
+#endif
+		if (late_controls_kind == 1)
+			Late_controls.Hold();
+		automated_perf_previous_late_kind = late_controls_round;
+		automated_perf_previous_held_ms = Late_controls.held_ms();
 		const double defer_start = automated_perf_active ? timer_GetTime64() : 0.0;
 		Descent->defer();
+		Controls_gathered_time = PerfMarkersNow();
 		if (automated_perf_active)
 			automated_perf_previous_defer_ms =
 				(timer_GetTime64() - defer_start) * 1000.0;

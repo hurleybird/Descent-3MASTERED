@@ -684,8 +684,21 @@ class GL4Renderer : public IRenderer
 	double frame_pacing_latest_present_interval_ms = 0.0;
 	double frame_pacing_latest_swap_call_ms = 0.0;
 	double frame_pacing_latest_queue_wait_ms = 0.0;
+	double frame_pacing_latest_limit_wait_ms = 0.0;
 	double frame_pacing_present_deadline = 0.0;
 	uint64_t frame_pacing_present_serial = 0;
+	// Telemetry: the card's own clock says when each picture was done.
+	struct PictureDone { GLuint query = 0; double controls = 0.0; uint64_t serial = 0; bool pending = false; };
+	PictureDone pictures_done[8];
+	double frame_controls_read = 0.0;
+	double frame_last_done = 0.0;
+	double frame_card_clock_offset = 0.0;
+	int frame_card_clock_age = 0;
+	double frame_latest_controls_to_done_ms = 0.0;
+	double frame_latest_done_interval_ms = 0.0;
+	uint64_t frame_latest_done_serial = 0;
+	void MarkPictureDone();
+	void CollectPicturesDone();
 	void SubmitFramePacingFence();
 	void DestroyFramePacingFences();
 	int framebuffer_current_draw = 0;
@@ -1315,6 +1328,7 @@ public:
 	void ConfigureFramePacing(int max_frames_in_flight, bool telemetry_enabled) override;
 	bool SchedulePresent(double interval_seconds) override;
 	double WaitForFramePacing() override;
+	void NoteControlsRead(double when) override;
 	void GetFramePacingInfo(renderer_frame_pacing_info* info) override;
 	void GetVrrInfo(renderer_vrr_info* info) override;
 	bool BeginPostPresentFrame() override;

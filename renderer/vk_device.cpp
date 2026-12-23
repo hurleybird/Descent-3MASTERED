@@ -257,6 +257,7 @@ bool CreateDevice(HWND window,std::string& why) {
     if (Has(extensions,VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME) && !FindArg("-vulkan-no-paging")) { names.push_back(VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME); chain(beyond); }
     if (Has(extensions,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { names.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); dev.features.memory_budget = true; }
     if (Has(extensions,VK_EXT_HDR_METADATA_EXTENSION_NAME)) { names.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME); dev.features.hdr_metadata = true; }
+    if (Has(extensions,VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) { names.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME); dev.features.clocks = true; }
     if (FindArg("-vulkan-shader-info") && Has(extensions,VK_AMD_SHADER_INFO_EXTENSION_NAME)) names.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     chain(want12); chain(want13); want.pNext = tail;
     dev.features.wide_lines = want.features.wideLines; dev.features.anisotropy = want.features.samplerAnisotropy; dev.features.sample_shading = true;

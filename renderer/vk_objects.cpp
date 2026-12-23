@@ -1085,6 +1085,16 @@ static void GLAD_API_PTR GetQueryObjectiv(GLuint name,GLenum what,GLint* value) 
 static void GLAD_API_PTR GetQueryObjectuiv(GLuint name,GLenum what,GLuint* value) { *value = GLuint(std::min<uint64_t>(AskQuery(name,what),0xffffffffull)); }
 static void GLAD_API_PTR GetQueryObjectui64v(GLuint name,GLenum what,GLuint64* value) { *value = AskQuery(name,what); }
 
+// Only the time is asked for as a long whole number: the card's clock, now.
+static void GLAD_API_PTR GetInteger64v(GLenum what,GLint64* value) {
+    *value = 0;
+    if (what != GL_TIMESTAMP || !dev.features.clocks) return;
+    VkCalibratedTimestampInfoKHR ask = {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR}; ask.timeDomain = VK_TIME_DOMAIN_DEVICE_KHR;
+    uint64_t now = 0,within = 0; if (vkGetCalibratedTimestampsEXT(dev.device,1,&ask,&now,&within) != VK_SUCCESS) return;
+    if (dev.timestamp_bits < 64) now &= (1ull<<dev.timestamp_bits)-1;
+    *value = GLint64(double(now)*dev.properties.limits.timestampPeriod);
+}
+
 static GLsync GLAD_API_PTR FenceSync(GLenum,GLbitfield) { return reinterpret_cast<GLsync>(new Sync{CurrentSerial()}); }
 static void GLAD_API_PTR DeleteSync(GLsync sync) { delete reinterpret_cast<Sync*>(sync); }
 static GLenum GLAD_API_PTR ClientWaitSync(GLsync handle,GLbitfield,GLuint64 timeout) {
@@ -1128,7 +1138,7 @@ extern const struct ObjectEntry { const char* name; GLADapiproc call; } object_e
     ENTRY(GenRenderbuffers),ENTRY(DeleteRenderbuffers),ENTRY(BindRenderbuffer),ENTRY(RenderbufferStorage),ENTRY(RenderbufferStorageMultisample),ENTRY(ReadPixels),
     ENTRY(GenVertexArrays),ENTRY(DeleteVertexArrays),ENTRY(BindVertexArray),ENTRY(EnableVertexAttribArray),ENTRY(DisableVertexAttribArray),ENTRY(VertexAttribPointer),ENTRY(VertexAttribIPointer),
     ENTRY(GenQueries),ENTRY(DeleteQueries),ENTRY(IsQuery),ENTRY(BeginQuery),ENTRY(EndQuery),ENTRY(QueryCounter),ENTRY(GetQueryObjectiv),ENTRY(GetQueryObjectuiv),ENTRY(GetQueryObjectui64v),
-    ENTRY(FenceSync),ENTRY(DeleteSync),ENTRY(ClientWaitSync),
+    ENTRY(GetInteger64v),ENTRY(FenceSync),ENTRY(DeleteSync),ENTRY(ClientWaitSync),
 };
 extern const size_t object_entry_count = sizeof(object_entries)/sizeof(object_entries[0]);
 

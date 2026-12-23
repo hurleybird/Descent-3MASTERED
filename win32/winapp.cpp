@@ -18,6 +18,7 @@
 #define OEAPP_INTERNAL_MODULE	
 
 
+#include "args.h"
 #include "application.h"
 //#include "AppConsole.h"
 #include "ddio.h"
@@ -400,9 +401,26 @@ void oeWin32Application::set_background_mode(bool enabled)
 
 //#include "ddio.h"
 
+// While the game is in front it goes before other programs, which would else take the processor from it
+// in the middle of a frame; when it is not, it is one of them. "-normal-priority" leaves it so always.
+void Win32_SetPriority(bool raised)
+{
+	static bool now = false;
+	if (raised == now)
+		return;
+	now = raised;
+	SetPriorityClass(GetCurrentProcess(), raised ? ABOVE_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS);
+}
+
+// The longest any message taken in the last defer had waited, in Windows' own (coarse) milliseconds.
+unsigned Win32_message_wait_ms = 0;
+// Whether the last message taken had been sent to us, and was not one Windows makes up for as long as it is asked (paint, timer).
+static bool Win32_message_was_sent = false;
+
 int oeWin32Application::defer_block()
 {
 	MSG msg;
+	Win32_message_was_sent = false;
 //	static int n_iterations = 0;
 //
 //	if ((n_iterations % 200)==0) {
@@ -415,6 +433,10 @@ int oeWin32Application::defer_block()
 		//	QUIT APP.
 			exit(0);
 		}
+		const DWORD waited = GetTickCount() - msg.time;
+		if (waited < 0x80000000u && waited > Win32_message_wait_ms)
+			Win32_message_wait_ms = waited;
+		Win32_message_was_sent = msg.message != WM_PAINT && msg.message != WM_TIMER;
 		TranslateMessage(&msg);
 		DispatchMessage(&msg);
 
@@ -462,10 +484,18 @@ unsigned oeWin32Application::defer()
 	w32_msewhl_delta = 0;
 
 	int num_defers = 0;
+	int num_sent = 0;
+	static const bool may_raise = !FindArg("-normal-priority");
+	if (!m_BackgroundMode && !(m_Flags & OEAPP_CONSOLE))
+		Win32_SetPriority(may_raise && m_AppActive);
+	Win32_message_wait_ms = 0;
 	do
 	{
 		result = defer_block();
-		++num_defers;
+		// A mouse that reports 1000 times a second sends more than six messages a frame. What had
+		// been sent is all taken, or it would pile up and the ship would turn later and later.
+		if (!Win32_message_was_sent || ++num_sent > 4096)
+			++num_defers;
 	}
 	while ((result == DEFER_PROCESS_ACTIVE || result == DEFER_PROCESS_INPUT_IDLE) &&
 		num_defers < 6);

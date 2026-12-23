@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include "ddio.h"
 
 #if defined(WIN32)
 namespace
@@ -1819,15 +1820,89 @@ double GL4Renderer::WaitForFramePacing()
 	return frame_pacing_latest_queue_wait_ms;
 }
 
+void GL4Renderer::NoteControlsRead(double when)
+{
+	frame_controls_read = when;
+}
+
+void GL4Renderer::MarkPictureDone()
+{
+	if (!frame_pacing_telemetry_enabled || !glQueryCounter || !glGetInteger64v || frame_controls_read <= 0.0)
+		return;
+	PictureDone& picture = pictures_done[frame_pacing_present_serial % 8];
+	if (picture.pending)
+		return;
+	if (!picture.query)
+		glGenQueries(1, &picture.query);
+	glQueryCounter(picture.query, GL_TIMESTAMP);
+	picture.controls = frame_controls_read;
+	picture.serial = frame_pacing_present_serial;
+	picture.pending = true;
+	frame_controls_read = 0.0;
+}
+
+void GL4Renderer::CollectPicturesDone()
+{
+	if (!frame_pacing_telemetry_enabled || !glGetInteger64v)
+		return;
+	for (;;)
+	{
+		PictureDone* oldest = nullptr;
+		for (PictureDone& picture : pictures_done)
+			if (picture.pending && (!oldest || picture.serial < oldest->serial))
+				oldest = &picture;
+		if (!oldest)
+			return;
+		GLint available = 0;
+		glGetQueryObjectiv(oldest->query, GL_QUERY_RESULT_AVAILABLE, &available);
+		if (!available)
+			return;
+		GLuint64 done_ns = 0;
+		glGetQueryObjectui64v(oldest->query, GL_QUERY_RESULT, &done_ns);
+		oldest->pending = false;
+		// The two clocks are read side by side; the quickest of three readings is the truest. OpenGL
+		// stops for milliseconds to be asked, and the clocks part by microseconds in a second.
+		if (frame_card_clock_age-- <= 0)
+		{
+			frame_card_clock_age = 400;
+			double quickest = 1.0e9;
+			for (int i = 0; i < 3; ++i)
+			{
+				GLint64 card_ns = 0;
+				const double before = PerfMarkersNow();
+				glGetInteger64v(GL_TIMESTAMP, &card_ns);
+				const double after = PerfMarkersNow();
+				if (!card_ns)
+					return;
+				if (after - before < quickest)
+				{
+					quickest = after - before;
+					frame_card_clock_offset = (before + after) * 0.5 - (double)card_ns * 1.0e-9;
+				}
+			}
+		}
+		const double done = (double)done_ns * 1.0e-9 + frame_card_clock_offset;
+		frame_latest_controls_to_done_ms = (done - oldest->controls) * 1000.0;
+		frame_latest_done_interval_ms = frame_last_done > 0.0 ? (done - frame_last_done) * 1000.0 : 0.0;
+		frame_last_done = done;
+		frame_latest_done_serial = oldest->serial;
+	}
+}
+
 void GL4Renderer::GetFramePacingInfo(renderer_frame_pacing_info* info)
 {
 	if (!info)
 		return;
+	CollectPicturesDone();
+	info->latest_controls_to_done_ms = frame_latest_controls_to_done_ms;
+	info->latest_done_interval_ms = frame_latest_done_interval_ms;
+	info->latest_done_serial = frame_latest_done_serial;
 	info->configured_queue_depth = frame_pacing_queue_depth;
 	info->queued_frames = frame_pacing_fence_count;
 	info->latest_present_interval_ms = frame_pacing_latest_present_interval_ms;
 	info->latest_swap_call_ms = frame_pacing_latest_swap_call_ms;
 	info->latest_queue_wait_ms = frame_pacing_latest_queue_wait_ms;
+	info->latest_limit_wait_ms = frame_pacing_latest_limit_wait_ms;
 	info->latest_present_serial = frame_pacing_present_serial;
 	info->latest_gpu_frame_ms = GL4_latest_gpu_frame_ms;
 	info->latest_gpu_frame_serial = GL4_latest_gpu_frame_serial;
@@ -2439,14 +2514,15 @@ void GL4Renderer::EndPostPresentFrame()
 
 	GL4PerfGpuSplitEndBeforeSwap();
 	GL4PerfGpuFrameEndBeforeSwap();
+	frame_pacing_latest_limit_wait_ms = 0.0;
 	if (frame_pacing_present_deadline > 0.0)
 	{
-		double remaining = frame_pacing_present_deadline - PerfMarkersNow();
-		if (remaining > 0.002)
+		const double remaining = frame_pacing_present_deadline - PerfMarkersNow();
+		if (remaining > 0.0)
 		{
-			std::this_thread::sleep_for(std::chrono::duration<double>(remaining - 0.002));
+			frame_pacing_latest_limit_wait_ms = remaining * 1000.0;
+			timer_Wait(remaining);
 		}
-		while (PerfMarkersNow() < frame_pacing_present_deadline) {}
 	}
 	frame_pacing_present_deadline = 0.0;
 	const double present_call_time = PerfMarkersNow();
@@ -2455,6 +2531,7 @@ void GL4Renderer::EndPostPresentFrame()
 			(present_call_time - frame_pacing_last_present_time) * 1000.0;
 	frame_pacing_last_present_time = present_call_time;
 	++frame_pacing_present_serial;
+	MarkPictureDone();
 	SubmitFramePacingFence();
 	const double swap_call_start = PerfMarkersNow();
 

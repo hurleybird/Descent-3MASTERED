@@ -72,6 +72,8 @@ void timer_Close();
 //	returns time in seconds
 float timer_GetTime();
 double timer_GetTime64();
+// Waits so many seconds, to within a few thousandths of a millisecond: asleep but for the very end.
+void timer_Wait(double seconds);
 // Diagnostic thread work counter, not elapsed time. False means unavailable.
 bool timer_GetThreadCycles(unsigned long long& cycles);
 

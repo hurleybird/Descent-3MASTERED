@@ -35,9 +35,15 @@ struct renderer_frame_pacing_info
 	double latest_present_interval_ms = 0.0;
 	double latest_swap_call_ms = 0.0;
 	double latest_queue_wait_ms = 0.0;
+	double latest_limit_wait_ms = 0.0;
 	uint64_t latest_present_serial = 0;
 	double latest_gpu_frame_ms = 0.0;
 	uint64_t latest_gpu_frame_serial = 0;
+	// Only with telemetry on: of the newest picture the card is known to have finished, how old
+	// the controls in it were then, and how long after the picture before it that was.
+	double latest_controls_to_done_ms = 0.0;
+	double latest_done_interval_ms = 0.0;
+	uint64_t latest_done_serial = 0;
 };
 
 struct renderer_vrr_info
@@ -675,6 +681,8 @@ void rend_Flip();
 void rend_ConfigureFramePacing(int max_frames_in_flight, bool telemetry_enabled);
 bool rend_SchedulePresent(double interval_seconds);
 double rend_WaitForFramePacing();
+// When (PerfMarkersNow) the controls that move the next picture were read. Only measures by it.
+void rend_NoteControlsRead(double when);
 void rend_GetFramePacingInfo(renderer_frame_pacing_info* info);
 void rend_GetVrrInfo(renderer_vrr_info* info);
 

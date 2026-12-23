@@ -892,6 +892,18 @@ double rend_WaitForFramePacing()
 	return renderer_inst->WaitForFramePacing();
 }
 
+void rend_NoteControlsRead(double when)
+{
+	if (!Renderer_initted)
+		return;
+	if (RenderThread_Deferring())
+	{
+		RenderThread_Defer([=] { renderer_real->NoteControlsRead(when); });
+		return;
+	}
+	renderer_inst->NoteControlsRead(when);
+}
+
 void rend_GetFramePacingInfo(renderer_frame_pacing_info* info)
 {
 	if (!info)

@@ -64,6 +64,33 @@ double timer_GetTime64()
 	return (static_cast<longlong>(std::chrono::duration_cast<std::chrono::microseconds>(time).count()) / 1000000.0);
 }
 
+void timer_Wait(double seconds)
+{
+	const auto until = std::chrono::steady_clock::now() +
+		std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(seconds));
+#ifdef WIN32
+	// Windows' fine timer is late by less than 0.75 ms 999 times in 1000 on a busy computer, Sleep by up to 1.6.
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+	static thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+	const double awake = timer ? 0.0008 : 0.002;
+	if (seconds > awake)
+	{
+		LARGE_INTEGER due;
+		due.QuadPart = -static_cast<LONGLONG>((seconds - awake) * 1.0e7);
+		if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0)
+			Sleep(static_cast<DWORD>((seconds > 0.002 ? seconds - 0.002 : 0.0) * 1000.0));
+	}
+	while (std::chrono::steady_clock::now() < until)
+		YieldProcessor();
+#else
+	if (seconds > 0.002)
+		std::this_thread::sleep_for(std::chrono::duration<double>(seconds - 0.002));
+	while (std::chrono::steady_clock::now() < until) {}
+#endif
+}
+
 bool timer_GetThreadCycles(unsigned long long& cycles)
 {
     cycles = 0;

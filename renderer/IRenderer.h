@@ -268,6 +268,7 @@ public:
 	virtual void ConfigureFramePacing(int max_frames_in_flight, bool telemetry_enabled) {}
 	virtual bool SchedulePresent(double interval_seconds) { return false; }
 	virtual double WaitForFramePacing() { return 0.0; }
+	virtual void NoteControlsRead(double when) {}
 	virtual void GetFramePacingInfo(renderer_frame_pacing_info* info)
 	{
 		if (info)

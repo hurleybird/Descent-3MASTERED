@@ -136,7 +136,7 @@ struct Features {
     uint32_t mark = 0;                            // of all that the device was made with
     bool pipeline_libraries = false;   // a pipeline can be put together at once from parts made ahead
     bool provoking_vertex = false,depth_clip_control = false,wide_lines = false,line_modes = false,anisotropy = false;
-    bool hdr_metadata = false,memory_budget = false,memory_priority = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
+    bool clocks = false,hdr_metadata = false,memory_budget = false,memory_priority = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
     bool subgroup_size = false,push_descriptor = false,texel_alignment = false,maintenance5 = false,feedback_layout = false;
     bool mapped_video_memory = false;             // the processor can write all of the card's memory
 };
