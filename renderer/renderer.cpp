@@ -892,6 +892,11 @@ double rend_WaitForFramePacing()
 	return renderer_inst->WaitForFramePacing();
 }
 
+double rend_GetSyncLimit()
+{
+	return Renderer_initted && !RenderThread_Deferring() ? renderer_inst->GetSyncLimit() : 0.0;
+}
+
 void rend_NoteControlsRead(double when)
 {
 	if (!Renderer_initted)

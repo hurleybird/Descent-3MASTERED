@@ -64,6 +64,25 @@ struct AdlDisplayInfo
 	int info_value;
 };
 
+struct AdlAdapterInfo
+{
+	int size;
+	int adapter_index;
+	char udid[256];
+	int bus_number;
+	int device_number;
+	int function_number;
+	int vendor_id;
+	char adapter_name[256];
+	char display_name[256];	// Windows' name for the screen, as MONITORINFOEX has it
+	int present;
+	int exist;
+	char driver_path[256];
+	char driver_path_ext[256];
+	char pnp_string[256];
+	int os_display_index;
+};
+
 struct AdlFreeSyncCap
 {
 	int caps;
@@ -80,8 +99,7 @@ using AdlMainCreate = int (*)(AdlMallocCallback, int, AdlContext*);
 using AdlMainDestroy = int (*)(AdlContext);
 using AdlAdapterCountGet = int (*)(AdlContext, int*);
 using AdlDisplayInfoGet = int (*)(AdlContext, int, int*, AdlDisplayInfo**, int);
-using AdlDisplayPositionGet = int (*)(AdlContext, int, int, int*, int*, int*,
-	int*, int*, int*, int*, int*, int*, int*);
+using AdlAdapterInfoGet = int (*)(AdlContext, AdlAdapterInfo*, int);
 using AdlFreeSyncStateGet = int (*)(AdlContext, int, int, int*, int*, int*, int*);
 using AdlFreeSyncCapGet = int (*)(AdlContext, int, int, AdlFreeSyncCap*);
 
@@ -101,20 +119,20 @@ public:
 			FreeLibrary(module_);
 	}
 
-	void Query(renderer_vrr_info* info, int target_x, int target_y)
+	// The screen by Windows' name for it; none for the first there is.
+	void Query(renderer_vrr_info* info, const char* target)
 	{
 		if (!info)
 			return;
 
 		const double now = PerfMarkersNow();
 		if (!queried_ || now >= next_query_time_ ||
-			target_x != target_x_ || target_y != target_y_)
+			strcmp(target, target_))
 		{
-			Refresh(target_x, target_y);
+			Refresh(target);
 			next_query_time_ = now + 2.0;
 			queried_ = true;
-			target_x_ = target_x;
-			target_y_ = target_y;
+			snprintf(target_, sizeof(target_), "%s", target);
 		}
 
 		info->api_available = api_available_;
@@ -146,8 +164,8 @@ private:
 			get("ADL2_Adapter_NumberOfAdapters_Get"));
 		display_info_ = reinterpret_cast<AdlDisplayInfoGet>(
 			get("ADL2_Display_DisplayInfo_Get"));
-		display_position_ = reinterpret_cast<AdlDisplayPositionGet>(
-			get("ADL2_Display_Position_Get"));
+		adapter_info_ = reinterpret_cast<AdlAdapterInfoGet>(
+			get("ADL2_Adapter_AdapterInfo_Get"));
 		freesync_state_ = reinterpret_cast<AdlFreeSyncStateGet>(
 			get("ADL2_Display_FreeSyncState_Get"));
 		freesync_cap_ = reinterpret_cast<AdlFreeSyncCapGet>(
@@ -165,7 +183,7 @@ private:
 		return true;
 	}
 
-	void Refresh(int target_x, int target_y)
+	void Refresh(const char* target)
 	{
 		display_supported_ = false;
 		gaming_enabled_ = false;
@@ -183,7 +201,14 @@ private:
 			return;
 		}
 
-		const bool have_target = target_x != INT_MIN && target_y != INT_MIN;
+		// The driver lists an adapter for every screen, by the name Windows gives the screen.
+		const bool have_target = target[0] && adapter_info_;
+		std::vector<AdlAdapterInfo> adapters(have_target ? adapter_count : 0);
+		if (have_target && adapter_info_(context_, adapters.data(),
+			static_cast<int>(adapters.size() * sizeof(AdlAdapterInfo))) != ADL_OK)
+		{
+			return;
+		}
 		bool found_fallback = false;
 		bool found_target = false;
 		for (int adapter = 0; adapter < adapter_count; ++adapter)
@@ -212,24 +237,9 @@ private:
 					continue;
 
 				bool target_match = false;
-				if (have_target && display_position_)
-				{
-					int x = 0;
-					int y = 0;
-					int x_default = 0;
-					int y_default = 0;
-					int min_x = 0;
-					int min_y = 0;
-					int max_x = 0;
-					int max_y = 0;
-					int step_x = 0;
-					int step_y = 0;
-					target_match =
-						display_position_(context_, logical_adapter, logical_display,
-							&x, &y, &x_default, &y_default, &min_x, &min_y,
-							&max_x, &max_y, &step_x, &step_y) == ADL_OK &&
-						x == target_x && y == target_y;
-				}
+				for (const AdlAdapterInfo& about : adapters)
+					target_match |= mapped && about.adapter_index == logical_adapter &&
+						!strcmp(about.display_name, target);
 
 				int current = 0;
 				int default_setting = 0;
@@ -248,7 +258,7 @@ private:
 					have_state && max_micro_hz > min_micro_hz &&
 						max_micro_hz > 0;
 				const bool use_display = target_match ||
-					(!found_fallback && (!have_target || mapped));
+					(!found_fallback && !have_target);
 				if (use_display)
 				{
 					found_fallback = true;
@@ -280,7 +290,7 @@ private:
 	AdlMainDestroy destroy_ = nullptr;
 	AdlAdapterCountGet adapter_count_ = nullptr;
 	AdlDisplayInfoGet display_info_ = nullptr;
-	AdlDisplayPositionGet display_position_ = nullptr;
+	AdlAdapterInfoGet adapter_info_ = nullptr;
 	AdlFreeSyncStateGet freesync_state_ = nullptr;
 	AdlFreeSyncCapGet freesync_cap_ = nullptr;
 	bool initialized_ = false;
@@ -293,8 +303,7 @@ private:
 	int max_refresh_hz_ = 0;
 	char display_name_[64] = {};
 	double next_query_time_ = 0.0;
-	int target_x_ = INT_MIN;
-	int target_y_ = INT_MIN;
+	char target_[32] = {};
 };
 
 GL4AmdFreeSyncProbe& GL4FreeSyncProbe()
@@ -303,12 +312,9 @@ GL4AmdFreeSyncProbe& GL4FreeSyncProbe()
 	return probe;
 }
 
-bool GL4GetWindowMonitorMode(HWND window, int* x, int* y, int* refresh_hz)
+bool GL4GetWindowMonitorMode(HWND window, char (&device)[CCHDEVICENAME], int* refresh_hz)
 {
-	if (x)
-		*x = INT_MIN;
-	if (y)
-		*y = INT_MIN;
+	device[0] = '\0';
 	if (refresh_hz)
 		*refresh_hz = 0;
 	if (!window)
@@ -321,10 +327,7 @@ bool GL4GetWindowMonitorMode(HWND window, int* x, int* y, int* refresh_hz)
 	if (!monitor || !GetMonitorInfoA(monitor, &monitor_info))
 		return false;
 
-	if (x)
-		*x = monitor_info.rcMonitor.left;
-	if (y)
-		*y = monitor_info.rcMonitor.top;
+	snprintf(device, sizeof(device), "%s", monitor_info.szDevice);
 
 	DEVMODEA mode = {};
 	mode.dmSize = sizeof(mode);
@@ -335,6 +338,37 @@ bool GL4GetWindowMonitorMode(HWND window, int* x, int* y, int* refresh_hz)
 		*refresh_hz = static_cast<int>(mode.dmDisplayFrequency);
 	}
 	return true;
+}
+
+// The rate a screen really has: Windows' modes are named by whole numbers, and 60 may be 59.95.
+double GL4ExactRefreshRate(HMONITOR monitor)
+{
+	MONITORINFOEXW about = {};
+	about.cbSize = sizeof(about);
+	UINT32 paths = 0, modes = 0;
+	if (!GetMonitorInfoW(monitor, &about) ||
+		GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) != ERROR_SUCCESS)
+		return 0.0;
+	std::vector<DISPLAYCONFIG_PATH_INFO> path(paths);
+	std::vector<DISPLAYCONFIG_MODE_INFO> mode(modes);
+	if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, path.data(), &modes, mode.data(), nullptr) != ERROR_SUCCESS)
+		return 0.0;
+	for (UINT32 i = 0; i < paths; ++i)
+	{
+		DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {};
+		name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+		name.header.size = sizeof(name);
+		name.header.adapterId = path[i].sourceInfo.adapterId;
+		name.header.id = path[i].sourceInfo.id;
+		// The path's own rate is rounded too; the signal's is what is sent.
+		DISPLAYCONFIG_RATIONAL rate = path[i].targetInfo.refreshRate;
+		const UINT32 signal = path[i].targetInfo.modeInfoIdx;
+		if (signal < modes && mode[signal].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET && mode[signal].targetMode.targetVideoSignalInfo.vSyncFreq.Denominator)
+			rate = mode[signal].targetMode.targetVideoSignalInfo.vSyncFreq;
+		if (DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS && !wcscmp(name.viewGdiDeviceName, about.szDevice) && rate.Denominator)
+			return (double)rate.Numerator / rate.Denominator;
+	}
+	return 0.0;
 }
 
 }
@@ -1433,6 +1467,9 @@ int GL4Renderer::SetPreferredState(renderer_preferred_state* pref_state)
 		else
 		{*/
 
+		sync_limit_stale = true;
+		if (pref_state->vsync != old_state.vsync)
+			ApplySwapInterval();
 		const bool old_motion_vectors_needed = GL4StateWantsPixelMotionVectors(old_state);
 		const bool new_motion_vectors_needed = GL4StateWantsPixelMotionVectors(*pref_state);
 		// Occlusion decides which pass writes the motion records and at what
@@ -1820,6 +1857,41 @@ double GL4Renderer::WaitForFramePacing()
 	return frame_pacing_latest_queue_wait_ms;
 }
 
+// A picture that comes while the last still waits for the screen waits behind it, and so does every
+// one after it, a whole refresh old, for as long as they come as fast as the screen takes them. A
+// little slower than that and the queue is always empty.
+double GL4Renderer::GetSyncLimit()
+{
+#if defined(WIN32) && !defined(SDL3)
+	if (!dwglGetSwapIntervalEXT || !dwglGetSwapIntervalEXT() || !hOpenGLWnd)
+		return 0.0;
+	static HMONITOR known = nullptr;
+	const HMONITOR monitor = MonitorFromWindow(hOpenGLWnd, MONITOR_DEFAULTTONEAREST);
+	if (!sync_limit_stale && monitor == known)
+		return sync_limit;
+	const double began = PerfMarkersNow();
+	known = monitor;
+	sync_limit_stale = false;
+	double rate = GL4ExactRefreshRate(monitor);
+	if (rate < 20.0)
+		rate = GetDisplayRefreshRate();
+	// A screen that waits for the picture can be left half a millisecond to spare with each, 113 of 120
+	// a second, and little that comes unevenly queues: reckoned from flights measured at 120, two or
+	// three pictures in ten wait then, and half a millisecond at the mean; at 116 it is four, and three
+	// times as long. It waits only for a picture that fills it. Any other screen shows a picture twice
+	// for each that is missing, so there it is only one in 2000.
+	renderer_vrr_info vrr = {};
+	GetVrrInfo(&vrr);
+	const bool follows = vrr.eligible && vrr.fullscreen;
+	sync_limit = rate >= 20.0 ? follows ? 1.0 / (1.0 / rate + 0.0005) : rate * 0.9995 : 0.0;
+	AutomatedCaptureLog("sync limit %.3f of %.3f, screen follows=%d (%d-%d), asked in %.1f ms", sync_limit, rate,
+		follows ? 1 : 0, vrr.min_refresh_hz, vrr.max_refresh_hz, (PerfMarkersNow() - began) * 1000.0);
+	return sync_limit;
+#else
+	return 0.0;
+#endif
+}
+
 void GL4Renderer::NoteControlsRead(double when)
 {
 	frame_controls_read = when;
@@ -1897,6 +1969,7 @@ void GL4Renderer::GetFramePacingInfo(renderer_frame_pacing_info* info)
 	info->latest_controls_to_done_ms = frame_latest_controls_to_done_ms;
 	info->latest_done_interval_ms = frame_latest_done_interval_ms;
 	info->latest_done_serial = frame_latest_done_serial;
+	info->latest_done_at = frame_last_done;
 	info->configured_queue_depth = frame_pacing_queue_depth;
 	info->queued_frames = frame_pacing_fence_count;
 	info->latest_present_interval_ms = frame_pacing_latest_present_interval_ms;
@@ -1915,11 +1988,9 @@ void GL4Renderer::GetVrrInfo(renderer_vrr_info* info)
 	*info = {};
 
 #if defined(WIN32)
-	int monitor_x = INT_MIN;
-	int monitor_y = INT_MIN;
-	GL4GetWindowMonitorMode(hOpenGLWnd, &monitor_x, &monitor_y,
-		&info->display_refresh_hz);
-	GL4FreeSyncProbe().Query(info, monitor_x, monitor_y);
+	char device[CCHDEVICENAME];
+	GL4GetWindowMonitorMode(hOpenGLWnd, device, &info->display_refresh_hz);
+	GL4FreeSyncProbe().Query(info, device);
 	if (dwglGetSwapIntervalEXT)
 		info->swap_interval = dwglGetSwapIntervalEXT();
 #elif defined(SDL3)

@@ -346,6 +346,9 @@ static void InitRendererFramePacing()
 	AutomatedCaptureLog("frame pacing queue=%d gpu_timing=%d telemetry=%d", queue_depth,
 		telemetry_requested ? 1 : 0,
 		telemetry_requested ? 1 : 0);
+	// For what is timed outside the game by Windows' performance counter.
+	AutomatedCaptureLog("frame clock began at %.4f ms", std::chrono::duration<double, std::milli>(
+		std::chrono::steady_clock::now().time_since_epoch()).count() - PerfMarkersNow() * 1000.0);
 	mprintf((0, "Frame pacing: queue depth %d, GPU timing %s.\n",
 		queue_depth, telemetry_requested ? "enabled" : "disabled"));
 }
@@ -354,6 +357,8 @@ static void InitRendererFramePacing()
 extern unsigned Win32_message_wait_ms;
 extern void Win32_SetPriority(bool raised);
 #endif
+
+static int Sync_round = -1;
 
 static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interval_ms,
 	double pacing_wait_ms, double simulation_ms, double render_ms, double present_ms,
@@ -372,10 +377,10 @@ static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interva
 		return;
 	if (!wrote_header)
 	{
-		fputs("gameplay_frame\tframe_start_interval_ms\tpacing_wait_ms\tsimulation_ms\trender_ms\tpresent_ms\ttail_ms\tcap_wait_ms\ttotal_ms\tframetime_ms\twork_ms\teffective_interval_ms\tdefer_ms\tpresent_interval_ms\tswap_call_ms\tqueue_depth\tqueued_frames\tgpu_frame_ms\tgpu_frame_serial\tpolygons\tvertices\ttexture_uploads\trender_thread_cycles\tcontrols_to_present_ms\tcontrols_to_done_ms\tdone_interval_ms\tdone_serial\tpresent_serial\tmessage_wait_ms\theld_ms\tlate_kind\n", file);
+		fputs("gameplay_frame\tframe_start_interval_ms\tpacing_wait_ms\tsimulation_ms\trender_ms\tpresent_ms\ttail_ms\tcap_wait_ms\ttotal_ms\tframetime_ms\twork_ms\teffective_interval_ms\tdefer_ms\tpresent_interval_ms\tswap_call_ms\tqueue_depth\tqueued_frames\tgpu_frame_ms\tgpu_frame_serial\tpolygons\tvertices\ttexture_uploads\trender_thread_cycles\tcontrols_to_present_ms\tcontrols_to_done_ms\tdone_interval_ms\tdone_serial\tpresent_serial\tmessage_wait_ms\theld_ms\tlate_kind\tsync_round\tdone_at_ms\n", file);
 		wrote_header = true;
 	}
-	fprintf(file, "%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%.3f\t%llu\t%d\t%d\t%d\t%lld\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%u\t%.3f\t%d\n",
+	fprintf(file, "%d\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%.3f\t%d\t%d\t%.3f\t%llu\t%d\t%d\t%d\t%lld\t%.3f\t%.3f\t%.3f\t%llu\t%llu\t%u\t%.3f\t%d\t%d\t%.3f\n",
 		gameplay_frame, frame_start_interval_ms, pacing_wait_ms, simulation_ms,
 		render_ms, present_ms, tail_ms, cap_wait_ms, total_ms, frame_time_ms,
 		work_ms, effective_interval_ms, previous_defer_ms,
@@ -393,7 +398,7 @@ static void AutomatedFramePerfLog(int gameplay_frame, double frame_start_interva
 #else
 		0u,
 #endif
-		held_ms, late_kind);
+		held_ms, late_kind, Sync_round, pacing_info.latest_done_at * 1000.0);
 	fclose(file);
 }
 
@@ -4001,6 +4006,35 @@ static LateControls Late_controls;
 // 0: the controls are read as soon as the last picture is shown. 1: as late as the frames before
 // say they can be. "-late-controls-rounds 0123" takes them in turns of 40 frames, to be measured
 // against each other under the same load; 2 and 3 are 0 and 1 with the game before other programs.
+// "-sync-rounds 0:120,1:116" takes ways to meet the screen in turns of 150 frames: sync, and most
+// pictures a second (0: as many as there are; -1: as the game would have it).
+static double Sync_round_limit = -1.0;
+static void TakeSyncRound(int gameplay_frame)
+{
+	static const char* const rounds = [] {
+		const int argument = FindArg("-sync-rounds");
+		return argument ? GetArg(argument + 1) : nullptr;
+	}();
+	if (!rounds || gameplay_frame < 60)
+		return;
+	int count = 1;
+	for (const char* at = rounds; *at; ++at)
+		count += *at == ',';
+	const int round = (gameplay_frame - 60) / 150 % count;
+	if (round == Sync_round)
+		return;
+	Sync_round = round;
+	const char* at = rounds;
+	for (int skip = round; skip > 0; --skip)
+		at = strchr(at, ',') + 1;
+	int sync = 0;
+	float limit = -1.0f;
+	sscanf(at, "%d:%f", &sync, &limit);
+	Sync_round_limit = limit;
+	Render_preferred_state.vsync = sync != 0;
+	rend_SetPreferredState(&Render_preferred_state);
+}
+
 static int LateControlsKind()
 {
 	static const char* const rounds = [] {
@@ -4720,7 +4754,15 @@ void GameFrame(void)
 
 		//float start_delay = timer_GetTime();
 		//Slow down the game if the user asked us to
-		const double effective_interval = Min_allowed_frametime;
+		double effective_interval = Min_allowed_frametime;
+		if (Sync_round_limit >= 0.0)
+			effective_interval = Sync_round_limit > 0.0 ? 1.0 / Sync_round_limit : 0.0;
+		else if (!Dedicated_server)
+		{
+			const double sync_limit = rend_GetSyncLimit();
+			if (sync_limit > 0.0)
+				effective_interval = (std::max)(effective_interval, 1.0 / sync_limit);
+		}
 		frame_pacing_effective_interval_ms = effective_interval * 1000.0;
 
 		// Make room in the bounded GPU queue before submitting this frame. Waiting
@@ -4897,6 +4939,8 @@ void GameFrame(void)
 	}
 
 	EndAutomatedCaptureFrame();
+	if (automated_perf_active)
+		TakeSyncRound(Automated_capture.gameplay_frame);
 
 	if (!is_game_idle)
 	{

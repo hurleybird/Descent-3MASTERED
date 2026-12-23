@@ -401,6 +401,7 @@ void SaveGameSettings()
 	Database->write("RS_lamp_lighting", Render_preferred_state.lamp_lighting);
 	Database->write("RS_mirror_lighting", Render_preferred_state.mirror_lighting);
 	Database->write("RS_hdr_output", Render_preferred_state.hdr_output);
+	Database->write("RS_screen_sync", Render_preferred_state.vsync);
 	Database->write("RS_hdr_white", (int)Render_preferred_state.hdr_white);
 	Database->write("RS_hdr_peak", (int)Render_preferred_state.hdr_peak);
 	Database->write("RS_bloom_enabled", Render_preferred_state.bloom_enabled);
@@ -931,9 +932,11 @@ void LoadGameSettings()
 	else if (FindArg("-perpixellighting") || FindArg("-per-pixel-lighting"))
 		Render_preferred_state.per_pixel_lighting = true;
 	Database->read("RS_bloom_enabled", &Render_preferred_state.bloom_enabled);
-	// VSync is intentionally command-line only while borderless presentation
-	// behavior remains under investigation. Ignore the obsolete persisted value.
-	Render_preferred_state.vsync = FindArg("-vsync") != 0;
+	// Under a name of its own: "RS_vsync" is from before there was anything to it.
+	Render_preferred_state.vsync = false;
+	Database->read("RS_screen_sync", &Render_preferred_state.vsync);
+	if (FindArg("-vsync")) Render_preferred_state.vsync = true;
+	if (FindArg("-no-vsync")) Render_preferred_state.vsync = false;
 	if (FindArg("-nobloom") || FindArg("-no-bloom"))
 		Render_preferred_state.bloom_enabled = false;
 	else if (FindArg("-bloom"))

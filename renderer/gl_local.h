@@ -692,6 +692,8 @@ class GL4Renderer : public IRenderer
 	PictureDone pictures_done[8];
 	double frame_controls_read = 0.0;
 	double frame_last_done = 0.0;
+	bool sync_limit_stale = true;
+	double sync_limit = 0.0;
 	double frame_card_clock_offset = 0.0;
 	int frame_card_clock_age = 0;
 	double frame_latest_controls_to_done_ms = 0.0;
@@ -1329,6 +1331,7 @@ public:
 	bool SchedulePresent(double interval_seconds) override;
 	double WaitForFramePacing() override;
 	void NoteControlsRead(double when) override;
+	double GetSyncLimit() override;
 	void GetFramePacingInfo(renderer_frame_pacing_info* info) override;
 	void GetVrrInfo(renderer_vrr_info* info) override;
 	bool BeginPostPresentFrame() override;

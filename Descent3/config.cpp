@@ -1348,6 +1348,7 @@ struct video_menu
 	bool* mipmapping;
 	bool* bloom_enabled;
 	bool* hdr_output;
+	bool* screen_sync;
 	bool* refined_cockpits;
 	bool* perf_markers;
 	bool* show_fps;
@@ -1527,6 +1528,11 @@ struct video_menu
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
 			changed = true;
 		}
+		if (screen_sync && sheet->HasChanged(screen_sync))
+		{
+			Render_preferred_state.vsync = *screen_sync;
+			changed = true;
+		}
 		if (hdr_output && sheet->HasChanged(hdr_output))
 		{
 			Render_preferred_state.hdr_output = *hdr_output;
@@ -1639,6 +1645,7 @@ struct video_menu
 		mipmapping = NULL;
 		bloom_enabled = NULL;
 		hdr_output = NULL;
+		screen_sync = NULL;
 		refined_cockpits = NULL;
 		perf_markers = NULL;
 		show_fps = NULL;
@@ -1683,7 +1690,7 @@ struct video_menu
 		sheet->AddLongButton("Aspect...", IDV_CHANGEASPECT);
 		sheet->AddLongButton(TXT_AUTO_GAMMA, IDV_AUTOGAMMA);
 
-		sheet->NewGroup(NULL, 0, 64);
+		sheet->NewGroup(NULL, 0, 60);
 		tSliderSettings settings = {};
 		settings.min_val.i = D3_DEFAULT_FOV;
 		settings.max_val.i = 90;
@@ -1699,7 +1706,7 @@ struct video_menu
 			(short)(Game_frame_limit_fps - 30), &frame_limit_settings);
 
 		// video settings
-		sheet->NewGroup(TXT_TOGGLES, 0, 130);
+		sheet->NewGroup(TXT_TOGGLES, 0, 122);
 		Render_preferred_state.filtering = Render_preferred_state.filtering ? 1 : 0;
 		filtering = sheet->AddLongCheckBox(
 			ConfigFilteringCheckboxTitle(Render_preferred_state.mipping != 0),
@@ -1710,7 +1717,7 @@ struct video_menu
 		if (selected_anisotropy < 1) selected_anisotropy = 1;
 		if (selected_anisotropy > maximum_anisotropy) selected_anisotropy = maximum_anisotropy;
 		Render_preferred_state.anisotropy = (ubyte)selected_anisotropy;
-		sheet->NewGroup(NULL, 0, 165, NEWUI_ALIGN_HORIZ);
+		sheet->NewGroup(NULL, 0, 157, NEWUI_ALIGN_HORIZ);
 		sheet->AddFixedWidthText("Aniso", 37, 2);
 		anisotropy = sheet->AddCompactComboBox(IDV_ANISOTROPY, 120, 16, UILB_NOSORT);
 		anisotropy->AddItem(TXT_OFF);
@@ -1719,7 +1726,7 @@ struct video_menu
 		if (maximum_anisotropy >= 8) anisotropy->AddItem("8x");
 		if (maximum_anisotropy >= 16) anisotropy->AddItem("16x");
 		anisotropy->SetCurrentIndex(AnisotropyFactorToIndex(selected_anisotropy));
-		sheet->NewGroup(NULL, 0, 183);
+		sheet->NewGroup(NULL, 0, 174);
 		bloom_enabled = sheet->AddLongCheckBox("Bloom", Render_preferred_state.bloom_enabled);
 		soft_vis_effects = sheet->AddLongCheckBox("Soft particles", Render_soft_vis_effects);
 		refined_cockpits = sheet->AddLongCheckBox("Refined cockpits (test)", CockpitRefinementEnabled());
@@ -1728,6 +1735,8 @@ struct video_menu
 		hdr_output = sheet->AddLongCheckBox(hdr_display.state == HDR_DISPLAY_READY ? "HDR" :
 			hdr_display.state == HDR_DISPLAY_OFF ? "HDR (off in Windows)" : "HDR (Vulkan only)",
 			Render_preferred_state.hdr_output, IDV_HDR);
+		screen_sync = sheet->AddLongCheckBox(hdr_display.state == HDR_DISPLAY_NEEDS_VULKAN ? "VSync (Vulkan only)" : "VSync",
+			Render_preferred_state.vsync);
 
 #ifndef RELEASE
 		sheet->NewGroup("Debug", 0, 255);
@@ -1784,6 +1793,8 @@ struct video_menu
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
 		if (hdr_output)
 			Render_preferred_state.hdr_output = *hdr_output;
+		if (screen_sync)
+			Render_preferred_state.vsync = *screen_sync;
 		if (refined_cockpits)
 			CockpitSetRefinementEnabled(*refined_cockpits);
 		if (ao)

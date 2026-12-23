@@ -522,7 +522,9 @@ int GL4Renderer::Setup(HDC glhdc)
 
 void GL4Renderer::ApplySwapInterval()
 {
-	int interval = OpenGL_preferred_state.vsync ? 1 : 0;
+	// OpenGL's swap stands still until the screen has taken the picture, which cost three to four milliseconds a frame,
+	// so the option is Vulkan's; the switch asks for it all the same.
+	int interval = OpenGL_preferred_state.vsync && (VK_Active() || FindArg("-vsync") || FindArg("-sync-rounds")) ? 1 : 0;
 	const int swap_interval_arg = FindArg("-swapinterval");
 	const char* swap_interval_value = swap_interval_arg ? GetArg(swap_interval_arg + 1) : nullptr;
 	if (swap_interval_value)

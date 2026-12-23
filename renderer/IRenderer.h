@@ -269,6 +269,7 @@ public:
 	virtual bool SchedulePresent(double interval_seconds) { return false; }
 	virtual double WaitForFramePacing() { return 0.0; }
 	virtual void NoteControlsRead(double when) {}
+	virtual double GetSyncLimit() { return 0.0; }
 	virtual void GetFramePacingInfo(renderer_frame_pacing_info* info)
 	{
 		if (info)

@@ -44,6 +44,7 @@ struct renderer_frame_pacing_info
 	double latest_controls_to_done_ms = 0.0;
 	double latest_done_interval_ms = 0.0;
 	uint64_t latest_done_serial = 0;
+	double latest_done_at = 0.0;	// PerfMarkersNow
 };
 
 struct renderer_vrr_info
@@ -681,6 +682,8 @@ void rend_Flip();
 void rend_ConfigureFramePacing(int max_frames_in_flight, bool telemetry_enabled);
 bool rend_SchedulePresent(double interval_seconds);
 double rend_WaitForFramePacing();
+// With sync on, the most pictures a second that never queue behind the screen; 0 with it off.
+double rend_GetSyncLimit();
 // When (PerfMarkersNow) the controls that move the next picture were read. Only measures by it.
 void rend_NoteControlsRead(double when);
 void rend_GetFramePacingInfo(renderer_frame_pacing_info* info);
