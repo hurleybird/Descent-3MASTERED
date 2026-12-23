@@ -941,6 +941,7 @@ void GL4Renderer::Close()
 	blitshader.Destroy();
 	for(auto& program : image_reduction_programs) program.shader.Destroy();
 	for(auto& kind : scene_shown_programs) for(auto& program : kind) program.Destroy();
+	CloseHdr();
 	fontshader.Destroy();
 	motionvectordebugshader.Destroy();
 	motionblurshader.Destroy();

@@ -136,7 +136,7 @@ struct Features {
     uint32_t mark = 0;                            // of all that the device was made with
     bool pipeline_libraries = false;   // a pipeline can be put together at once from parts made ahead
     bool provoking_vertex = false,depth_clip_control = false,wide_lines = false,line_modes = false,anisotropy = false;
-    bool memory_budget = false,memory_priority = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
+    bool hdr_metadata = false,memory_budget = false,memory_priority = false,bresenham = false,sample_shading = false,shader_stencil = false,present_wait = false;
     bool subgroup_size = false,push_descriptor = false,texel_alignment = false,maintenance5 = false,feedback_layout = false;
     bool mapped_video_memory = false;             // the processor can write all of the card's memory
 };
@@ -167,10 +167,12 @@ struct Device {
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkFormat swapchain_format = VK_FORMAT_UNDEFINED;
+    VkColorSpaceKHR swapchain_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkExtent2D swapchain_extent = {};
     std::vector<VkImage> swapchain_images;
     std::vector<VkSemaphore> present_ready;       // one for each image: signalled when it may be shown
     int swap_interval = 0;
+    struct { bool on = false,pretend = false,told = false; float white = 0,peak = 0; } hdr;   // the window shows more than white; told: the screen knows how much
     uint32_t presented = 0;
 };
 extern Device dev;

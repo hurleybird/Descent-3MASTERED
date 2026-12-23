@@ -16,9 +16,15 @@ void VK_Stop(bool for_good);                      // for good: the game ends, an
 bool VK_Active();
 GLADapiproc VK_Load(const char* name);
 void VK_Present();
+// A window that shows more than white: from the next frame on it is given ten bits a colour on the scale of ST 2084, in BT.2020
+// colours, and the screen is told how bright its white and its brightest are, in nits. False where the window cannot have it, unless
+// pretended: then all is done but the window's own part.
+bool VK_SetHdr(bool on,float white,float peak,bool pretend);
+bool VK_HdrIsOn();
 // As the swap interval extension has them: 0 at once, 1 with the screen, -1 with the screen unless late.
 int GLAD_API_PTR VK_SetSwapInterval(int interval);
 int GLAD_API_PTR VK_SwapInterval();
 #else
 inline bool VK_Active() { return false; }
+inline bool VK_HdrIsOn() { return false; }
 #endif

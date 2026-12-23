@@ -345,6 +345,10 @@ struct renderer_preferred_state
 	bool lamp_response = true;    // where the lamps light, light adds up as light does and is then shown as a screen shows it
 	bool lamp_cache = true;       // their light on the mine's own surfaces is worked out once and kept
 	bool lamp_movers = true;      // what moves throws its shadows of the kept light apart, and a shut door is kept as shut
+	// On a screen that shows more than white. The brightnesses are in nits; 0 takes what Windows says of the screen.
+	bool hdr_output = false;
+	float hdr_white = 0;          // of white, in the world, on the HUD and in the menus
+	float hdr_peak = 0;           // of the brightest there is
 };
 
 enum renderer_ao_class
@@ -753,6 +757,12 @@ int rend_SetPreferredState (renderer_preferred_state *pref_state);
 
 // Returns the largest supported anisotropic filtering factor (at least 1).
 int rend_GetMaxAnisotropy();
+
+// Whether the screen the game is on can be sent more than white now, and the
+// brightness of white and of the brightest that Windows gives for it, in nits.
+enum { HDR_DISPLAY_NEEDS_VULKAN, HDR_DISPLAY_OFF, HDR_DISPLAY_READY };
+struct renderer_hdr_display { int state; float white, peak; };
+void rend_GetHdrDisplay(renderer_hdr_display* display);
 
 // Sets the gamma value 
 void rend_SetGammaValue (float val);

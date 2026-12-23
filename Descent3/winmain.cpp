@@ -818,6 +818,15 @@ int PASCAL HandledWinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR szCmdLine,
 	return 1;
 }
 
+// A fault on any other thread, the renderer's own or the driver's, is not seen
+// by the handler below. It leaves the same dump, and ends the game as before.
+static LONG WINAPI OtherThreadFault(EXCEPTION_POINTERS* data)
+{
+	no_debug_dialog = true;
+	RecordExceptionInfo(data, "another thread");
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+
 //This is the winmain that tests for exceptions..
 int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR szCmdLine, int nCmdShow)
 {
@@ -828,6 +837,7 @@ int PASCAL WinMain(HINSTANCE hInst, HINSTANCE hPrevInst, LPSTR szCmdLine, int nC
 	return HandledWinMain(hInst, hPrevInst, szCmdLine, nCmdShow);
 #else
 	int result =-1;
+	SetUnhandledExceptionFilter(OtherThreadFault);
 	
 	__try
 	{

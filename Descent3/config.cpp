@@ -553,6 +553,13 @@ protected:
 };
 
 
+#define HDR_WHITE_LEAST 80
+#define HDR_WHITE_MOST 500
+#define HDR_WHITE_STEP 10
+#define HDR_PEAK_LEAST 200
+#define HDR_PEAK_MOST 4000
+#define HDR_PEAK_STEP 50
+
 void config_gamma()
 {
 	GammaCalibrationWindow gamma_wnd;
@@ -564,12 +571,21 @@ void config_gamma()
 	float init_gamma;
 
 	// create ui.
-	gamma_wnd.Create(TXT_AUTO_GAMMA, 0, 0, GAMMA_MENU_W, GAMMA_MENU_H);
+	// On a screen that shows more than white, how bright white and the
+	// brightest are is set here too.
+	renderer_hdr_display hdr_display;
+	rend_GetHdrDisplay(&hdr_display);
+	const bool hdr = Render_preferred_state.hdr_output && hdr_display.state == HDR_DISPLAY_READY;
+	const int hdr_room = hdr ? 70 : 0;
+	const float init_hdr_white = Render_preferred_state.hdr_white, init_hdr_peak = Render_preferred_state.hdr_peak;
+	tSliderSettings white_set = {}, peak_set = {};
+	short* white_slider = NULL, * peak_slider = NULL;
+	gamma_wnd.Create(TXT_AUTO_GAMMA, 0, 0, GAMMA_MENU_W, GAMMA_MENU_H + hdr_room);
 
 	sheet = gamma_wnd.GetSheet();
 
 	// ok, cancel buttons.
-	sheet->NewGroup(NULL, 130, 224, NEWUI_ALIGN_HORIZ);
+	sheet->NewGroup(NULL, 130, 224 + hdr_room, NEWUI_ALIGN_HORIZ);
 	sheet->AddButton(TXT_OK, UID_OK);
 	sheet->AddButton(TXT_CANCEL, UID_CANCEL);
 
@@ -587,6 +603,18 @@ void config_gamma()
 	curpos = CALC_SLIDER_POS_FLOAT(init_gamma, &slider_set, GAMMA_SLIDER_UNITS);
 	gamma_slider = sheet->AddSlider(TXT_GAMMA, GAMMA_SLIDER_UNITS, curpos, &slider_set, UID_GAMMASLIDER);
 	sheet->SetInitialFocusedGadget(UID_GAMMASLIDER);
+	if (hdr)
+	{
+		const auto position = [](float nits, const tSliderSettings& set, int step) {
+			return (short)((std::min)((std::max)((int)(nits + step / 2), set.min_val.i), set.max_val.i) / step - set.min_val.i / step);
+		};
+		white_set.min_val.i = HDR_WHITE_LEAST; white_set.max_val.i = HDR_WHITE_MOST; white_set.type = SLIDER_UNITS_INT;
+		peak_set.min_val.i = HDR_PEAK_LEAST; peak_set.max_val.i = HDR_PEAK_MOST; peak_set.type = SLIDER_UNITS_INT;
+		white_slider = sheet->AddSlider("HDR white (nits)", (HDR_WHITE_MOST - HDR_WHITE_LEAST) / HDR_WHITE_STEP,
+			position(init_hdr_white > 0 ? init_hdr_white : hdr_display.white, white_set, HDR_WHITE_STEP), &white_set);
+		peak_slider = sheet->AddSlider("HDR peak (nits)", (HDR_PEAK_MOST - HDR_PEAK_LEAST) / HDR_PEAK_STEP,
+			position(init_hdr_peak > 0 ? init_hdr_peak : hdr_display.peak, peak_set, HDR_PEAK_STEP), &peak_set);
+	}
 
 	// do ui.
 	gamma_wnd.Open();
@@ -601,6 +629,15 @@ void config_gamma()
 			Render_preferred_state.gamma = CALC_SLIDER_FLOAT_VALUE(*gamma_slider, slider_set.min_val.f, slider_set.max_val.f, GAMMA_SLIDER_UNITS);
 			rend_SetPreferredState(&Render_preferred_state);
 		}
+		// Until one is moved, it stays what Windows says of the screen.
+		if (white_slider && sheet->HasChanged(white_slider)) {
+			Render_preferred_state.hdr_white = (float)(HDR_WHITE_LEAST + *white_slider * HDR_WHITE_STEP);
+			rend_SetPreferredState(&Render_preferred_state);
+		}
+		if (peak_slider && sheet->HasChanged(peak_slider)) {
+			Render_preferred_state.hdr_peak = (float)(HDR_PEAK_LEAST + *peak_slider * HDR_PEAK_STEP);
+			rend_SetPreferredState(&Render_preferred_state);
+		}
 	} while (res != UID_OK && res != UID_CANCEL);
 
 	// handle results.
@@ -609,6 +646,8 @@ void config_gamma()
 	}
 	else {
 		Render_preferred_state.gamma = init_gamma;
+		Render_preferred_state.hdr_white = init_hdr_white;
+		Render_preferred_state.hdr_peak = init_hdr_peak;
 	}
 
 	rend_SetPreferredState(&Render_preferred_state);
@@ -630,6 +669,7 @@ void config_gamma()
 #define IDV_DRAW_CALL_STATS 19
 #define IDV_AO_OVERSCAN 20
 #define IDV_ANISOTROPY 26
+#define IDV_HDR 27
 #define IDD_MOTION_BLUR_STRENGTH 41
 #define IDD_SOFT_SHADOWS 42
 #define IDD_BOUNCED_LIGHT 43
@@ -1307,6 +1347,7 @@ struct video_menu
 	bool* filtering;									// settings
 	bool* mipmapping;
 	bool* bloom_enabled;
+	bool* hdr_output;
 	bool* refined_cockpits;
 	bool* perf_markers;
 	bool* show_fps;
@@ -1486,6 +1527,11 @@ struct video_menu
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
 			changed = true;
 		}
+		if (hdr_output && sheet->HasChanged(hdr_output))
+		{
+			Render_preferred_state.hdr_output = *hdr_output;
+			changed = true;
+		}
 		if (refined_cockpits && sheet->HasChanged(refined_cockpits))
 			CockpitSetRefinementEnabled(*refined_cockpits);
 		if (ao && sheet->HasChanged(ao))
@@ -1592,6 +1638,7 @@ struct video_menu
 		filtering = NULL;
 		mipmapping = NULL;
 		bloom_enabled = NULL;
+		hdr_output = NULL;
 		refined_cockpits = NULL;
 		perf_markers = NULL;
 		show_fps = NULL;
@@ -1676,6 +1723,11 @@ struct video_menu
 		bloom_enabled = sheet->AddLongCheckBox("Bloom", Render_preferred_state.bloom_enabled);
 		soft_vis_effects = sheet->AddLongCheckBox("Soft particles", Render_soft_vis_effects);
 		refined_cockpits = sheet->AddLongCheckBox("Refined cockpits (test)", CockpitRefinementEnabled());
+		renderer_hdr_display hdr_display;
+		rend_GetHdrDisplay(&hdr_display);
+		hdr_output = sheet->AddLongCheckBox(hdr_display.state == HDR_DISPLAY_READY ? "HDR" :
+			hdr_display.state == HDR_DISPLAY_OFF ? "HDR (off in Windows)" : "HDR (Vulkan only)",
+			Render_preferred_state.hdr_output, IDV_HDR);
 
 #ifndef RELEASE
 		sheet->NewGroup("Debug", 0, 255);
@@ -1730,6 +1782,8 @@ struct video_menu
 				(ubyte)AnisotropyIndexToFactor(anisotropy->GetCurrentIndex());
 		if (bloom_enabled)
 			Render_preferred_state.bloom_enabled = *bloom_enabled;
+		if (hdr_output)
+			Render_preferred_state.hdr_output = *hdr_output;
 		if (refined_cockpits)
 			CockpitSetRefinementEnabled(*refined_cockpits);
 		if (ao)
@@ -2654,6 +2708,14 @@ void OptionsMenu()
 			Config_options_old_ui_callback = GetUICallback();
 			Config_options_capture_output = capture_options ? options_capture_output : NULL;
 			Config_options_capture_frames = 0;
+			const bool capture_gamma = capture_options && FindArg("-capture-options-gamma");
+			if (capture_gamma)
+			{
+				// Pictures of this page, of the brightness window it opens, and of the page after that is cancelled.
+				static const int presses[3] = { IDV_AUTOGAMMA, UID_CANCEL, UID_CANCEL };
+				Config_options_capture_output = NULL;
+				ui_BeginCaptureResults(options_capture_output, presses, 3);
+			}
 			SetUICallback(ConfigOptionsUICallback);
 
 			// run menu
@@ -2694,6 +2756,8 @@ void OptionsMenu()
 				PerfMarkersEndFrame();
 			} while (1);
 
+			if (capture_gamma)
+				ui_EndCaptureResults();
 			SetUICallback(Config_options_old_ui_callback);
 			Config_options_old_ui_callback = NULL;
 			Config_options_capture_output = NULL;

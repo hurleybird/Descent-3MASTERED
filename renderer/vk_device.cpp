@@ -128,6 +128,7 @@ static bool CreateInstance(std::string& why) {
             if (FindArg("-vulkan-validate-sync")) checks.push_back(VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT);
         } else { Log("the validation layer is not installed"); dev.validating = false; }
     }
+    if (Has(extensions,VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)) names.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);   // windows that show more than white
     const bool debug = dev.validating && Has(extensions,VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (debug) names.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     VkApplicationInfo application = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -255,6 +256,7 @@ bool CreateDevice(HWND window,std::string& why) {
     VkDeviceMemoryOverallocationCreateInfoAMD beyond = {VK_STRUCTURE_TYPE_DEVICE_MEMORY_OVERALLOCATION_CREATE_INFO_AMD}; beyond.overallocationBehavior = VK_MEMORY_OVERALLOCATION_BEHAVIOR_ALLOWED_AMD;
     if (Has(extensions,VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME) && !FindArg("-vulkan-no-paging")) { names.push_back(VK_AMD_MEMORY_OVERALLOCATION_BEHAVIOR_EXTENSION_NAME); chain(beyond); }
     if (Has(extensions,VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) { names.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME); dev.features.memory_budget = true; }
+    if (Has(extensions,VK_EXT_HDR_METADATA_EXTENSION_NAME)) { names.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME); dev.features.hdr_metadata = true; }
     if (FindArg("-vulkan-shader-info") && Has(extensions,VK_AMD_SHADER_INFO_EXTENSION_NAME)) names.push_back(VK_AMD_SHADER_INFO_EXTENSION_NAME);
     chain(want12); chain(want13); want.pNext = tail;
     dev.features.wide_lines = want.features.wideLines; dev.features.anisotropy = want.features.samplerAnisotropy; dev.features.sample_shading = true;
@@ -868,6 +870,24 @@ static void DropSwapchain() {
     dev.present_ready.clear(); dev.swapchain_images.clear();
 }
 
+static bool ShowsMore(const VkSurfaceFormatKHR& one) {
+    return one.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && (one.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || one.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+}
+static std::vector<VkSurfaceFormatKHR> WindowFormats() {
+    uint32_t count = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical,dev.surface,&count,nullptr);
+    std::vector<VkSurfaceFormatKHR> formats(count); vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical,dev.surface,&count,formats.data());
+    formats.resize(count); return formats;
+}
+// The screen fits what it is sent to what it can show by these.
+static void TellScreen() {
+    dev.hdr.told = true;
+    if (!dev.hdr.on || !dev.features.hdr_metadata || !dev.swapchain || (dev.swapchain_space != VK_COLOR_SPACE_HDR10_ST2084_EXT && !dev.hdr.pretend)) return;
+    VkHdrMetadataEXT about = {VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    about.displayPrimaryRed = {.708f,.292f}; about.displayPrimaryGreen = {.170f,.797f}; about.displayPrimaryBlue = {.131f,.046f}; about.whitePoint = {.3127f,.3290f};
+    about.maxLuminance = about.maxContentLightLevel = dev.hdr.peak; about.minLuminance = 0; about.maxFrameAverageLightLevel = dev.hdr.white;
+    vkSetHdrMetadataEXT(dev.device,1,&dev.swapchain,&about);
+}
+
 static bool MakeSwapchain() {
     VkSurfaceCapabilitiesKHR can;
     VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev.physical,dev.surface,&can);
@@ -882,10 +902,12 @@ static bool MakeSwapchain() {
     }
     Check(result,"asking after the window");
     if (!can.currentExtent.width || !can.currentExtent.height) return false;   // minimised: nothing to show in
-    uint32_t count = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical,dev.surface,&count,nullptr);
-    std::vector<VkSurfaceFormatKHR> formats(count); vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical,dev.surface,&count,formats.data());
+    uint32_t count = 0; const auto formats = WindowFormats();
     VkSurfaceFormatKHR format = formats.empty() ? VkSurfaceFormatKHR{VK_FORMAT_B8G8R8A8_UNORM,VK_COLOR_SPACE_SRGB_NONLINEAR_KHR} : formats[0];
     for (const auto& one : formats) if ((one.format == VK_FORMAT_B8G8R8A8_UNORM || one.format == VK_FORMAT_R8G8B8A8_UNORM) && one.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) { format = one; break; }
+    size_t more = 0; for (const auto& one : formats) more += ShowsMore(one) ? 1 : 0;
+    if (dev.hdr.on) for (const auto& one : formats) if (ShowsMore(one)) { format = one; break; }
+    if (dev.hdr.on && !more && !dev.hdr.pretend) dev.hdr.on = false;   // no longer to be had: the renderer asks before its next picture, and is told
     vkGetPhysicalDeviceSurfacePresentModesKHR(dev.physical,dev.surface,&count,nullptr);
     std::vector<VkPresentModeKHR> modes(count); vkGetPhysicalDeviceSurfacePresentModesKHR(dev.physical,dev.surface,&count,modes.data());
     const auto offers = [&](VkPresentModeKHR mode) { return std::find(modes.begin(),modes.end(),mode) != modes.end(); };
@@ -908,13 +930,13 @@ static bool MakeSwapchain() {
     Check(result,"making the window's images");
     if (dev.swapchain) { vkDeviceWaitIdle(dev.device); vkDestroySwapchainKHR(dev.device,dev.swapchain,nullptr); }
     DropSwapchain();
-    dev.swapchain = made; dev.swapchain_format = format.format; dev.swapchain_extent = can.currentExtent;
+    dev.swapchain = made; dev.swapchain_format = format.format; dev.swapchain_space = format.colorSpace; dev.swapchain_extent = can.currentExtent;
     vkGetSwapchainImagesKHR(dev.device,made,&count,nullptr); dev.swapchain_images.resize(count); vkGetSwapchainImagesKHR(dev.device,made,&count,dev.swapchain_images.data());
     VkSemaphoreCreateInfo semaphore = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     dev.present_ready.resize(count);
     for (auto& one : dev.present_ready) Check(vkCreateSemaphore(dev.device,&semaphore,nullptr,&one),"making a semaphore");
-    stale = false;
-    Log("window images %ux%u, %u of them, format %d, mode %s",can.currentExtent.width,can.currentExtent.height,count,int(format.format),
+    stale = false; TellScreen();
+    Log("window images %ux%u, %u of them, format %d, colours %d (%d of %d kinds show more than white), mode %s",can.currentExtent.width,can.currentExtent.height,count,int(format.format),int(format.colorSpace),int(more),int(formats.size()),
         mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : mode == VK_PRESENT_MODE_FIFO_KHR ? "fifo" : "fifo relaxed");
     return true;
 }
@@ -929,6 +951,7 @@ static void Present() {
     if (!width || !height) { Submit(); FitWindowBuffer(); return; }   // minimised
     if (dev.swapchain && (width != dev.swapchain_extent.width || height != dev.swapchain_extent.height)) stale = true;
     if (stale || !dev.swapchain) { FinishRecording(); CheckRecording(); if (!MakeSwapchain()) { Submit(); FitWindowBuffer(); return; } }
+    if (!dev.hdr.told) { FinishRecording(); TellScreen(); }
     Image* const source = WindowBuffer()->colors[0].renderbuffer->image;
     Use(source,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_PIPELINE_STAGE_2_TRANSFER_BIT,VK_ACCESS_2_TRANSFER_READ_BIT);
     Show show; show.from = source->image; show.width = source->width; show.height = source->height; Submit(show);
@@ -943,6 +966,17 @@ static void Present() {
             double(counts.ring_bytes-last.ring_bytes)/1048576,counts.wait_ms-last.wait_ms);
         last = counts;
     }
+}
+
+bool SetHdr(bool on,float white,float peak,bool pretend) {
+    if (on && !pretend) {
+        bool offered = false; for (const auto& one : WindowFormats()) offered = offered || ShowsMore(one);
+        if (!offered) { if (dev.hdr.on) SetHdr(false,0,0,false); return false; }
+    }
+    if (on != dev.hdr.on) stale = true;
+    dev.hdr.on = on; dev.hdr.pretend = pretend; dev.hdr.white = white; dev.hdr.peak = peak; dev.hdr.told = false;
+    FitWindowBuffer();
+    return true;
 }
 
 // ---- stopping ----------------------------------------------------------------------------------------------------------
@@ -1027,6 +1061,8 @@ void VK_Stop(bool for_good) {
 
 bool VK_Active() { return running; }
 void VK_Present() { Present(); }
+bool VK_SetHdr(bool on,float white,float peak,bool pretend) { return SetHdr(on,white,peak,pretend); }
+bool VK_HdrIsOn() { return running && dev.hdr.on; }
 int GLAD_API_PTR VK_SetSwapInterval(int interval) {
     if (interval != dev.swap_interval) { dev.swap_interval = interval; stale = true; }
     return 1;

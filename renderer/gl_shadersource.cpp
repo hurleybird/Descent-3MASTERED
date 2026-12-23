@@ -15,6 +15,7 @@
 * You should have received a copy of the GNU General Public License
 * along with this program.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include "gl_shown.h"
 
 // Shared perspective unprojection for all image-space motion consumers. Depth
 // and eye-Z sign are derived from the supplied projection, never assumed to be
@@ -431,6 +432,7 @@ const char* bloomThresholdFragmentSrc =
 "uniform float gamma;\n"
 "uniform float bloom_threshold;\n"
 "uniform float past_white;\n"
+"uniform vec2 shown_range;\n"
 "uniform int use_depth_mask;\n"
 "uniform int use_protection_mask;\n"
 "uniform int use_alpha_occlusion_mask;\n"
@@ -457,9 +459,13 @@ const char* bloomThresholdFragmentSrc =
 "	return clamp(texture(alpha_occlusion_mask, localuv).a, 0.0, 1.0);\n"
 "}\n"
 "\n"
+SHOWN_AS_ORDINARY
 "// A protection mask cannot make a sub-threshold source bloom.\n"
 "vec4 BloomRadiance(vec2 sampleuv) {\n"
 "    vec4 shown = texture(heh,sampleuv);\n"
+"    // What glows and how much is the same on every display: a picture that goes\n"
+"    // on past white is read as it would be where it could not.\n"
+"    shown.rgb = Ordinary(shown.rgb,shown_range);\n"
 "    vec3 displaycolor = ToDisplay(shown.rgb);\n"
 "    float brightness = max(max(displaycolor.r,displaycolor.g),displaycolor.b);\n"
 "    float threshold_range = max(1.0-bloom_threshold,0.0001);\n"
@@ -598,6 +604,7 @@ const char* bloomCompositeFragmentSrc =
 "uniform sampler2D protection_mask;\n"
 "uniform float gamma;\n"
 "uniform float bloom_intensity;\n"
+"uniform vec2 shown_range;\n"
 "uniform int use_alpha_mask;\n"
 "uniform int use_protection_mask;\n"
 "uniform vec2 uv_origin;\n"
@@ -612,6 +619,16 @@ const char* bloomCompositeFragmentSrc =
 "	if (dither == 0.0) return shown;\n"
 "	vec3 at = fract(vec3(52.9829189)*fract(vec3(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715)))+vec3(0.0,0.3183,0.6796)));\n"
 "	return shown+(at-0.5)*dither;\n"
+"}\n"
+SHOWN_AS_ORDINARY
+"// The glow is added as on an ordinary display, where what goes over white turns\n"
+"// white; past white the sum is then as much brighter as it would have been.\n"
+"vec3 Glowing(vec3 shown,vec3 glow)\n"
+"{\n"
+"	if (shown_range.y <= 1.0) return max(shown+glow,vec3(0.0));\n"
+"	vec3 whole = shown+glow, seen = clamp(Ordinary(shown,shown_range)+glow,vec3(0.0),vec3(1.0));\n"
+"	float most = max(whole.r,max(whole.g,whole.b));\n"
+"	return seen*(min(most,shown_range.y)/max(max(seen.r,max(seen.g,seen.b)),0.0001));\n"
 "}\n"
 "void main()\n"
 "{\n"
@@ -629,7 +646,7 @@ const char* bloomCompositeFragmentSrc =
 "		float protection = clamp(texelFetch(protection_mask, mask_px, 0).r, 0.0, 1.0);\n"
 "		scene_mask *= 1.0 - protection;\n"
 "	}\n"
-"	color = vec4(Dithered(pow(max(sourcecolor.rgb + bloomcolor * scene_mask, vec3(0.0)), vec3(gamma))), 1.0);\n"
+"	color = vec4(Dithered(pow(Glowing(sourcecolor.rgb,bloomcolor * scene_mask), vec3(gamma))), 1.0);\n"
 "}\n"
 "";
 

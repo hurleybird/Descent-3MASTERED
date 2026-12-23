@@ -23,6 +23,8 @@ SET (RENDERER_SOURCES
 		renderer/gl_scene_mover_shadows.cpp
 		renderer/gl_scene_cockpit.cpp
 		renderer/gl_scene_shown.cpp
+		renderer/gl_hdr.cpp
+		renderer/gl_shown.h
 		renderer/HardwareInternal.h
 		renderer/RendererConfig.h
 		renderer/globalvars.cpp

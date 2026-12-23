@@ -4844,9 +4844,8 @@ void main() {
             // sees its actual predecessor, never samples its own attachment.
             GLint read; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&read);
             const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-            if (scene_display_backdrop.Width() < unsigned(raster.width) || scene_display_backdrop.Height() < unsigned(raster.height))
-                scene_display_backdrop.Update((std::max)(scene_display_backdrop.Width(),unsigned(raster.width)),
-                    (std::max)(scene_display_backdrop.Height(),unsigned(raster.height)),0,GL_RGBA8);
+            scene_display_backdrop.Update((std::max)(scene_display_backdrop.Width(),unsigned(raster.width)),
+                (std::max)(scene_display_backdrop.Height(),unsigned(raster.height)),0,display_format);
             glDisable(GL_SCISSOR_TEST);
             glBindFramebuffer(GL_READ_FRAMEBUFFER,output.Handle()); glReadBuffer(GL_COLOR_ATTACHMENT0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER,scene_display_backdrop.Handle());

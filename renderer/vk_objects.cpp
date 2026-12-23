@@ -28,6 +28,7 @@ static const FormatInfo formats[] = {
     {GL_RGB8,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,4,4,'u'},
     {GL_RGB5_A1,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,4,4,'u'},
     {GL_RGBA4,VK_FORMAT_R8G8B8A8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,4,4,'u'},
+    {GL_RGB10_A2,VK_FORMAT_A2B10G10R10_UNORM_PACK32,VK_IMAGE_ASPECT_COLOR_BIT,4,4,'p'},
     {GL_RG8,VK_FORMAT_R8G8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,2,2,'u'},
     {GL_R8,VK_FORMAT_R8_UNORM,VK_IMAGE_ASPECT_COLOR_BIT,1,1,'u'},
     {GL_RGBA16F,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_ASPECT_COLOR_BIT,8,4,'h'},
@@ -161,6 +162,7 @@ bool ConvertOut(const FormatInfo& from,const void* texels,GLenum format,GLenum t
             if (depth) std::memcpy(value,source,4);
             else for (int c = 0; c < from.channels; ++c) switch (from.kind) {
             case 'u': value[c] = float(source[c])/255.f; break;
+            case 'p': { uint32_t all; std::memcpy(&all,source,4); value[c] = c == 3 ? float(all>>30)/3.f : float(all>>(10*c) & 1023)/1023.f; break; }
             case 'h': { uint16_t half; std::memcpy(&half,source+c*2,2); value[c] = HalfToFloat(half); break; }
             case 'f': case 'd': std::memcpy(&value[c],source+c*4,4); break;
             default: std::memcpy(&whole[c],source+c*4,4); break;
@@ -774,11 +776,12 @@ static Framebuffer window_buffer; static Renderbuffer window_color,window_depth;
 void FitWindowBuffer() {
     RECT client = {}; GetClientRect(dev.window,&client);
     const uint32_t width = uint32_t(std::max<LONG>(1,client.right)),height = uint32_t(std::max<LONG>(1,client.bottom));
-    if (window_color.image && window_color.width == width && window_color.height == height) return;
+    const FormatInfo* const wanted = FormatOf(GLenum(dev.hdr.on ? GL_RGB10_A2 : GL_RGBA8));
+    if (window_color.image && window_color.width == width && window_color.height == height && window_color.format == wanted) return;
     if (window_color.image && !(client.right && client.bottom)) return;   // minimised: the old size stays
     FlushClears(); if (InPass()) EndPass();
     ReleaseImage(window_color.image); ReleaseImage(window_depth.image);
-    window_color.format = FormatOf(GLenum(GL_RGBA8)); window_depth.format = FormatOf(GLenum(GL_DEPTH_COMPONENT32F));
+    window_color.format = wanted; window_depth.format = FormatOf(GLenum(GL_DEPTH_COMPONENT32F));
     window_color.width = window_depth.width = width; window_color.height = window_depth.height = height;
     window_buffer.colors[0] = Attachment(); window_buffer.colors[0].renderbuffer = &window_color; window_buffer.depth.renderbuffer = &window_depth;
     ImageOf(window_color);

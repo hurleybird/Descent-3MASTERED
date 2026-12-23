@@ -718,7 +718,23 @@ class GL4Renderer : public IRenderer
 	static bool ScenePictureDeep();
 	static std::string SceneShownDefinitions();
 	void ShowScenePicture();
-	float DisplayDither() const { return ScenePictureDeep() ? 1.f/255.f : 0.f; }
+	float DisplayDither() const { return ScenePictureDeep() && !hdr.on ? 1.f/255.f : 0.f; }
+	static float SceneShownKnee();
+	std::array<std::array<GLint,4>,2> scene_shown_most;   // those programs' uniform for the brightest
+	// A display that shows more than white (gl_hdr.cpp). The finished picture
+	// then holds light above one, and is encoded for the window at the last.
+	struct HdrOutput { bool on = false; float white = 0, peak = 0; } hdr;
+	GLint display_format = GL_RGBA8;           // of the finished picture there is
+	ColorFramebuffer hdr_window, hdr_picture;
+	ShaderProgram hdr_encode, hdr_ordinary;
+	GLint hdr_encode_screen = -1, hdr_ordinary_range = -1;
+	void UpdateHdr();
+	float ShownMost() const;
+	GLuint PresentTarget();
+	void ClearPresentTarget();
+	void EncodeHdr();
+	ColorFramebuffer* HdrPictureForReading();
+	void CloseHdr();
 	ShaderProgram fontshader;
 	ShaderProgram motionvectordebugshader;
 	ShaderProgram motionblurshader;

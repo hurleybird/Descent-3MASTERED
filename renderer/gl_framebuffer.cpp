@@ -265,7 +265,7 @@ void Framebuffer::SwapStorage(Framebuffer& other)
 
 bool Framebuffer::SwapColorStorage(Framebuffer& other)
 {
-	if (this == &other || !m_name || !other.m_name || !m_colorname || !other.m_colorname ||
+	if (this == &other || !m_name || !other.m_name || !m_colorname || !other.m_colorname || m_shown || other.m_shown ||
 		m_samples >= 2 || other.m_samples >= 2 || m_width != other.m_width ||
 		m_height != other.m_height || m_color_format != other.m_color_format)
 		return false;
@@ -1693,6 +1693,7 @@ void BloomResources::InitShaders()
 	threshold_gamma = thresholdshader.FindUniform("gamma");
 	threshold_value = thresholdshader.FindUniform("bloom_threshold");
 	threshold_past_white = thresholdshader.FindUniform("past_white");
+	threshold_shown_range = thresholdshader.FindUniform("shown_range");
 	threshold_use_depth_mask = thresholdshader.FindUniform("use_depth_mask");
 	threshold_use_protection_mask = thresholdshader.FindUniform("use_protection_mask");
 	threshold_use_alpha_occlusion_mask = thresholdshader.FindUniform("use_alpha_occlusion_mask");
@@ -1737,6 +1738,7 @@ void BloomResources::InitShaders()
 		glUniform1i(composite_protection_mask, 3);
 	composite_gamma = compositeshader.FindUniform("gamma");
 	composite_dither = compositeshader.FindUniform("dither");
+	composite_shown_range = compositeshader.FindUniform("shown_range");
 	composite_intensity = compositeshader.FindUniform("bloom_intensity");
 	composite_use_alpha_mask = compositeshader.FindUniform("use_alpha_mask");
 	composite_use_protection_mask = compositeshader.FindUniform("use_protection_mask");
@@ -1841,6 +1843,7 @@ ColorFramebuffer* BloomResources::Apply(Framebuffer* source, const renderer_pref
 	glUniform1f(threshold_gamma, display_gamma);
 	glUniform1f(threshold_value, ClampBloomSetting(pref_state.bloom_threshold));
 	glUniform1f(threshold_past_white, past_white);
+	glUniform2f(threshold_shown_range, shown_knee, shown_most);
 	glUniform1i(threshold_use_depth_mask, depth_texture != 0);
 	glUniform1i(threshold_use_protection_mask, protection_mask_texture != 0);
 	glUniform1i(threshold_use_alpha_occlusion_mask, alpha_occlusion_mask_texture != 0);

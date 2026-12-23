@@ -1921,7 +1921,8 @@ bool GL4Renderer::BeginPostPresentFrame()
 	const int post_visible_origin_y = framebuffer_logical_bottom_offset;
 	const int post_visible_width = OpenGL_state.screen_width;
 	const int post_visible_height = OpenGL_state.screen_height;
-	post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,GL_RGBA8);
+	display_format = hdr.on ? GL_RGBA16F : GL_RGBA8;
+	post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,display_format);
 	// Display composition always consumes completed world color, never an
 	// opaque capture guessed equivalent from a global draw counter.
 	// With no remaining linear-color consumer, reduction owns the display
@@ -2065,7 +2066,8 @@ bool GL4Renderer::BeginDisplayFrame(int width,int height)
 		width <= 0 || height <= 0) return false;
 	FlushFontBatch();
 	RefreshViewSize();
-	post_present_framebuffer.Update(width,height,0,GL_RGBA8);
+	display_format = GL_RGBA8;
+	post_present_framebuffer.Update(width,height,0,display_format);
 	if (!post_present_framebuffer.Handle()) return false;
 	// This producer replaces the entire display. It does not resolve or consume
 	// any scratch world image, nor inherit an overlay from a previous publication.
@@ -2329,6 +2331,7 @@ void GL4Renderer::CompositeWorldDisplay(Framebuffer* world_source,Framebuffer* c
 			bloom.compositeshader.Use();
 			glUniform1f(bloom.composite_gamma, display_gamma);
 			glUniform1f(bloom.composite_dither, DisplayDither());
+			glUniform2f(bloom.composite_shown_range, bloom.shown_knee, bloom.shown_most);
 			glUniform1f(bloom.composite_intensity, OpenGL_preferred_state.bloom_intensity);
 			glUniform1i(bloom.composite_use_alpha_mask, 0);
 			glUniform1i(bloom.composite_use_protection_mask,
@@ -2377,7 +2380,7 @@ void GL4Renderer::StartPostPresentFrame(int x1, int y1, int x2, int y2, int clea
 	FlushFontBatch();
 
 	if (!display_image.encodedCanvasActive())
-		post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,GL_RGBA8);
+		post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,display_format);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, post_present_framebuffer.Handle());
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
 	glDrawBuffer(GL_COLOR_ATTACHMENT0);
@@ -2424,13 +2427,15 @@ void GL4Renderer::EndPostPresentFrame()
 			glUniform2f(blitshader_uv_scale, 1.0f, 1.0f);
 		{
 			PERF_MARKER_SCOPE("Renderer.Flip.BackbufferBlit");
-			post_present_framebuffer.BlitTo(0, viewport.x,viewport.y,viewport.width,viewport.height,false);
+			ClearPresentTarget();
+			post_present_framebuffer.BlitTo(PresentTarget(), viewport.x,viewport.y,viewport.width,viewport.height,false);
 		}
 		GL4PerfGpuDrain("GPU.BackbufferBlit");
 		GL4PerfGpuSplitMark(GL4_GPU_SPLIT_AFTER_BACKBUFFER_BLIT);
 		ShaderProgram::ClearBinding();
 	}
 	CompositePendingModalUI();
+	EncodeHdr();
 
 	GL4PerfGpuSplitEndBeforeSwap();
 	GL4PerfGpuFrameEndBeforeSwap();
@@ -2478,6 +2483,7 @@ void GL4Renderer::EndPostPresentFrame()
 #endif
 	frame_pacing_latest_swap_call_ms =
 		(PerfMarkersNow() - swap_call_start) * 1000.0;
+	UpdateHdr();
 
 	{
 		PERF_MARKER_SCOPE("Renderer.Flip.NextFramebuffer");
@@ -2756,9 +2762,9 @@ void GL4Renderer::CompositePendingModalUI()
 	rend_ClearBoundTextures();
 	GL_BindFramebufferTexture(modal_ui_framebuffer.ColorTextureForRead(), 0, GL_LINEAR);
 	glBindVertexArray(GL_GetFramebufferVAO());
-	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, PresentTarget());
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
-	glDrawBuffer(GL_BACK);
+	glDrawBuffer(hdr.on ? GL_COLOR_ATTACHMENT0 : GL_BACK);
 	glViewport(framebuffer_blit_x, framebuffer_blit_y,
 		framebuffer_blit_w, framebuffer_blit_h);
 	glEnable(GL_BLEND);
@@ -3621,7 +3627,8 @@ d3scene::ImageMip GL4Renderer::ReadDisplayImage()
 			(display_image.hasOverlay() && GLuint(target) == modal_ui_framebuffer.Handle()))
 			Error("Display readback requires completed immediate text submission");
 	}
-	auto pixels = GL_ReadColorImage(post_present_framebuffer);
+	auto* const ordinary = HdrPictureForReading();
+	auto pixels = ordinary ? GL_ReadColorImage(*ordinary) : GL_ReadColorImage(post_present_framebuffer);
 	if (display_image.hasOverlay()) {
 		const auto overlay = GL_ReadColorImage(modal_ui_framebuffer);
 		const float gamma = modal_ui_apply_gamma && OpenGL_preferred_state.gamma != 0 ? 1.f/OpenGL_preferred_state.gamma : 1.f;
@@ -3822,7 +3829,8 @@ void GL4Renderer::UpdateFramebuffer(void)
 		downscale_framebuffer.Update(framebuffer_logical_width * 2, framebuffer_logical_height * 2, 0);
 	else
 		downscale_framebuffer.Destroy();
-	post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,GL_RGBA8);
+	display_format = hdr.on ? GL_RGBA16F : GL_RGBA8;
+	post_present_framebuffer.Update(OpenGL_state.screen_width, OpenGL_state.screen_height, 0,display_format);
 	post_composite_framebuffer.Destroy();
 	motion_blur_framebuffer.Destroy();
 

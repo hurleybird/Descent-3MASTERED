@@ -400,6 +400,9 @@ void SaveGameSettings()
 	Database->write("RS_dynamic_bounce", Render_preferred_state.dynamic_bounce);
 	Database->write("RS_lamp_lighting", Render_preferred_state.lamp_lighting);
 	Database->write("RS_mirror_lighting", Render_preferred_state.mirror_lighting);
+	Database->write("RS_hdr_output", Render_preferred_state.hdr_output);
+	Database->write("RS_hdr_white", (int)Render_preferred_state.hdr_white);
+	Database->write("RS_hdr_peak", (int)Render_preferred_state.hdr_peak);
 	Database->write("RS_bloom_enabled", Render_preferred_state.bloom_enabled);
 	sprintf(tempbuffer, "%f", Render_preferred_state.bloom_threshold);
 	Database->write("RS_bloom_threshold", tempbuffer, strlen(tempbuffer) + 1);
@@ -713,6 +716,9 @@ void LoadGameSettings()
 	{
 		Render_preferred_state.gamma = strtod(tempbuffer,&stoptemp);
 	}
+	const int gamma_arg = FindArg("-gamma");
+	if (gamma_arg && GetArg(gamma_arg + 1))
+		Render_preferred_state.gamma = (std::min)((std::max)((float)atof(GetArg(gamma_arg + 1)), 0.1f), 3.0f);
 	templen = TEMPBUFFERSIZE;
 	if(Database->read("SND_mastervol",tempbuffer,&templen))
 	{
@@ -890,6 +896,14 @@ void LoadGameSettings()
 	// Part of how shadowed light falls, and no choice of the player's: only a comparison goes without them.
 	Render_preferred_state.light_angle_falloff = !FindArg("-no-angle-falloff");
 	Render_preferred_state.light_smoothing = !FindArg("-no-light-smoothing");
+	// A screen that shows more than white, if it is one; its brightnesses are Windows' own until they are set.
+	Database->read("RS_hdr_output", &Render_preferred_state.hdr_output);
+	if (FindArg("-hdr")) Render_preferred_state.hdr_output = true;
+	if (FindArg("-no-hdr")) Render_preferred_state.hdr_output = false;
+	int hdr_white = 0, hdr_peak = 0;
+	Database->read_int("RS_hdr_white", &hdr_white); Database->read_int("RS_hdr_peak", &hdr_peak);
+	Render_preferred_state.hdr_white = hdr_white > 0 ? (std::min)((std::max)((float)hdr_white, 80.f), 500.f) : 0.f;
+	Render_preferred_state.hdr_peak = hdr_peak > 0 ? (std::min)((std::max)((float)hdr_peak, 200.f), 10000.f) : 0.f;
 	Database->read("RS_mirror_lighting", &Render_preferred_state.mirror_lighting);
 	if (FindArg("-mirror-lighting")) Render_preferred_state.mirror_lighting = true;
 	if (FindArg("-no-mirror-lighting")) Render_preferred_state.mirror_lighting = false;

@@ -381,6 +381,8 @@ struct BloomResources
 	GLint composite_gamma = -1, composite_dither = -1;
 	GLint threshold_past_white = -1;
 	float past_white = 0;   // what the finished picture's alpha tells of what shone past white, at one
+	GLint threshold_shown_range = -1, composite_shown_range = -1;
+	float shown_knee = 1, shown_most = 1;   // where the picture begins to close in on its brightest, and that, where it is past white
 	GLint composite_intensity = -1;
 	GLint composite_use_alpha_mask = -1;
 	GLint composite_use_protection_mask = -1;
